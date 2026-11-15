@@ -1,2 +1,152 @@
-# GameSaveVault
-GameSaveVault — Backup, verifica SHA-256 e sincronizzazione multi-PC dei salvataggi giochi per Windows
+# GameSaveVault — Guida Completa, Impostazioni e Istruzioni
+
+**GameSaveVault** è un'app desktop per Windows pensata per cercare automaticamente i salvataggi dei giochi (sia ufficiali che da emulatori/non comprati o portatili), comprimerli al massimo in una cartella fissa con storico versioni, verificare l'integrità di ogni singolo file tramite **SHA-256**, e ripristinarli facilmente anche su un altro PC.
+
+---
+
+## 1. Avvio rapido senza terminale (anche su altri PC)
+
+1. Apri la cartella `GameSaveVault` e fai doppio clic su **`Avvia GameSaveVault.pyw`**.
+   - Essendo un file `.pyw` (associato a `pyw.exe` / `pythonw.exe`), avvia direttamente l'interfaccia grafica di Windows **senza mai aprire né far lampeggiare il terminale**.
+2. **Requisito unico**: su Windows deve essere installato **Python 3.10+** (con `Add Python to PATH` spuntato).
+3. **Installazione automatica librerie**: se su un PC nuovo mancano `customtkinter` o `Pillow`, il programma le installa da solo tramite `pip` (in modalità silenziosa senza finestre console) al primo avvio prima di aprire l'interfaccia.
+
+---
+
+## 2. Come funziona la ricerca automatica
+
+Ogni volta che premi **Scansiona PC**, l'app cerca i salvataggi in 5 livelli senza copiare file di gioco inutili:
+
+1. **Piattaforme ufficiali**:
+   - **Steam (`userdata`)**: scansiona *tutte* le cartelle numeriche `<AppID>` dentro `Steam\userdata\<account_id>`, inclusi eventuali titoli salvati lì da emulatori pur non essendo comprati su Steam.
+   - **Minecraft**: `AppData\Roaming\Minecraft Bedrock\Users`, `.minecraft\saves`, più eventuali istanze di PrismLauncher, ModrinthApp, CurseForge e vecchi percorsi UWP se presenti.
+   - **Ubisoft Connect** (`savegames`) e **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` non vuoti).
+2. **Emulatori / Giochi non comprati**:
+   - `AppData\Roaming`: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Steam\CODEX`, `Steam\RUNE`, `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`, `CreamAPI`.
+   - `C:\Users\Public\Documents\Steam` (`CODEX`, `RUNE`, `EMPRESS`, `GOLDBERG`, `FLT`, ecc.) e relative cartelle in `Documents`.
+3. **Cartelle di installazione dei giochi ("percorso dell'app")**:
+   - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `G:\Giochi`).
+   - Legge file come `steam_settings\local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini` e controlla sottocartelle note (`ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.) prelevando **solo la cartella dei salvataggi** e mai i GB del gioco.
+4. **Lista base & cartelle dedicate**:
+   - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games`.
+5. **Scansione euristica (`Candidati`)**:
+   - Esplora rapidamente `Documents` e `AppData` ignorando programmi di sistema/browser (Microsoft, Google, NVIDIA, Discord, cache, ecc.) e segnala eventuali cartelle con file `.sav`, `.sl2`, `Saves` come **Candidati** (deselezionati per default: sei tu a decidere se spuntarli o ignorarli).
+
+### Raggruppamento intelligente, divisione cartelle Studio e nomi reali
+- **Divisione automatica delle cartelle Studio/Publisher**: quando uno sviluppatore raggruppa i salvataggi sotto il nome dello studio (es. `CD Projekt Red\Cyberpunk 2077`, `Colossal Order\Cities_ Skylines` e `Cities Skylines II`, `Red Dot Games\Car Mechanic Simulator 2018` e `2021`, `Frontier Developments\Jurassic World Evolution 2`), GameSaveVault separa automaticamente i singoli giochi figli. Così **`CD Projekt Red` e `Cyberpunk 2077` non sono più separati**, ma tutti i 5 percorsi di `Cyberpunk 2077` sono uniti sotto un'unica scheda.
+- **Traduzione codename e cartelle grezze**: le cartelle che usano nomi interni o abbreviati vengono rinominate automaticamente col titolo ufficiale del gioco e il relativo Steam AppID per scaricarne l'icona (es. `motogp20` → **MotoGP 20**, `ride4` → **RIDE 4**, `GSS2` → **Gas Station Simulator**, `Goat2` → **Goat Simulator 3**, `Goldberg UplayEmu Saves\3353` → **Watch Dogs: Legion**, `VACE\1511630` → **TrackDayR**, `PCBS2`/`PBS2` → **PC Building Simulator 2**).
+- **Scheda unica espandibile con albero e spunta a tre stati**: cliccando `Espandi (N) ▸` su un gioco con più percorsi, le sottovoci si aprono istantaneamente in un pannello rientrato con barre ad albero (`├─`/`└─`). La casella dell'intestazione supporta tutti e tre gli stati: selezionata (`✓`), parziale con trattino (`—`) se solo alcune origini sono attive, o vuota.
+- **Scorrimento orizzontale e testata ridimensionabile (`⋮`)**: puoi trascinare i separatori `⋮` nell'intestazione per allargare le colonne; se la finestra è stretta o una colonna supera lo spazio visibile, appare in basso la barra di scorrimento orizzontale sincronizzata (`Shift + Rotellina`), mentre passando il mouse su un percorso lungo il testo scorre automaticamente.
+
+### Significato delle Etichette (Categorie e Stati)
+Ogni riga mostra sotto al nome del gioco la **categoria** della sorgente e, nella colonna di destra, lo **stato**:
+
+#### Categorie Sorgente
+- **`Ufficiale`**: salvataggi gestiti direttamente da store/launcher ufficiali nelle loro cartelle dedicate (es. `Steam\userdata\<id>\<AppID>`, `Minecraft Bedrock`, `Ubisoft Connect`, `Xbox / Microsoft Store`).
+- **`Emulatore`**: salvataggi creati da emulatori Steam/Epic/Uplay per giochi non comprati (`Public\CODEX`, `Public\RUNE`, `Goldberg SteamEmu Saves`, `Goldberg UplayEmu Saves`, `EMPRESS`, `FLT`, `OnlineFix`, `VACE`) oppure da emulatori di console (`Yuzu` per Nintendo Switch e `Citra` per Nintendo 3DS).
+- **`Cartella Gioco`**: salvataggi "portatili" salvati direttamente dentro la cartella di installazione del gioco su `C:\`, `G:\` o `I:\` (es. `Profile\VALVE`, `Saves`, `ALI213`, `3DMGAME` o configurati tramite `local_save.txt` / file `.ini`).
+- **`Sistema`**: salvataggi che il gioco scrive nelle cartelle standard di Windows (`Documents`, `Documents\My Games`, `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming`, `Saved Games`), usate sia dai giochi originali sia da quelli non comprati.
+- **`Candidato`**: cartelle scoperte automaticamente dalla **scansione euristica** perché contengono file tipici di salvataggio (`.sav`, `.sl2`, sottocartelle `Saves`/`SaveGames`), ma che non appartengono a un gioco già codificato nel catalogo. Per sicurezza partono **deselezionate** (`Candidato (da confermare)`):
+  - se riconosci che contengono dati che vuoi salvare, ti basta mettere la spunta `✓` e passano subito a **`Pronto`**;
+  - se non ti interessano (es. una cartella generica di mod), clicca **`Ignora`** per nasconderle.
+- **`Personalizzato`**: cartelle che hai aggiunto manualmente tramite la schermata `Aggiungi cartella`.
+
+#### Etichette di Stato
+- **`Pronto`**: cartella presente sul PC, analizzata e pronta per il backup (con indicazione automatica dello stato di sincronizzazione multi-PC: **`✓ Sincronizzato`**, **`⬇ Backup più recente (da <PC>)`** o **`⬆ Locale più recente`**).
+- **`Solo in backup`**: gioco disinstallato su questo PC o installato **solo su un altro tuo PC** (`Solo in backup (da <PC>)`), ma i cui salvataggi sono già al sicuro nel backup `Corrente`. Viene conservato e ri-verificato automaticamente ad ogni nuovo backup finché non decidi tu di premere `Elimina`.
+- **`Avviso: cartella pesante`**: cartella che supera la soglia impostata (default `500 MB`), utile per avvisarti se dentro la cartella salvataggi ci sono anche diversi GB di mod o replay.
+- **`Verificato OK` / `Invariato • Verificato` / `Conservato & Verificato`**: conferma che l'archivio `.zip` ha superato sia il controllo CRC32 sia la verifica **SHA-256** su ogni singolo file.
+
+---
+
+## 3. Come funzionano Backup, Rotazione e Verifica SHA-256
+
+Nella cartella di destinazione (default `OneDrive\Data\GameSavesBackup`):
+- **`Corrente/`**: contiene sempre l'ultimo backup completo e aggiornato, con un file `.zip` per ogni percorso salvato e un `manifest.json`.
+- **`Precedente_1/`**, **`Precedente_2/`** (fino a `N` configurabile): contengono gli snapshot completi delle esecuzioni precedenti.
+- **`_InCorso/`**: cartella temporanea usata durante il backup.
+
+### Cosa succede se metti in Pausa o Annulli il backup?
+- **Pausa (`Pausa ⏸` / `Riprendi ▶`)**: durante il backup puoi metterlo in pausa in qualsiasi momento. Il motore sospende la compressione/verifica tra un blocco e l'altro senza chiudere né perdere il lavoro già fatto; premendo **`Riprendi ▶`** riparte esattamente dal punto in cui si era fermato.
+- **Interruzione (`Annulla ✕`)**:
+  1. I salvataggi originali dei tuoi giochi sul PC **non vengono mai toccati** (vengono solo letti).
+  2. Tutto il lavoro del backup in corso avviene esclusivamente dentro la cartella temporanea isolata **`_InCorso/`**.
+  3. Se confermi l'interruzione, l'app chiude il file ZIP che stava scrivendo ed **elimina in modo pulito solo la cartella temporanea `_InCorso/`**.
+  4. Il tuo ultimo backup valido in **`Corrente/`** e gli storici **`Precedente_1/`**, **`Precedente_2/`** non vengono sovrascritti né modificati: la rotazione avviene solo a fine backup dopo che tutti i giochi sono stati compressi e verificati con SHA-256.
+
+### Verifica integrità di tutti i file
+1. Prima della compressione viene calcolato l'hash **SHA-256** e la dimensione esatta di ogni file sorgente.
+2. Se un gioco non è cambiato rispetto a `Corrente`, lo `.zip` esistente viene copiato e **ri-verificato integralmente**.
+3. Se è nuovo o modificato, viene compresso con **compressione massima** (`ZIP_DEFLATED` livello `9` compatibile con Esplora Risorse di Windows, oppure `LZMA`).
+4. Subito dopo la creazione dell'archivio, l'app esegue **`testzip()` (controllo CRC32)** e decomprime in streaming ogni singolo file verificando che **dimensione e SHA-256** corrispondano al 100% ai file originali. Se qualcosa non torna, l'archivio corrotto viene scartato e segnalato come errore.
+
+---
+
+## 4. Schermate dell'app
+
+- **Salvataggi**: lista principale (raggruppata o piatta) renderizzata su singolo canvas a zero sfarfallio, barre **`Destinazione:`** e **`Cerca:`**, menu **Filtri a selezione multipla** (`Selezionati`, `Ufficiali`, `Emulatori`, `Cartella Gioco`, `Sistema`, `Candidati`, `Personalizzati`, `Solo in backup`, `Con problemi / Pesanti`), pulsante principale **Avvia Backup e Verifica** (che durante l'esecuzione lascia spazio a **Pausa ⏸ / Riprendi ▶** e **Annulla ✕**), badge **Tempo stimato** (prima e durante il backup), barra avanzamento e cassetto comprimibile **Log & Problemi**. Cliccando su **Info** (o su nome/percorso/stato) si apre un pannello dettagli arrotondato direttamente sotto la riga con pulsanti **Copia** e **Chiudi ✕** allineati ai pulsanti della riga sopra; cliccare di nuovo **Info** lo richiude.
+- **Aggiungi cartella**: permette di aggiungere manualmente qualsiasi cartella salvataggi scegliendo nome, categoria e note.
+- **Ripristina**: consente di scegliere uno snapshot (`Corrente`, `Precedente_1`, `Precedente_2`, ...), selezionare i giochi e ripristinarli nei percorsi originali (adattati automaticamente anche su un altro PC) oppure in una cartella personalizzata, con copia di sicurezza `.pre_restore_*` opzionale e verifica **SHA-256** post-estrazione.
+- **Cartelle Giochi**: gestisce le cartelle principali dove installi giochi non-Steam / portatili, con pulsante **Rileva su questo PC** per riconoscere automaticamente dischi e librerie locali.
+- **Impostazioni**: configurazione completa integrata nell'app (vedi sezione sotto).
+
+---
+
+## 5. Guida alle Impostazioni
+
+### Aspetto & Interfaccia
+- **Tema grafico**: `Dark` (predefinito ad alto contrasto), `Light` o `System`.
+- **Raggruppa salvataggi dello stesso gioco**: unisce più percorsi dello stesso titolo in una scheda espandibile.
+- **Mostra icone e scarica copertine Steam**: mostra badge personalizzati per ogni titolo e scarica nella cache locale (`data/icons_cache/`) le miniature ufficiali dei giochi con Steam AppID.
+
+### Destinazione & Portabilità Multi-PC
+- **Cartella backup (per questo PC)**: dove vengono salvati `Corrente` e gli storici `Precedente_*`. Questa impostazione è associata al nome del PC (`machine_overrides`), quindi PC diversi possono puntare a dischi/percorsi differenti pur condividendo lo stesso `config.json`.
+- **Preset rapidi**: imposta con un clic `OneDrive\Data`, `Documenti PC` o `Portatile (accanto app)` (`./Backups`).
+
+### Compressione, Storico & Sicurezza
+- **Compressione archivi**:
+  - *ZIP Massima (Deflate lv.9)*: ottima compressione e apribile direttamente con doppio clic in Windows senza programmi esterni.
+  - *LZMA Ultra-compatta*: comprime ancora di più, ma richiede 7-Zip/WinRAR per aprire i `.zip` manualmente (il ripristino integrato dell'app li legge comunque).
+- **Backup precedenti da conservare**: da `1` a `5` versioni precedenti oltre a `Corrente` (default `2`).
+- **Avviso cartella pesante oltre (MB)**: evidenzia le cartelle che superano questa soglia (default `500 MB`) prima del backup per evitare di copiare per sbaglio GB di mod o replay.
+
+### Scansione, Cache & Configurazione
+- **Risolvi nomi AppID Steam online**: traduce automaticamente i codici numerici (es. `1091500` → `Cyberpunk 2077`) salvandoli in `data/appid_cache.json` così restano disponibili offline.
+- **Scansione euristica (Candidati)**: attiva/disattiva la ricerca di giochi sconosciuti in `Documents` e `AppData`.
+- **Pulisci cache icone**: elimina le miniature salvate in `data/icons_cache/`.
+- **Esporta / Importa config**: salva o carica un file `.json` con le tue regole e scelte.
+- **Voci ignorate**: mostra tutte le cartelle che avevi nascosto con `Ignora`, permettendoti di ripristinarle una per una o tutte insieme.
+
+---
+
+## 6. Uso e Sincronizzazione su più PC (`Sincronizza PC ⇄`)
+
+Se tieni `GameSaveVault` e/o la cartella di backup dentro **OneDrive**, su un NAS o su un disco condiviso tra più PC:
+1. **Rimappatura automatica su PC con utenti, dischi o account diversi**:
+   - **Cartelle utente Windows**: i percorsi in `%APPDATA%`, `%LOCALAPPDATA%`, `%DOCUMENTS%`, `%USERPROFILE%`, `%ONEDRIVE%` e `C:\Users\<AltroUtente>\...` vengono adattati automaticamente all'utente del PC attuale;
+   - **Steam `userdata`**: anche se Steam è installato su un disco diverso o ha un codice account `userdata\<id>` differente tra un PC e l'altro, il programma riallinea automaticamente ciascun `<AppID>` alla cartella `userdata` del PC in uso;
+   - **Cartelle di installazione giochi (`Cartella Gioco`)**: se un gioco portatile è su `G:\Giochi\<Gioco>\SaveData` sul PC 1 e su `D:\Games\<Gioco>\SaveData` sul PC 2, il programma riconosce automaticamente la cartella del gioco nelle librerie locali del PC 2 senza duplicare la voce.
+2. **Giochi uguali e giochi diversi tra più PC**:
+   - **Giochi installati su entrambi i PC**: condividono automaticamente lo stesso identificativo in `Corrente`, confrontando data di modifica (`mtime_ns`) e impronta `SHA-256` dei file;
+   - **Giochi installati solo su un altro PC**: compaiono con stato **`Solo in backup (da <NomePC>)`** e vengono **conservati e ri-verificati automaticamente** in `Corrente` ogni volta che fai backup da questo PC, senza mai andare persi né sovrascrivere il loro percorso in `config.json`.
+3. **Sincronizzazione con un clic (`Sincronizza PC ⇄`) e protezione anti-sovrascrittura**:
+   - Premendo **`Sincronizza PC ⇄`** nella schermata `Salvataggi` (che si illumina mostrando `Sincronizza PC (N ⬇)` quando rileva salvataggi più recenti fatti da un altro PC), si apre il riepilogo completo di:
+     - **⬇ Da scaricare su questo PC**: salvataggi più recenti nel backup `Corrente` rispetto al disco locale;
+     - **⬆ Da salvare nel backup**: salvataggi più recenti o nuovi creati su questo PC;
+     - **✓ Già allineati** e **📦 Solo in backup (altri PC)**;
+   - Puoi sincronizzare tutto in un clic (**scarica i salvataggi più recenti dall'altro PC creando una copia `.pre_restore_*` di sicurezza + aggiorna il backup con i tuoi progressi locali**) oppure solo scaricare;
+   - Se premi `Avvia Backup e Verifica` mentre nel backup `Corrente` ci sono salvataggi più recenti provenienti da un altro PC, un avviso ti protegge dal sovrascriverli per errore permettendoti di sincronizzarli prima.
+
+---
+
+## 7. Struttura e Test
+
+- `Avvia GameSaveVault.pyw` / `app.py` — launcher diretto senza terminale e installazione automatica dipendenze
+- `game_save_backup/` — moduli interni (`discovery.py`, `steam_resolver.py`, `grouping.py`, `icon_manager.py`, `path_utils.py`, `config_store.py`, `backup_engine.py`, `restore_engine.py`, `models.py`, `ui.py`)
+- `data/` — configurazione persistente (`config.json`), cache nomi (`appid_cache.json`) e cache icone (`icons_cache/`)
+- `tests/test_backup_app.py` — suite di test automatici
+
+Per eseguire i test da terminale dentro `GameSaveVault`:
+```powershell
+python -B -m unittest discover -s tests -v
+```

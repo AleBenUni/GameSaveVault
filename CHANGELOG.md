@@ -1,0 +1,114 @@
+# Changelog — GameSaveVault
+
+Tutte le modifiche principali del progetto sono documentate in questo file.
+
+---
+
+## [1.4.0] - 2026-11-15
+
+### Rendering Single-Surface (Zero Righe Nere allo Scrollbar Drag), Filtri Multi-Selezione, Pausa/Riprendi, ETA & Dialoghi In-App
+- **Rendering Tabella Single-Surface su `tk.Canvas` (Zero `HWND` figli, zero righe nere allo scorrimento rapido)** (`game_save_backup/ui.py`, `game_save_backup/icon_manager.py`):
+  - Eliminati tutti i frame/label figli Win32 (`HWND`) dentro `_table_canvas` e `_header_canvas` e sostituiti con il disegno diretto in display-list sul `tk.Canvas` tramite card arrotondate `PhotoImage` 2x-supersampled in cache (`make_rounded_card_pil` / `get_card_photo`).
+  - Trascinando rapidamente la barra di scorrimento verticale o la rotellina non viene più invocata `MoveWindow`/`ScrollWindowEx` su centinaia di finestre figlie di Windows, rendendo fisicamente impossibili le righe nere di tearing.
+- **Pannello `Info` arrotondato e allineato al pixel con `Info` e `Ignora`** (`game_save_backup/ui.py`):
+  - Il contenitore inline `Info` usa ora una card arrotondata (`radius=10`) con bordo e barra laterale coerenti con il resto dell'app.
+  - I pulsanti **`Copia`** (`58 px`) e **`Chiudi ✕`** (`80 px`) del pannello `Info` sono ancorati esattamente alle stesse coordinate orizzontali `X` dei pulsanti **`Info`** (`58 px`) e **`Ignora`/`Rimuovi`/`Elimina`** (`80 px`) della riga soprastante (`0 px` di scarto).
+- **Etichette `Destinazione:` e `Cerca:` concise e allineate**:
+  - Sostituita la dicitura verbosa `"Destinazione (+2 prec.):"` con **`"Destinazione:"`** (`colonna 0`, riga 1) e aggiunta l'etichetta **`"Cerca:"`** (`colonna 0`, riga 2) davanti alla barra di ricerca, così entrambe le barre di input sono chiaramente identificate e partono dalla stessa coordinata `X`.
+- **Menu Filtri a selezione multipla con grafica coerente (`Filtri: Tutti ▾`)**:
+  - Sostituito il menu a scelta singola con un menu dropdown arrotondato integrato nell'app (`_toggle_filter_menu`, `corner_radius=12`) che permette di selezionare **più etichette contemporaneamente** (`Selezionati`, `Ufficiali`, `Emulatori`, `Cartella Gioco`, `Sistema`, `Candidati`, `Personalizzati`, `Solo in backup`, `Con problemi / Pesanti`) mostrando il conteggio in tempo reale per ciascuna etichetta e il pulsante rapido `Tutti (Azzera)`.
+- **Pausa / Riprendi (`Pausa ⏸` / `Riprendi ▶`), Interruzione Sicura e Dialoghi In-App coerenti**:
+  - Sostituiti i popup di sistema Windows (`messagebox`) con modali in-app coerenti col tema (`_show_in_app_modal`).
+  - Riscritto l'avviso sulle **cartelle pesanti (`> N MB`)** con spiegazione chiara e 3 scelte esplicite: **`Includi tutto e avvia`**, **`Salta pesanti e avvia`** (deseleziona automaticamente solo le cartelle oltre soglia e avvia subito il backup degli altri giochi) e **`Non avviare (Controlla lista)`**.
+  - Aggiunta la possibilità di **mettere in pausa e riprendere il backup** (`pause_event` in `BackupEngine`) senza perdere alcun progresso e spiegato chiaramente cosa accade se si interrompe il backup (rimozione della sola cartella temporanea `_InCorso` lasciando intatti i salvataggi originali dei giochi, `Corrente` e `Precedente_*`).
+- **Stima del tempo di backup prima e durante l'esecuzione (`⏱ Tempo stimato` / `Trascorso • Rimanente`)**:
+  - Riorganizzata la barra inferiore di stato e avanzamento: mostra già **prima** di avviare il backup il tempo stimato (`⏱ Tempo stimato (ZIP/LZMA): ~...`) calcolato in base a dimensioni, numero file e archivi invariati, e **durante** il backup aggiorna in tempo reale tempo trascorso, tempo rimanente stimato e percentuale sopra la barra di avanzamento a larghezza piena.
+- **Sincronizzazione Salvataggi Multi-PC (`Sincronizza PC ⇄`) e Compatibilità Totale tra PC diversi** (`game_save_backup/path_utils.py`, `game_save_backup/config_store.py`, `game_save_backup/backup_engine.py`, `game_save_backup/restore_engine.py`, `game_save_backup/ui.py`):
+  - **Rimappatura automatica dei percorsi tra PC diversi**: rimappa automaticamente i percorsi con nomi utente Windows differenti (`C:\Users\<AltroUtente>\...`), account/dischi Steam `userdata\<account>\<AppID>` differenti e librerie/dischi di installazione giochi differenti (es. `G:\Giochi\<Gioco>\SaveData` su PC 1 ↔ `D:\Games\<Gioco>\SaveData` su PC 2).
+  - **Riconciliazione `entry_id` e tutela dei giochi esclusivi di altri PC**: i giochi presenti su più PC vengono riconosciuti come la stessa voce senza mai creare duplicati in `Corrente`, mentre i giochi installati solo su un altro PC compaiono come `Solo in backup (da <PC>)`, vengono preservati e ri-verificati automaticamente in `Corrente` ad ogni backup e mantengono intatto il loro percorso in `config.json`.
+  - **Rilevamento stato sincronizzazione (`SyncState`) e pulsante `Sincronizza PC ⇄`**: confronta file, timestamp (`mtime_ns`) e hash `SHA-256` tra il PC attuale e `Corrente/manifest.json`, evidenziando i salvataggi più recenti provenienti da un altro PC (`⬇ Backup più recente`), quelli più recenti sul PC locale (`⬆ Locale più recente`) e quelli già allineati (`✓ Sincronizzato`), con filtro dedicato `"Da sincronizzare"` e protezione anti-sovrascrittura prima del backup.
+
+---
+
+## [1.3.0] - 2026-11-15
+
+### Refactoring Interfaccia, Gerarchia Controlli & Dettagli Inline
+- **Barra superiore unificata (`corner_radius=12`)** (`game_save_backup/ui.py`, `game_save_backup/icon_manager.py`):
+  - Rimosso il riquadro laterale rettangolare in alto a sinistra e integrati emblema vettoriale (`28x28` + icona finestra taskbar `64x64`), nome **GameSaveVault**, schede di navigazione (`Salvataggi`, `Aggiungi`, `Ripristina`, `Librerie`, `Impostazioni`) e badge stato backup `Corrente` / PC in un'unica barra coerente con gli angoli arrotondati delle card.
+- **Nuova gerarchia pulsanti e allineamenti** (`game_save_backup/ui.py`):
+  - Spostato il pulsante principale **Avvia Backup e Verifica** in alto nella barra operativa della schermata `Salvataggi`, allineato esattamente sopra i controlli **`Cambia...` / `Apri`** e **`Sel. tutti` / `Desel. tutti`**.
+  - Separato il pannello **Log & Problemi** in un cassetto comprimibile in basso (`Log & Problemi (N) ▸`, che si illumina in ambra in caso di avvisi o errori), lasciando massimo spazio verticale alla lista giochi.
+  - Migliorata e uniformata la palette semantica dei pulsanti (`#16A34A` azione backup, `#2563EB` navigazione/scansione/espansione, slate neutro per azioni di utilità).
+- **Pulsanti di riga arrotondati e allineati al pixel (`196 px`)**:
+  - Sostituiti i vecchi blocchi rettangolari con pillole arrotondate anti-aliased opache (`Apri` `54px`, `Info` `52px`, `Ignora`/`Rimuovi`/`Elimina` `80px`, più `Espandi (N) ▸` / `Riduci ▾` largo esattamente `196 px`) allineate al singolo pixel tra header gruppo, righe singole e sottorighe.
+- **Scorrimento Orizzontale (asse X) & Marquee automatico al passaggio del mouse**:
+  - Ridimensionando la finestra fino a `780×560` (o allargando le colonne con `⋮`), compare automaticamente la scrollbar orizzontale sincronizzata (anche con `Shift + Rotellina`) che sposta insieme intestazioni e righe.
+  - Rimossa la dicitura testuale `(trascina ⋮ per ridimensionare)` dall'intestazione `Percorsi salvataggi` e aggiunto lo scorrimento fluido automatico (*hover marquee*) sui percorsi e nomi che superano la larghezza della cella.
+- **Menu espansi gerarchici & Spunta a tre stati (tri-state)**:
+  - Le voci espanse di un gruppo mostrano ora chiaramente la propria natura di elementi annidati tramite cornice blu collegata al padre, barra verticale sinistra, rientro delle spunte e connettori ad albero **`├─` / `└─`**.
+  - Aggiunta la spunta intermedia con trattino (`—`) sull'intestazione del gruppo quando solo una parte delle sottovoci è selezionata.
+- **Dettagli `Info` inline apribili/richiudibili sulla riga**:
+  - Premere `Info` (o cliccare su nome/percorso/stato) apre un pannello dettagli direttamente sotto la riga selezionata con pulsanti **Copia percorso** e **Chiudi ✕**; ripremere `Info` sulla stessa riga lo richiude immediatamente.
+
+---
+
+## [1.2.0] - 2026-11-15
+
+### Unico Launcher senza terminale, Zero Lag su Ingrandisci/Ripristina & Icone 68x40
+- **Unico launcher diretto senza terminale (`Avvia GameSaveVault.pyw`)**:
+  - Rimossi i launcher ridondanti e mantenuto il solo **`Avvia GameSaveVault.pyw`**, associato nativamente a `pyw.exe` / `pythonw.exe` (sottosistema GUI di Windows: non apre né fa lampeggiare mai il prompt dei comandi e imposta `sys.dont_write_bytecode = True`).
+- **Tabella nativa Zero-Lag (Ingrandisci / Ripristina in basso istantanei e scroll a 120 FPS)** (`game_save_backup/ui.py`):
+  - Sostituiti i ~480 widget `CTkCanvas` della lista principale con un `tk.Canvas` nativo e righe `tk.Frame` / `tk.Label` senza callback Python `<Configure>` per singola cella: cliccare **Ingrandisci** o **Ripristina in basso** ridimensiona la finestra istantaneamente (`< 3 ms`) senza alcun lag.
+  - **Nomi e percorsi mai troncati + Colonne ridimensionabili (`⋮`)**: rimosso ogni troncamento `…` sui titoli dei giochi e sui percorsi di salvataggio; aggiunte maniglie trascinabili **`⋮`** nell'intestazione (`Gioco / App`, `Percorsi salvataggi`, `Dim.`, `Stato`) per allargare o stringere liberamente le colonne con il mouse.
+  - **Allineamento e pulsanti uniformi**: larghezze colonna bloccate al pixel tra intestazione, gruppi, righe singole e sottorighe; pulsanti `Apri`, `Info`, `Ignora`/`Rimuovi`/`Elimina` uniformati e pulsante `Espandi (N) ▸` / `Riduci ▾` calibrato sulla stessa identica larghezza complessiva.
+- **Icone più grandi (`68x40` px), senza righe nere allo scroll e copertura completa** (`game_save_backup/icon_manager.py`):
+  - **Eliminazione riga nera durante lo scroll veloce**: le icone vengono ora composte su sfondo `RGB` opaco (`#1B263B` / `#F8FAFC`) anziché `RGBA` con maschera di trasparenza a 1-bit di Windows, eliminando qualsiasi artefatto grafico durante lo scorrimento rapido.
+  - **Copertura icone per tutti i giochi (54/54 titoli di gioco)**: oltre alla cache Steam e al CDN diretto, `IconManager` ora interroga la **Steam Store Search API** (risolvendo gli asset con hash di **Forza Horizon 6**, **RIDE 6**, **Upload Labs**, **Little Friends: Puppy Island**), legge gli splash/loghi locali dai dischi di installazione (`G:\Fortnite`, `G:\Forza Horizon 6`, `G:\XboxGames\Minecraft for Windows`, `G:\RIDE 6`) e scarica le copertine da **Wikipedia REST API** per i titoli non-Steam/console (**Mario Kart 8 Deluxe**, **Super Mario 3D Land**, **PC Building Simulator 2**).
+
+### Separazione Cartelle Studio, Nomi Reali Giochi & Recupero Vecchi Backup
+- **Divisione automatica delle cartelle Studio/Publisher nei singoli giochi** (`game_save_backup/discovery.py`):
+  - Cartelle contenitore come `CD Projekt Red`, `Colossal Order`, `Red Dot Games`, `Frontier Developments`, `Daedalic Entertainment GmbH`, `Epic Games Publishing`, `Flashbulb`, `Genesz`, `Animal Shelter Team`, `Dry Cactus`, `Ndemic Creations`, `Playsport Games`, `Redbeet Interactive`, `Squad`, `TDR`, `The Irregular Corp`, `mkarpenko`, `Studio14b` (oltre alla struttura standard Unity `LocalLow\<Studio>\<Gioco>`) vengono ora espanse nei singoli giochi figli.
+  - In questo modo **`CD Projekt Red` non appare più separato da `Cyberpunk 2077`**, ma tutti i 5 percorsi di `Cyberpunk 2077` (`Public/CODEX`, `Public/RUNE`, `Documents`, `AppData/Local`, `Saved Games`) confluiscono in un'unica scheda **`Cyberpunk 2077`**, mentre `Colossal Order` viene diviso correttamente in **`Cities: Skylines`** e **`Cities: Skylines II`**, e `Red Dot Games` in **`Car Mechanic Simulator 2018`** e **`Car Mechanic Simulator 2021`**.
+  - Escluse cartelle di telemetria/crash o launcher privi di salvataggi (`REDEngine`, `GOG.com`, `KSPLauncher`) e profili `VALVE` vuoti con solo `SteamUserID.cfg`.
+- **Catalogo nomi canonici + AppID Steam per codename e cartelle grezze** (`game_save_backup/grouping.py`):
+  - Mappati oltre 70 codename e cartelle tecniche ai veri titoli dei giochi (con copertina Steam automatica): `motogp20`..`motogp24` → **MotoGP 20..24**, `ride4`..`ride6` → **RIDE 4..6**, `GSS2` → **Gas Station Simulator** (`1149620`), `Goat2` → **Goat Simulator 3** (`850190`), `3353` (`Goldberg UplayEmu`) → **Watch Dogs: Legion** (`2239550`), `VACE\1511630` → **TrackDayR** (`1511630`), `CarDealerSimulator` → **Car Dealer Simulator** (`2404880`), `PCBS2`/`PBS2` → **PC Building Simulator 2**, `AcTools Content Manager` → **Assetto Corsa** (`244210`), `PresidentSim` → **I Am Your President** (`844980`), ecc.
+- **Scansione dischi secondari (`G:\`, `I:\`) ed emulatori console (Yuzu / Citra)**:
+  - Rilevamento automatico dei dischi secondari con giochi installati (`G:\`, `I:\`).
+  - Aggiunto supporto automatico per **Nintendo Switch (Yuzu)** (`AppData\Roaming\yuzu\nand\user\save`, con riconoscimento TitleID per **Mario Kart 8 Deluxe** e **Little Friends: Puppy Island**) e **Nintendo 3DS (Citra)** (`AppData\Roaming\Citra\sdmc\Nintendo 3DS`, incluso **Super Mario 3D Land**).
+- **Recupero salvataggi di giochi disinstallati dai vecchi archivi `.zip` (`OneDrive\Data`)** (`game_save_backup/restore_engine.py`):
+  - Analizzati gli archivi storici in `%ONEDRIVE%\Data` e recuperati automaticamente in `Corrente` (con verifica CRC32 + SHA-256) i salvataggi dei giochi disinstallati presenti solo nei vecchi backup: **PC Building Simulator 2** (`PBS2/`, 6 file `.binary`, unito sotto la scheda `PC Building Simulator 2` come `Solo in backup`) e **F1 22 (Public/CODEX - 1692250)** (8 file, unito sotto la scheda `F1 22` come `Solo in backup`).
+
+---
+
+## [1.1.0] - 2026-11-15
+
+### Interfaccia, UX & Tema
+- **Tema Scuro ad alto contrasto (default)**: palette dedicata (`Dark`, con possibilità di scegliere `Light` o `System` dalle Impostazioni), contrasto migliorato sulla barra intestazione colonne (`Sel | Icona | Gioco / App | Percorsi salvataggi | Dim. | Stato | Azioni`) e sulle righe.
+- **Navigazione a schermate interne (senza popup)**: introdotta barra laterale con 5 viste integrate nella finestra principale (`Salvataggi`, `Aggiungi cartella`, `Ripristina`, `Cartelle Giochi`, `Impostazioni`), cassetto inline per i dettagli di una voce e banner inline per i risultati del backup (le finestre di dialogo restano solo per le conferme critiche/distruttive).
+- **Raggruppamento per gioco** (`game_save_backup/grouping.py`): i giochi con più cartelle di salvataggio (es. `AppData/Roaming` + `Documents/My Games`, oppure `Steam userdata` + `CODEX`/`RUNE`/`Goldberg`) vengono uniti in un'unica scheda espandibile con spunta di gruppo e dettagli espandibili per singolo percorso.
+- **Icone e copertine giochi** (`game_save_backup/icon_manager.py`): aggiunta generazione di badge/emblemi grafici con Pillow e download/cache automatica delle copertine Steam ufficiali (`data/icons_cache/`) partendo prima dalla cache locale di Steam.
+
+### Portabilità Multi-PC & Impostazioni
+- **Portabilità percorsi Windows** (`game_save_backup/path_utils.py`): `config.json` e `manifest.json` salvano i percorsi noti con segnaposto portatili (`%APPDATA%`, `%LOCALAPPDATA%`, `%LOCALLOW%`, `%DOCUMENTS%`, `%SAVED_GAMES%`, `%PUBLIC_DOCS%`, `%ONEDRIVE%`, `%USERPROFILE%`).
+- **Profili per singolo PC (`machine_overrides`)**: impostazioni specifiche come la cartella di destinazione e le `Cartelle Giochi` vengono associate al nome del PC corrente, così la stessa cartella su OneDrive può essere aperta da più PC senza conflitti.
+- **Rimappatura automatica in ripristino**: ripristinando su un nuovo PC un backup creato su un altro utente Windows, i percorsi vengono adattati automaticamente al profilo utente del PC attuale.
+- **Bootstrap migliorato**: `app.py` installa automaticamente all'avvio sia `customtkinter` che `Pillow` se mancanti; `avvia.bat` usa `python -B` (evitando cartelle `__pycache__` in OneDrive) e supporta il launcher `py -3`.
+- **Nuove Impostazioni**: tema grafico, toggle raggruppamento, toggle download icone, preset rapidi destinazione (`OneDrive\Data`, `Documenti PC`, `Portatile`), numero backup precedenti conservati (`1`–`5`, default `2`), toggle scansione euristica, gestione individuale/globale delle voci ignorate, pulizia cache icone, esporta/importa configurazione JSON.
+
+---
+
+## [1.0.0] - 2026-11-15
+
+### Rilascio iniziale
+- **Motore di ricerca automatica** (`game_save_backup/discovery.py`):
+  - Ufficiali: Steam `userdata` (tutti gli AppID presenti), Ubisoft Connect, Xbox/Store (`Packages\...\SystemAppData\wgs`), `Minecraft Bedrock\Users`, `.minecraft\saves`, PrismLauncher, ModrinthApp, CurseForge.
+  - Emulatori / Non comprati: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Public\Documents\Steam` (`CODEX`, `RUNE`, ecc.), `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`.
+  - Salvataggi portatili nelle cartelle di installazione giochi (`steam_settings/local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini`, sottocartelle `ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.).
+  - Lista base iniziale + scansione euristica (`Candidato`) con esclusione automatica delle cartelle di sistema/browser.
+- **Risoluzione nomi Steam AppID** (`game_save_backup/steam_resolver.py`): lettura dei file `appmanifest_*.acf` locali e lookup opzionale online con cache offline (`data/appid_cache.json`).
+- **Motore di backup, rotazione e verifica** (`game_save_backup/backup_engine.py`):
+  - Cartella fissa `Corrente` + rotazione sicura degli storici precedenti (`Precedente_1`, `Precedente_2`).
+  - Compressione massima (`ZIP_DEFLATED` livello `9` o `LZMA` opzionale).
+  - Verifica integrità completa post-compressione su ogni singolo file (`testzip()` CRC32 + verifica dimensione + verifica **SHA-256**), con auto-riparazione se un archivio precedente è danneggiato.
+  - Conservazione automatica e visibilità in lista dei giochi non più presenti su PC (`Solo in backup`).
+- **Ripristino guidato** (`game_save_backup/restore_engine.py`): ripristino da qualsiasi snapshot verso percorsi originali o personalizzati, copia di sicurezza `.pre_restore_*` opzionale, protezione zip-slip e verifica SHA-256 post-estrazione.
