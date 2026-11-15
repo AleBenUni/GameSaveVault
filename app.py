@@ -176,12 +176,16 @@ def main() -> int:
         except Exception:
             pass
 
-    if not ensure_dependencies():
-        return 1
+    if not getattr(sys, "frozen", False):
+        if not ensure_dependencies():
+            return 1
 
     from game_save_backup.ui import GameSaveBackupApp
 
-    app_dir = Path(__file__).resolve().parent
+    if getattr(sys, "frozen", False):
+        app_dir = Path(sys.executable).resolve().parent
+    else:
+        app_dir = Path(__file__).resolve().parent
     data_dir = app_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
