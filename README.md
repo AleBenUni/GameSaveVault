@@ -4,8 +4,13 @@
 
 ---
 
-## 1. Avvio rapido senza terminale (anche su altri PC)
+## 1. Avvio rapido senza terminale (versione portatile `.exe` o da sorgenti)
 
+### Opzione A — Versione compilata standalone (consigliata, senza Python)
+1. Scarica l'archivio `GameSaveVault-v1.6.0-win64.zip` dalle **Releases** di GitHub ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
+2. Fai doppio clic su **`GameSaveVault.exe`**: l'app si avvia direttamente senza console e salva configurazione e cache nella cartella locale **`data\`** accanto all'eseguibile.
+
+### Opzione B — Avvio da codice sorgente Python
 1. Apri la cartella `GameSaveVault` e fai doppio clic su **`Avvia GameSaveVault.pyw`**.
    - Essendo un file `.pyw` (associato a `pyw.exe` / `pythonw.exe`), avvia direttamente l'interfaccia grafica di Windows **senza mai aprire né far lampeggiare il terminale**.
 2. **Requisito unico**: su Windows deve essere installato **Python 3.10+** (con `Add Python to PATH` spuntato).
@@ -19,18 +24,19 @@ Ogni volta che premi **Scansiona PC**, l'app cerca i salvataggi in 5 livelli sen
 
 1. **Piattaforme ufficiali**:
    - **Steam (`userdata`)**: scansiona *tutte* le cartelle numeriche `<AppID>` dentro `Steam\userdata\<account_id>`, inclusi eventuali titoli salvati lì da emulatori pur non essendo comprati su Steam.
-   - **Minecraft**: `AppData\Roaming\Minecraft Bedrock\Users`, `.minecraft\saves`, più eventuali istanze di PrismLauncher, ModrinthApp, CurseForge e vecchi percorsi UWP se presenti.
-   - **Ubisoft Connect** (`savegames`) e **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` non vuoti).
+   - **Minecraft (isolamento per singolo mondo)**: separa ogni mondo di **`Minecraft Bedrock`** (`AppData\Roaming\Minecraft Bedrock\Users`, inclusi `Shared` e mappatura automatica XUID tra PC diversi), **`2Minecraft Bedrock`**, **Minecraft Java** (`.minecraft\saves`), istanze **PrismLauncher / ModrinthApp / CurseForge** e vecchi percorsi **Legacy UWP**, migrando automaticamente eventuali archivi legacy multi-mondo in salvataggi per singolo mondo.
+   - **Ubisoft Connect** (`savegames`), **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` non vuoti), **Ryujinx**, **Godot** (`app_userdata`) e **Ren'Py**.
 2. **Emulatori / Giochi non comprati**:
    - `AppData\Roaming`: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Steam\CODEX`, `Steam\RUNE`, `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`, `CreamAPI`.
    - `C:\Users\Public\Documents\Steam` (`CODEX`, `RUNE`, `EMPRESS`, `GOLDBERG`, `FLT`, ecc.) e relative cartelle in `Documents`.
 3. **Cartelle di installazione dei giochi ("percorso dell'app")**:
    - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `G:\Giochi`).
    - Legge file come `steam_settings\local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini` e controlla sottocartelle note (`ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.) prelevando **solo la cartella dei salvataggi** e mai i GB del gioco.
-4. **Lista base & cartelle dedicate**:
-   - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games`.
-5. **Scansione euristica (`Candidati`)**:
-   - Esplora rapidamente `Documents` e `AppData` ignorando programmi di sistema/browser (Microsoft, Google, NVIDIA, Discord, cache, ecc.) e segnala eventuali cartelle con file `.sav`, `.sl2`, `Saves` come **Candidati** (deselezionati per default: sei tu a decidere se spuntarli o ignorarli).
+4. **Lista base, cartelle dedicate & split studi**:
+   - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games` (con split intelligente per cartelle di studio che evita di dividere giochi singoli con sottocartelle `Saved`, `SaveGames` o slot numerici).
+5. **Scansione euristica profonda (`Candidati` e auto-promozione)**:
+   - Esplora in profondità (fino a 3 livelli e 450 elementi per radice) `Documents` e `AppData` filtrando rumore, cache, Sentry/crash dump, log e launcher già gestiti.
+   - Rileva segnali forti (`steam_autocloud.vdf`, ID Steam64, Unreal `Saved/SaveGames`, `ConnectedStorage`) promuovendoli automaticamente o proponendo le cartelle con file di salvataggio come **Candidati** (su un nuovo PC, i candidati già presenti in `Corrente/manifest.json` vengono confermati in automatico).
 
 ### Raggruppamento intelligente, divisione cartelle Studio e nomi reali
 - **Divisione automatica delle cartelle Studio/Publisher**: quando uno sviluppatore raggruppa i salvataggi sotto il nome dello studio (es. `CD Projekt Red\Cyberpunk 2077`, `Colossal Order\Cities_ Skylines` e `Cities Skylines II`, `Red Dot Games\Car Mechanic Simulator 2018` e `2021`, `Frontier Developments\Jurassic World Evolution 2`), GameSaveVault separa automaticamente i singoli giochi figli. Così **`CD Projekt Red` e `Cyberpunk 2077` non sono più separati**, ma tutti i 5 percorsi di `Cyberpunk 2077` sono uniti sotto un'unica scheda.
@@ -84,7 +90,7 @@ Nella cartella di destinazione (default `OneDrive\Data\GameSavesBackup`):
 
 ## 4. Schermate dell'app
 
-- **Salvataggi**: lista principale (raggruppata o piatta) renderizzata su singolo canvas a zero sfarfallio, barre **`Destinazione:`** e **`Cerca:`**, menu **Filtri a selezione multipla** (`Selezionati`, `Ufficiali`, `Emulatori`, `Cartella Gioco`, `Sistema`, `Candidati`, `Personalizzati`, `Solo in backup`, `Con problemi / Pesanti`), pulsante principale **Avvia Backup e Verifica** (che durante l'esecuzione lascia spazio a **Pausa ⏸ / Riprendi ▶** e **Annulla ✕**), badge **Tempo stimato** (prima e durante il backup), barra avanzamento e cassetto comprimibile **Log & Problemi**. Cliccando su **Info** (o su nome/percorso/stato) si apre un pannello dettagli arrotondato direttamente sotto la riga con pulsanti **Copia** e **Chiudi ✕** allineati ai pulsanti della riga sopra; cliccare di nuovo **Info** lo richiude.
+- **Salvataggi**: lista principale (raggruppata o piatta) renderizzata su singolo canvas a zero sfarfallio, barre **`Destinazione:`** e **`Cerca:`**, menu **Filtri a selezione multipla** (`Selezionati`, `Da sincronizzare`, `Ufficiali`, `Emulatori`, `Cartella Gioco`, `Sistema`, `Candidati`, `Personalizzati`, `Solo in backup`, `Con problemi / Pesanti`), pulsante principale **Avvia Backup e Verifica** (che durante l'esecuzione lascia spazio a **Pausa ⏸ / Riprendi ▶** e **Annulla ✕**), badge **Tempo stimato** (prima e durante il backup), barra avanzamento e cassetto comprimibile **Log & Problemi**. Cliccando su **Info** (o su nome/percorso/stato) si apre un pannello dettagli arrotondato direttamente sotto la riga con pulsanti **Copia** e **Chiudi ✕** allineati ai pulsanti della riga sopra; cliccare di nuovo **Info** lo richiude.
 - **Aggiungi cartella**: permette di aggiungere manualmente qualsiasi cartella salvataggi scegliendo nome, categoria e note.
 - **Ripristina**: consente di scegliere uno snapshot (`Corrente`, `Precedente_1`, `Precedente_2`, ...), selezionare i giochi e ripristinarli nei percorsi originali (adattati automaticamente anche su un altro PC) oppure in una cartella personalizzata, con copia di sicurezza `.pre_restore_*` opzionale e verifica **SHA-256** post-estrazione.
 - **Cartelle Giochi**: gestisce le cartelle principali dove installi giochi non-Steam / portatili, con pulsante **Rileva su questo PC** per riconoscere automaticamente dischi e librerie locali.
@@ -129,13 +135,19 @@ Se tieni `GameSaveVault` e/o la cartella di backup dentro **OneDrive**, su un NA
 2. **Giochi uguali e giochi diversi tra più PC**:
    - **Giochi installati su entrambi i PC**: condividono automaticamente lo stesso identificativo in `Corrente`, confrontando data di modifica (`mtime_ns`) e impronta `SHA-256` dei file;
    - **Giochi installati solo su un altro PC**: compaiono con stato **`Solo in backup (da <NomePC>)`** e vengono **conservati e ri-verificati automaticamente** in `Corrente` ogni volta che fai backup da questo PC, senza mai andare persi né sovrascrivere il loro percorso in `config.json`.
-3. **Sincronizzazione con un clic (`Sincronizza PC ⇄`) e protezione anti-sovrascrittura**:
-   - Premendo **`Sincronizza PC ⇄`** nella schermata `Salvataggi` (che si illumina mostrando `Sincronizza PC (N ⬇)` quando rileva salvataggi più recenti fatti da un altro PC), si apre il riepilogo completo di:
-     - **⬇ Da scaricare su questo PC**: salvataggi più recenti nel backup `Corrente` rispetto al disco locale;
+3. **Sincronizzazione con un clic (`Sincronizza PC ⇄`), Risoluzione Conflitti Multi-PC e pulizia sicura**:
+   - Premendo **`Sincronizza PC ⇄`** nella schermata `Salvataggi` (che si illumina mostrando `Sincronizza PC (N ⬇)` o segnala `⚠ Conflitto Multi-PC` quando rileva modifiche divergenti), si apre il riepilogo completo di:
+     - **⚠ Conflitti Multi-PC** (modifiche sia locali su questo PC che remote nell'ultimo backup da un altro PC rispetto all'ultima baseline sincronizzata);
+     - **⬇ Da scaricare su questo PC**: salvataggi più recenti nel backup `Corrente` rispetto al disco locale (con supporto Timestamp accurato anche per file molto grandi);
      - **⬆ Da salvare nel backup**: salvataggi più recenti o nuovi creati su questo PC;
      - **✓ Già allineati** e **📦 Solo in backup (altri PC)**;
-   - Puoi sincronizzare tutto in un clic (**scarica i salvataggi più recenti dall'altro PC creando una copia `.pre_restore_*` di sicurezza + aggiorna il backup con i tuoi progressi locali**) oppure solo scaricare;
-   - Se premi `Avvia Backup e Verifica` mentre nel backup `Corrente` ci sono salvataggi più recenti provenienti da un altro PC, un avviso ti protegge dal sovrascriverli per errore permettendoti di sincronizzarli prima.
+   - In caso di **Conflitto Multi-PC**, un modal dedicato permette di scegliere per ciascuna voce tra:
+     - **Scarica da backup** (sovrascrive il salvataggio locale dopo copia `.pre_restore_*` di sicurezza),
+     - **Mantieni questo PC** (aggiorna il backup con la versione locale), oppure
+     - **Tieni entrambi i mondi** per i mondi **Minecraft Java, Bedrock e `2Minecraft Bedrock`**: clona in locale il mondo confliggente in un nuovo slot univoco (preservando nome/prefisso) prima di scaricare la versione remota, evitando ogni perdita di mondi tra PC fisso e portatile;
+   - Dopo ogni ripristino o sync pull verificato su cartelle esistenti, l'app rimuove in sicurezza eventuali file obsoleti di database LevelDB/SQLite (`.ldb`, `.log`, `MANIFEST-*`, `CURRENT`, WAL/SHM/journal, lock e file orfani) preservando sempre eventuali `.exe`/`.dll`.
+   - Puoi sincronizzare tutto in un clic (**scarica i salvataggi più recenti dall'altro PC + aggiorna il backup con i tuoi progressi locali**) oppure solo scaricare;
+   - Se premi `Avvia Backup e Verifica` mentre nel backup `Corrente` ci sono salvataggi più recenti o in conflitto provenienti da un altro PC, l'app ti avvisa prima permettendoti di gestire la sincronizzazione senza sovrascritture accidentali.
 
 ---
 

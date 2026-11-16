@@ -1,0 +1,1430 @@
+"""Backup engine: pre-flight sizing, max-compression ZIP, SHA-256 verification, and 3-slot rotation."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import time
+import zipfile
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from .config_store import (
+    _cross_pc_match_keys,
+    build_sync_baseline_entry,
+    compute_manifest_files_signature,
+    load_manifest_if_exists,
+)
+from .minecraft_utils import expand_legacy_minecraft_manifest, is_ignored_temp_or_safety_dir
+from .models import (
+    BackupRunReport,
+    EntryStatus,
+    GameBackupResult,
+    SaveEntry,
+    SyncState,
+    VerifiedFileRecord,
+)
+from .path_utils import get_machine_id
+
+CHUNK_SIZE = 1024 * 1024  # 1 MB streaming buffer
+CURRENT_DIR_NAME = "Corrente"
+PREV_1_DIR_NAME = "Precedente_1"
+PREV_2_DIR_NAME = "Precedente_2"
+STAGING_DIR_NAME = "_InCorso"
+
+
+def format_bytes(num_bytes: Optional[int]) -> str:
+    if num_bytes is None:
+        return "—"
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} TB"
+
+
+def sanitize_filename(name: str, fallback: str = "backup") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name).strip(" .")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:90]
+
+
+def make_zip_rel_path(entry: SaveEntry) -> str:
+    cat = sanitize_filename(entry.source_type.value, "Altro")
+    base = sanitize_filename(entry.name, entry.entry_id)
+    short_id = entry.entry_id[:6]
+    return f"{cat}/{base}__{short_id}.zip"
+
+
+def estimate_entry_work_seconds(
+    size_bytes: int,
+    file_count: int,
+    is_unchanged: bool = False,
+    compression_mode: str = "standard",
+    is_preserved_only: bool = False,
+) -> float:
+    """Estimate wall-clock seconds needed to process a single entry during backup.
+
+    Distinguishes three real physical regimes:
+    - Preserved archive (copy .zip + verify SHA-256 stream): ~150 MB/s + 0.7 ms/file + 25 ms base
+    - Unchanged local entry (hash local files + copy .zip + verify SHA-256 stream): ~95 MB/s + 1.1 ms/file + 35 ms base
+    - Modified/new local entry (hash + Deflate-9 or LZMA compress + verify SHA-256):
+        * Deflate-9 ('standard'): ~12.8 MB/s combined + 2.6 ms/file + 60 ms base
+        * LZMA ('max'/'lzma'): ~3.1 MB/s combined + 3.4 ms/file + 80 ms base
+    """
+    sz = float(max(0, size_bytes))
+    fc = float(max(1, file_count))
+    mb = sz / (1024.0 * 1024.0)
+
+    if is_preserved_only:
+        return 0.025 + (mb / 150.0) + (fc * 0.0007)
+
+    if is_unchanged:
+        return 0.035 + (mb / 95.0) + (fc * 0.0011)
+
+    mode = str(compression_mode).strip().lower()
+    is_lzma = mode in ("max", "lzma") or mode.startswith("max")
+    if is_lzma:
+        return 0.080 + (mb / 3.1) + (fc * 0.0034)
+    return 0.060 + (mb / 12.8) + (fc * 0.0026)
+
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _inspect_local_dir(
+    path: Path, cancel_event: Optional[threading.Event] = None
+) -> Tuple[int, int, int, List[Tuple[str, int, int, Path]], List[str]]:
+    """Return (total_bytes, file_count, latest_mtime_ns, file_tuples, errors) without following symlinks."""
+    total_bytes = 0
+    file_count = 0
+    latest_mtime_ns = 0
+    files: List[Tuple[str, int, int, Path]] = []
+    errors: List[str] = []
+    stack = [path]
+
+    while stack:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for item in it:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    if item.is_symlink():
+                        continue
+                    if is_ignored_temp_or_safety_dir(item.name):
+                        continue
+                    try:
+                        if item.is_file(follow_symlinks=False):
+                            st = item.stat(follow_symlinks=False)
+                            total_bytes += st.st_size
+                            file_count += 1
+                            if st.st_mtime_ns > latest_mtime_ns:
+                                latest_mtime_ns = st.st_mtime_ns
+                            rel = os.path.relpath(item.path, path).replace("\\", "/")
+                            files.append((rel, st.st_size, st.st_mtime_ns, Path(item.path)))
+                        elif item.is_dir(follow_symlinks=False):
+                            stack.append(Path(item.path))
+                    except OSError as exc:
+                        errors.append(f"{item.path}: {exc}")
+        except OSError as exc:
+            errors.append(f"{cur}: {exc}")
+
+    return total_bytes, file_count, latest_mtime_ns, files, errors
+
+
+def compute_dir_size(path: Path, cancel_event: Optional[threading.Event] = None) -> Tuple[int, int, List[str]]:
+    """Return (total_bytes, file_count, errors) without following symlinks."""
+    total_b, fcount, _, _, errs = _inspect_local_dir(path, cancel_event=cancel_event)
+    return total_b, fcount, errs
+
+
+def _determine_entry_sync_state(
+    local_files: List[Tuple[str, int, int, Path]],
+    local_latest_mtime_ns: int,
+    mitem: Optional[dict],
+    cancel_event: Optional[threading.Event] = None,
+) -> SyncState:
+    """Compare local directory files against a Corrente manifest entry across PCs."""
+    if not mitem:
+        return SyncState.LOCAL_ONLY
+
+    prev_files = mitem.get("files")
+    backup_mtime_ns = int(mitem.get("latest_mtime_ns", 0) or 0)
+    if isinstance(prev_files, list) and prev_files and backup_mtime_ns <= 0:
+        backup_mtime_ns = max((int(f.get("mtime_ns", 0) or 0) for f in prev_files if isinstance(f, dict)), default=0)
+
+    if not isinstance(prev_files, list):
+        return SyncState.IN_SYNC
+
+    if len(prev_files) != len(local_files):
+        if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
+            return SyncState.BACKUP_NEWER
+        return SyncState.LOCAL_NEWER
+
+    prev_map: Dict[str, Tuple[int, int, str]] = {}
+    for f in prev_files:
+        if isinstance(f, dict) and "rel_path" in f:
+            prev_map[str(f["rel_path"])] = (
+                int(f.get("size", 0)),
+                int(f.get("mtime_ns", 0)),
+                str(f.get("sha256", "")),
+            )
+
+    needs_hash_check: List[Tuple[Path, str, int, int]] = []
+    for rel, sz, mt_ns, fpath in local_files:
+        old = prev_map.get(rel)
+        if old is None or old[0] != sz:
+            if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
+                return SyncState.BACKUP_NEWER
+            return SyncState.LOCAL_NEWER
+        # If mtime differs by more than 1ms, or file is small (< 8 MB), verify SHA-256 to be 100% certain
+        if abs(mt_ns - old[1]) > 1_000_000 or sz <= 8 * 1024 * 1024:
+            needs_hash_check.append((fpath, old[2], mt_ns, old[1]))
+
+    # Cap pre-flight hash verification to 96 MB total so UI scan remains sub-second
+    hashed_bytes = 0
+    for fpath, expected_sha, mt_ns, old_mt_ns in needs_hash_check:
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        try:
+            st_sz = fpath.stat().st_size
+            if hashed_bytes + st_sz > 96 * 1024 * 1024:
+                # Never silently report IN_SYNC when an unhashed file's timestamp shifted significantly
+                if abs(mt_ns - old_mt_ns) > 2_500_000_000 or old_mt_ns <= 0:
+                    if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
+                        return SyncState.BACKUP_NEWER
+                    return SyncState.LOCAL_NEWER
+                continue
+            hashed_bytes += st_sz
+            if sha256_file(fpath) != expected_sha:
+                if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
+                    return SyncState.BACKUP_NEWER
+                return SyncState.LOCAL_NEWER
+        except OSError:
+            continue
+
+    return SyncState.IN_SYNC
+
+
+def analyze_entries(
+    entries: List[SaveEntry],
+    heavy_warning_mb: int,
+    progress_cb: Optional[Callable[[int, int, SaveEntry], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    current_manifest: Optional[dict] = None,
+    game_library_roots: Optional[List[str]] = None,
+    snapshot_dir: Optional[Path] = None,
+    sync_baselines: Optional[Dict[str, dict]] = None,
+) -> None:
+    """Populate size, file_count, multi-PC sync_state, and pre-flight warning/missing status on entries in-place."""
+    threshold_bytes = max(1, heavy_warning_mb) * 1024 * 1024
+    total = len(entries)
+
+    expanded_manifest, _ = expand_legacy_minecraft_manifest(current_manifest, snapshot_dir=snapshot_dir)
+    manifest_by_id: Dict[str, dict] = {}
+    manifest_key_to_item: Dict[str, dict] = {}
+    if expanded_manifest and isinstance(expanded_manifest.get("entries"), list):
+        for item in expanded_manifest["entries"]:
+            if isinstance(item, dict) and item.get("entry_id"):
+                eid = str(item["entry_id"])
+                manifest_by_id[eid] = item
+                for mk in _cross_pc_match_keys(str(item.get("source_path", "")), game_library_roots):
+                    manifest_key_to_item.setdefault(mk, item)
+
+    for idx, entry in enumerate(entries, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        p = Path(entry.source_path) if entry.source_path else None
+        try:
+            is_dir = p is not None and p.is_dir()
+        except OSError as exc:
+            entry.exists = False
+            entry.size_bytes = None
+            entry.file_count = None
+            entry.status = EntryStatus.INACCESSIBLE
+            entry.status_detail = f"Errore accesso percorso: {exc}"
+            if progress_cb is not None:
+                progress_cb(idx, total, entry)
+            continue
+
+        mitem = manifest_by_id.get(entry.entry_id)
+        if mitem is None and entry.source_path:
+            for ek in _cross_pc_match_keys(entry.source_path, game_library_roots):
+                if ek in manifest_key_to_item:
+                    mitem = manifest_key_to_item[ek]
+                    break
+
+        if not is_dir:
+            entry.exists = False
+            entry.size_bytes = None
+            entry.file_count = None
+            if entry.in_current_backup or mitem is not None:
+                entry.in_current_backup = True
+                entry.status = EntryStatus.ARCHIVED_ONLY
+                entry.sync_state = SyncState.BACKUP_ONLY
+                src_pc = f" da {entry.backup_machine_id}" if entry.backup_machine_id else ""
+                entry.status_detail = (
+                    f"Solo in backup{src_pc} • {entry.backup_file_count or 0} file "
+                    f"({format_bytes(entry.backup_compressed_bytes)})"
+                )
+            else:
+                entry.status = EntryStatus.MISSING
+                entry.sync_state = SyncState.UNKNOWN
+                entry.status_detail = "Cartella non trovata su questo PC"
+        else:
+            entry.exists = True
+            total_b, fcount, latest_mt, file_tuples, errs = _inspect_local_dir(p, cancel_event=cancel_event)
+            entry.size_bytes = total_b
+            entry.file_count = fcount
+            entry.local_latest_mtime_ns = latest_mt if latest_mt > 0 else None
+            entry.warnings = errs
+
+            if mitem is not None:
+                entry.in_current_backup = True
+                if not entry.archived_zip_rel_path:
+                    entry.archived_zip_rel_path = str(mitem.get("zip_rel_path", "")) or None
+                if not entry.archived_zip_subpath:
+                    entry.archived_zip_subpath = str(mitem.get("zip_subpath", "") or "") or None
+                if not entry.backup_machine_id:
+                    entry.backup_machine_id = str(mitem.get("machine_id") or "") or None
+                if not entry.last_backup_timestamp:
+                    entry.last_backup_timestamp = str(mitem.get("updated_at") or "") or None
+
+            if mitem is not None or entry.in_current_backup:
+                raw_state = _determine_entry_sync_state(
+                    file_tuples, latest_mt, mitem, cancel_event=cancel_event
+                )
+                if raw_state == SyncState.IN_SYNC:
+                    entry.sync_state = SyncState.IN_SYNC
+                    if sync_baselines is not None and mitem is not None:
+                        sync_baselines[entry.entry_id] = build_sync_baseline_entry(
+                            mitem, latest_mt, fcount, total_b
+                        )
+                elif (
+                    sync_baselines is not None
+                    and mitem is not None
+                    and raw_state in (SyncState.BACKUP_NEWER, SyncState.LOCAL_NEWER)
+                ):
+                    base = sync_baselines.get(entry.entry_id)
+                    if isinstance(base, dict) and base.get("backup_sig"):
+                        cur_sig = compute_manifest_files_signature(mitem.get("files"))
+                        backup_changed = bool(cur_sig) and cur_sig != base.get("backup_sig")
+                        local_changed = (
+                            latest_mt != int(base.get("local_mtime_ns", 0) or 0)
+                            or fcount != int(base.get("local_file_count", -1))
+                            or total_b != int(base.get("local_total_bytes", -1))
+                        )
+                        if backup_changed and local_changed:
+                            entry.sync_state = SyncState.CONFLICT
+                        elif backup_changed and not local_changed:
+                            entry.sync_state = SyncState.BACKUP_NEWER
+                        elif local_changed and not backup_changed:
+                            entry.sync_state = SyncState.LOCAL_NEWER
+                        else:
+                            entry.sync_state = raw_state
+                    else:
+                        entry.sync_state = raw_state
+                else:
+                    entry.sync_state = raw_state
+            else:
+                entry.sync_state = SyncState.LOCAL_ONLY
+
+            if errs and fcount == 0:
+                entry.status = EntryStatus.INACCESSIBLE
+                entry.status_detail = f"Accesso negato o errore lettura: {errs[0]}"
+            elif total_b > threshold_bytes:
+                entry.status = EntryStatus.HEAVY
+                entry.status_detail = (
+                    f"Cartella pesante ({format_bytes(total_b)} > {heavy_warning_mb} MB) - controlla se contiene mod/replay"
+                )
+            elif entry.is_candidate and not entry.selected:
+                entry.status = EntryStatus.CANDIDATE
+                entry.status_detail = entry.notes or "Trovato con scansione euristica"
+            elif errs:
+                entry.status = EntryStatus.WARNING
+                entry.status_detail = f"{len(errs)} percorsi non leggibili durante l'analisi"
+            else:
+                entry.status = EntryStatus.READY
+                if entry.sync_state == SyncState.CONFLICT:
+                    src_pc = f" vs {entry.backup_machine_id}" if entry.backup_machine_id else " vs altro PC"
+                    entry.status_detail = f"⚠ Conflitto Multi-PC (locale{src_pc}) • {fcount} file ({format_bytes(total_b)})"
+                elif entry.sync_state == SyncState.BACKUP_NEWER:
+                    src_pc = f" da {entry.backup_machine_id}" if entry.backup_machine_id else ""
+                    entry.status_detail = f"⬇ Backup più recente{src_pc} • {fcount} file ({format_bytes(total_b)})"
+                elif entry.sync_state == SyncState.IN_SYNC:
+                    entry.status_detail = f"Sincronizzato ✓ • {fcount} file ({format_bytes(total_b)})"
+                elif entry.sync_state == SyncState.LOCAL_NEWER:
+                    entry.status_detail = f"⬆ Locale più recente • {fcount} file ({format_bytes(total_b)})"
+                else:
+                    entry.status_detail = f"{fcount} file ({format_bytes(total_b)})"
+
+        if progress_cb is not None:
+            progress_cb(idx, total, entry)
+
+
+def verify_zip_against_records(
+    zip_path: Path,
+    expected_records: List[VerifiedFileRecord],
+) -> Tuple[bool, int, List[str]]:
+    """Verify ZIP integrity (CRC32 via testzip) and exact SHA-256 + size of every file."""
+    errors: List[str] = []
+    if not zip_path.is_file():
+        return False, 0, [f"Archivio mancante: {zip_path}"]
+
+    expected_map: Dict[str, VerifiedFileRecord] = {rec.rel_path: rec for rec in expected_records}
+    verified_count = 0
+
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                errors.append(f"CRC corrotto nell'archivio per il file: {bad_member}")
+                return False, 0, errors
+
+            archive_files = [info for info in zf.infolist() if not info.is_dir()]
+            archive_names = {info.filename for info in archive_files}
+
+            missing_in_zip = set(expected_map.keys()) - archive_names
+            extra_in_zip = archive_names - set(expected_map.keys())
+            if missing_in_zip:
+                sample = sorted(missing_in_zip)[:5]
+                errors.append(f"Mancano {len(missing_in_zip)} file nell'archivio (es. {', '.join(sample)})")
+            if extra_in_zip:
+                sample = sorted(extra_in_zip)[:5]
+                errors.append(f"Trovati {len(extra_in_zip)} file inattesi nell'archivio (es. {', '.join(sample)})")
+
+            for info in archive_files:
+                rec = expected_map.get(info.filename)
+                if rec is None:
+                    continue
+                h = hashlib.sha256()
+                actual_size = 0
+                with zf.open(info, "r") as member_stream:
+                    while True:
+                        chunk = member_stream.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        actual_size += len(chunk)
+                        h.update(chunk)
+
+                actual_hash = h.hexdigest()
+                if actual_size != rec.size:
+                    errors.append(
+                        f"Dimensione errata per '{info.filename}': attesi {rec.size} B, trovati {actual_size} B"
+                    )
+                elif actual_hash != rec.sha256:
+                    errors.append(f"SHA-256 non corrispondente per '{info.filename}'")
+                else:
+                    verified_count += 1
+    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        errors.append(f"Errore lettura archivio {zip_path.name}: {exc}")
+        return False, verified_count, errors
+
+    return len(errors) == 0 and verified_count == len(expected_map), verified_count, errors
+
+
+class BackupEngine:
+    """Executes backup + max compression + full file verification + configurable N-version rotation."""
+
+    def __init__(
+        self,
+        destination_root: Path,
+        compression_mode: str = "deflate_max",
+        keep_previous_count: int = 2,
+    ) -> None:
+        self.destination_root = destination_root
+        self.compression_mode = compression_mode if compression_mode in ("deflate_max", "lzma") else "deflate_max"
+        self.keep_previous_count = max(1, min(10, int(keep_previous_count)))
+
+    @property
+    def current_dir(self) -> Path:
+        return self.destination_root / CURRENT_DIR_NAME
+
+    def previous_dir(self, index: int) -> Path:
+        return self.destination_root / f"Precedente_{index}"
+
+    @property
+    def prev1_dir(self) -> Path:
+        return self.previous_dir(1)
+
+    @property
+    def prev2_dir(self) -> Path:
+        return self.previous_dir(2)
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.destination_root / STAGING_DIR_NAME
+
+    def check_free_space(self, estimated_bytes: int) -> Tuple[bool, int]:
+        """Check free space on destination drive. Returns (enough_space, free_bytes)."""
+        probe = self.destination_root
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            usage = shutil.disk_usage(probe)
+            # Need at most ~estimated_bytes (worst case uncompressed) + 50 MB buffer
+            return usage.free >= (estimated_bytes + 50 * 1024 * 1024), usage.free
+        except OSError:
+            return True, 0
+
+    @staticmethod
+    def _wait_or_check_cancel(
+        cancel_event: Optional[threading.Event],
+        pause_event: Optional[threading.Event],
+    ) -> bool:
+        """Block while pause_event is set; return True if cancel_event is set."""
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        while pause_event is not None and pause_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            time.sleep(0.06)
+        return bool(cancel_event is not None and cancel_event.is_set())
+
+    def run_backup(
+        self,
+        entries: List[SaveEntry],
+        *,
+        purge_ids: Optional[Set[str]] = None,
+        game_library_roots: Optional[List[str]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        pause_event: Optional[threading.Event] = None,
+        on_log: Optional[Callable[[str, str], None]] = None,
+        on_entry_status: Optional[Callable[[SaveEntry, EntryStatus, str], None]] = None,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+    ) -> BackupRunReport:
+        """Back up selected local entries, preserve archived entries, verify all files, and rotate."""
+        start_time = time.monotonic()
+        ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        purge_set = purge_ids or set()
+
+        def log(level: str, msg: str) -> None:
+            if on_log is not None:
+                on_log(level, msg)
+
+        def set_progress(frac: float, detail: str) -> None:
+            if on_progress is not None:
+                on_progress(max(0.0, min(1.0, frac)), detail)
+
+        report = BackupRunReport(
+            timestamp=ts_str,
+            destination_root=str(self.destination_root),
+            compression_mode=self.compression_mode,
+        )
+
+        self.destination_root.mkdir(parents=True, exist_ok=True)
+        # Clean leftover aborted staging folder if present
+        if self.staging_dir.exists():
+            self._rmtree_resilient(self.staging_dir)
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+
+        prev_manifest = load_manifest_if_exists(self.current_dir)
+        prev_manifest, _ = expand_legacy_minecraft_manifest(prev_manifest, snapshot_dir=self.current_dir)
+        prev_entries_by_id: Dict[str, dict] = {}
+        prev_key_to_id: Dict[str, str] = {}
+        prev_compression = None
+        if prev_manifest:
+            prev_compression = prev_manifest.get("compression_mode")
+            for item in prev_manifest.get("entries", []):
+                eid = str(item.get("entry_id", ""))
+                if eid:
+                    prev_entries_by_id[eid] = item
+                    for pk in _cross_pc_match_keys(str(item.get("source_path", "")), game_library_roots):
+                        prev_key_to_id.setdefault(pk, eid)
+
+        # Split work:
+        # 1) Selected entries whose local folder exists -> scan, reuse if unchanged or compress, verify.
+        # 2) Selected entries whose local folder is missing AND NOT in prev_manifest -> error/missing warning.
+        # 3) Entries in prev_manifest NOT in (1) and NOT in purge_set -> preserve & re-verify from Corrente.
+        selected_local: List[SaveEntry] = []
+        missing_unbacked: List[SaveEntry] = []
+        entry_by_id: Dict[str, SaveEntry] = {}
+
+        for e in entries:
+            if e.entry_id in purge_set:
+                continue
+            # Reconcile cross-PC entry_id if Corrente came from another PC
+            if e.entry_id not in prev_entries_by_id and e.source_path:
+                for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
+                    if ek in prev_key_to_id:
+                        e.entry_id = prev_key_to_id[ek]
+                        break
+            entry_by_id[e.entry_id] = e
+            if e.selected:
+                if e.source_path and Path(e.source_path).is_dir():
+                    selected_local.append(e)
+                elif e.entry_id not in prev_entries_by_id:
+                    missing_unbacked.append(e)
+
+        selected_local_ids = {e.entry_id for e in selected_local}
+        preserved_prev_items: List[dict] = [
+            item
+            for eid, item in prev_entries_by_id.items()
+            if eid not in selected_local_ids and eid not in purge_set
+        ]
+
+        # Weight progress by realistic predicted seconds (distinguishing unchanged vs modified entries)
+        same_comp = prev_compression == self.compression_mode
+        local_weights: List[float] = []
+        for e in selected_local:
+            is_unch = (
+                same_comp
+                and e.entry_id in prev_entries_by_id
+                and e.sync_state == SyncState.IN_SYNC
+            )
+            local_weights.append(
+                estimate_entry_work_seconds(
+                    size_bytes=e.size_bytes or 0,
+                    file_count=e.file_count or 1,
+                    is_unchanged=is_unch,
+                    compression_mode=self.compression_mode,
+                    is_preserved_only=False,
+                )
+            )
+        pres_weights: List[float] = [
+            estimate_entry_work_seconds(
+                size_bytes=int(item.get("uncompressed_bytes") or item.get("compressed_bytes") or 0),
+                file_count=max(1, int(item.get("file_count") or 1)),
+                is_unchanged=True,
+                compression_mode=self.compression_mode,
+                is_preserved_only=True,
+            )
+            for item in preserved_prev_items
+        ]
+        total_weight = max(0.05, sum(local_weights) + sum(pres_weights))
+        completed_weight = 0.0
+
+        # Handle selected items whose folder disappeared and weren't backed up yet
+        for e in missing_unbacked:
+            msg = f"Cartella assente: {e.source_path}"
+            log("ERROR", f"[{e.name}] {msg}")
+            if on_entry_status:
+                on_entry_status(e, EntryStatus.MISSING, msg)
+            report.results.append(
+                GameBackupResult(
+                    entry_id=e.entry_id,
+                    name=e.name,
+                    source_path=e.source_path,
+                    root_label=e.root_label,
+                    source_type=e.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.MISSING,
+                    errors=[msg],
+                )
+            )
+            report.error_count += 1
+
+        # 1. Process selected local entries
+        for idx_local, entry in enumerate(selected_local):
+            if self._wait_or_check_cancel(cancel_event, pause_event):
+                report.cancelled = True
+                break
+
+            w_entry = local_weights[idx_local]
+            base_frac = completed_weight / total_weight
+            span_frac = w_entry / total_weight
+            set_progress(base_frac, f"Analisi e hashing ({idx_local + 1}/{len(selected_local)}): {entry.name}...")
+            if on_entry_status:
+                on_entry_status(entry, EntryStatus.RUNNING, "Lettura e hashing SHA-256...")
+
+            result = self._backup_and_verify_single(
+                entry=entry,
+                prev_item=prev_entries_by_id.get(entry.entry_id),
+                prev_compression=prev_compression,
+                cancel_event=cancel_event,
+                pause_event=pause_event,
+                log=log,
+                on_entry_status=on_entry_status,
+                progress_cb=lambda sub_frac, txt, bf=base_frac, sf=span_frac: set_progress(
+                    bf + (sub_frac * sf), txt
+                ),
+            )
+            if self._wait_or_check_cancel(cancel_event, pause_event):
+                report.cancelled = True
+                break
+
+            report.results.append(result)
+            self._tally_result(report, result)
+            completed_weight += w_entry
+            set_progress(completed_weight / total_weight, f"Completato: {entry.name}")
+
+        # 2. Preserve & verify previously backed-up games (e.g. uninstalled or unchecked)
+        if not report.cancelled:
+            for idx_pres, prev_item in enumerate(preserved_prev_items):
+                if self._wait_or_check_cancel(cancel_event, pause_event):
+                    report.cancelled = True
+                    break
+
+                w_pres = pres_weights[idx_pres]
+                eid = str(prev_item.get("entry_id", ""))
+                entry_obj = entry_by_id.get(eid)
+                name = entry_obj.name if entry_obj else str(prev_item.get("name", eid))
+                base_frac = completed_weight / total_weight
+                set_progress(base_frac, f"Conservazione e verifica: {name}...")
+                if entry_obj and on_entry_status:
+                    on_entry_status(entry_obj, EntryStatus.VERIFYING, "Verifica archivio conservato...")
+
+                result = self._preserve_and_verify_previous(prev_item, log=log)
+                if entry_obj and on_entry_status:
+                    if result.status == EntryStatus.ERROR:
+                        on_entry_status(entry_obj, EntryStatus.ERROR, "; ".join(result.errors))
+                    elif not (entry_obj.source_path and Path(entry_obj.source_path).is_dir()):
+                        on_entry_status(
+                            entry_obj,
+                            EntryStatus.ARCHIVED_ONLY,
+                            f"Conservato & Verificato ({result.verified_count}/{result.file_count} file)",
+                        )
+                    else:
+                        on_entry_status(
+                            entry_obj,
+                            EntryStatus.PRESERVED,
+                            f"Conservato & Verificato ({result.verified_count}/{result.file_count} file)",
+                        )
+
+                report.results.append(result)
+                self._tally_result(report, result)
+                completed_weight += w_pres
+                set_progress(completed_weight / total_weight, f"Verificato: {name}")
+
+        report.total_entries = len(report.results)
+
+        if report.cancelled:
+            log("INFO", "Backup interrotto dall'utente: file temporanei rimossi, i backup già salvati sono rimasti intatti.")
+            self._rmtree_resilient(self.staging_dir)
+            report.duration_seconds = time.monotonic() - start_time
+            return report
+
+        # Write manifest inside staging before rotating
+        manifest_entries = [
+            r.to_manifest_dict()
+            for r in report.results
+            if r.zip_rel_path and r.status != EntryStatus.ERROR
+        ]
+        if not manifest_entries and prev_manifest and report.error_count > 0:
+            msg = "Nessun backup valido prodotto in questa sessione: rotazione annullata per proteggere Corrente."
+            log("ERROR", msg)
+            report.global_errors.append(msg)
+            self._rmtree_resilient(self.staging_dir)
+            report.duration_seconds = time.monotonic() - start_time
+            return report
+
+        manifest_payload = {
+            "version": 2,
+            "timestamp": ts_str,
+            "machine_id": get_machine_id(),
+            "compression_mode": self.compression_mode,
+            "total_files_verified": report.total_files_verified,
+            "total_uncompressed_bytes": report.total_uncompressed_bytes,
+            "total_compressed_bytes": report.total_compressed_bytes,
+            "entries": manifest_entries,
+        }
+        manifest_path = self.staging_dir / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Rotate: Precedente_2 (delete) <- Precedente_1 <- Corrente <- _InCorso
+        set_progress(0.98, "Rotazione sicura delle cartelle (Corrente -> Precedente_1 -> Precedente_2)...")
+        ok_rot, rot_err = self._rotate_snapshots()
+        if ok_rot:
+            report.rotated = True
+            log("INFO", "Rotazione completata: Corrente aggiornato, mantenuti i 2 backup precedenti.")
+        else:
+            report.global_errors.append(rot_err)
+            log("ERROR", rot_err)
+
+        set_progress(1.0, "Operazione completata!")
+        report.duration_seconds = time.monotonic() - start_time
+        return report
+
+    def _backup_and_verify_single(
+        self,
+        entry: SaveEntry,
+        prev_item: Optional[dict],
+        prev_compression: Optional[str],
+        cancel_event: Optional[threading.Event],
+        log: Callable[[str, str], None],
+        on_entry_status: Optional[Callable[[SaveEntry, EntryStatus, str], None]],
+        progress_cb: Callable[[float, str], None],
+        pause_event: Optional[threading.Event] = None,
+    ) -> GameBackupResult:
+        source_root = Path(entry.source_path)
+        zip_rel = make_zip_rel_path(entry)
+        dest_zip = self.staging_dir / zip_rel
+        dest_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        # Step 1: Collect and hash all readable files in source_root
+        records: List[VerifiedFileRecord] = []
+        read_warnings: List[str] = []
+        total_uncompressed = 0
+
+        file_paths: List[Tuple[Path, str, int, int]] = []
+        stack = [source_root]
+        while stack:
+            if self._wait_or_check_cancel(cancel_event, pause_event):
+                return GameBackupResult(
+                    entry_id=entry.entry_id,
+                    name=entry.name,
+                    source_path=entry.source_path,
+                    root_label=entry.root_label,
+                    source_type=entry.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    errors=["Annullato"],
+                )
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for item in it:
+                        if item.is_symlink():
+                            continue
+                        if is_ignored_temp_or_safety_dir(item.name):
+                            continue
+                        try:
+                            if item.is_file(follow_symlinks=False):
+                                st = item.stat(follow_symlinks=False)
+                                rel = os.path.relpath(item.path, source_root).replace("\\", "/")
+                                file_paths.append((Path(item.path), rel, st.st_size, st.st_mtime_ns))
+                            elif item.is_dir(follow_symlinks=False):
+                                stack.append(Path(item.path))
+                        except OSError as exc:
+                            read_warnings.append(f"Impossibile accedere a '{item.path}': {exc}")
+            except OSError as exc:
+                read_warnings.append(f"Impossibile leggere cartella '{cur}': {exc}")
+
+        file_paths.sort(key=lambda t: t[1])
+        total_files = len(file_paths)
+        expected_total_bytes = max(1, sum(t[2] for t in file_paths))
+        expect_reuse = (
+            prev_item is not None
+            and prev_compression == self.compression_mode
+            and entry.sync_state == SyncState.IN_SYNC
+        )
+        hash_phase_span = 0.42 if expect_reuse else 0.14
+
+        for idx, (fpath, rel, size, mtime_ns) in enumerate(file_paths, start=1):
+            if self._wait_or_check_cancel(cancel_event, pause_event):
+                return GameBackupResult(
+                    entry_id=entry.entry_id,
+                    name=entry.name,
+                    source_path=entry.source_path,
+                    root_label=entry.root_label,
+                    source_type=entry.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    errors=["Annullato"],
+                )
+            try:
+                digest = sha256_file(fpath)
+                records.append(VerifiedFileRecord(rel_path=rel, size=size, mtime_ns=mtime_ns, sha256=digest))
+                total_uncompressed += size
+            except OSError as exc:
+                read_warnings.append(f"File saltato (bloccato o illeggibile) '{rel}': {exc}")
+            if idx % 8 == 0 or idx == total_files or size >= 4 * 1024 * 1024:
+                b_frac = min(1.0, total_uncompressed / expected_total_bytes)
+                f_frac = idx / max(1, total_files)
+                progress_cb(
+                    hash_phase_span * (0.7 * b_frac + 0.3 * f_frac),
+                    f"{entry.name}: hashing {idx}/{total_files}",
+                )
+
+        if not records:
+            if prev_item is not None and str(prev_item.get("zip_rel_path", "")):
+                reason = read_warnings[0] if read_warnings else "cartella locale vuota (0 file)"
+                warn_msg = f"Cartella locale vuota o illeggibile ({reason}): conservato il backup precedente in Corrente."
+                log("WARNING", f"[{entry.name}] {warn_msg}")
+                pres_res = self._preserve_and_verify_previous(prev_item, log=log)
+                pres_res.warnings.extend(read_warnings or [warn_msg])
+                if on_entry_status:
+                    on_entry_status(entry, pres_res.status, "Conservato backup precedente (cartella locale vuota)")
+                return pres_res
+
+            if read_warnings:
+                err_msg = f"Nessun file leggibile ({read_warnings[0]})"
+                log("ERROR", f"[{entry.name}] {err_msg}")
+                if on_entry_status:
+                    on_entry_status(entry, EntryStatus.ERROR, err_msg)
+                return GameBackupResult(
+                    entry_id=entry.entry_id,
+                    name=entry.name,
+                    source_path=entry.source_path,
+                    root_label=entry.root_label,
+                    source_type=entry.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    warnings=read_warnings,
+                    errors=[err_msg],
+                )
+
+            empty_msg = "Cartella salvataggi vuota (0 file): nessun archivio creato."
+            log("WARNING", f"[{entry.name}] {empty_msg}")
+            if on_entry_status:
+                on_entry_status(entry, EntryStatus.WARNING, "Cartella vuota (0 file)")
+            return GameBackupResult(
+                entry_id=entry.entry_id,
+                name=entry.name,
+                source_path=entry.source_path,
+                root_label=entry.root_label,
+                source_type=entry.source_type.value,
+                zip_rel_path="",
+                status=EntryStatus.WARNING,
+                warnings=[empty_msg],
+            )
+
+        # Step 2: Check if identical to previous verified Corrente archive (and standalone ZIP, same compression)
+        if (
+            prev_item is not None
+            and not prev_item.get("zip_subpath")
+            and not read_warnings
+            and prev_compression == self.compression_mode
+            and self._records_match_previous(records, prev_item)
+        ):
+            prev_zip_rel = str(prev_item.get("zip_rel_path", ""))
+            prev_zip_path = self.current_dir / prev_zip_rel
+            if prev_zip_path.is_file():
+                try:
+                    if on_entry_status:
+                        on_entry_status(entry, EntryStatus.VERIFYING, "File invariati, verifica copia...")
+                    progress_cb(0.6, f"{entry.name}: copia archivio invariato...")
+                    shutil.copy2(prev_zip_path, dest_zip)
+                    ok, vcount, verrs = verify_zip_against_records(dest_zip, records)
+                    if ok:
+                        comp_size = dest_zip.stat().st_size
+                        detail = f"Invariato • Verificato ({vcount}/{len(records)} file)"
+                        if on_entry_status:
+                            on_entry_status(entry, EntryStatus.UNCHANGED, detail)
+                        log("INFO", f"[{entry.name}] {detail}")
+                        return GameBackupResult(
+                            entry_id=entry.entry_id,
+                            name=entry.name,
+                            source_path=entry.source_path,
+                            root_label=entry.root_label,
+                            source_type=entry.source_type.value,
+                            zip_rel_path=zip_rel,
+                            status=EntryStatus.UNCHANGED,
+                            file_count=len(records),
+                            verified_count=vcount,
+                            uncompressed_bytes=total_uncompressed,
+                            compressed_bytes=comp_size,
+                            reused_from_previous=True,
+                            appid=entry.appid,
+                            machine_id=str(prev_item.get("machine_id") or get_machine_id()),
+                            updated_at=str(prev_item.get("updated_at") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                            latest_mtime_ns=max((r.mtime_ns for r in records), default=0),
+                            files=records,
+                        )
+                    else:
+                        log(
+                            "WARNING",
+                            f"[{entry.name}] Archivio precedente non ha superato la verifica, ricreo da zero: {'; '.join(verrs)}",
+                        )
+                        if dest_zip.exists():
+                            dest_zip.unlink()
+                except OSError:
+                    if dest_zip.exists():
+                        try:
+                            dest_zip.unlink()
+                        except OSError:
+                            pass
+
+        # Step 3: Compress with maximum compression into staging temp zip
+        tmp_zip = dest_zip.with_suffix(".tmp.zip")
+        if tmp_zip.exists():
+            tmp_zip.unlink()
+
+        zip_kwargs: dict
+        if self.compression_mode == "lzma":
+            zip_kwargs = {"compression": zipfile.ZIP_LZMA}
+        else:
+            zip_kwargs = {"compression": zipfile.ZIP_DEFLATED, "compresslevel": 9}
+
+        written_records: List[VerifiedFileRecord] = []
+        compressed_so_far_bytes = 0
+        total_rec_bytes = max(1, total_uncompressed)
+        was_cancelled_in_zip = False
+        has_orphan_member = False
+        if on_entry_status:
+            on_entry_status(entry, EntryStatus.RUNNING, f"Compressione archivio ({len(records)} file)...")
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", allowZip64=True, **zip_kwargs) as zf:
+                for idx, rec in enumerate(records, start=1):
+                    if self._wait_or_check_cancel(cancel_event, pause_event):
+                        was_cancelled_in_zip = True
+                        break
+                    fpath = source_root / rec.rel_path
+                    dst_opened = False
+                    try:
+                        st = fpath.stat()
+                        lt = time.localtime(st.st_mtime)
+                        dt = lt[:6] if lt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                        zinfo = zipfile.ZipInfo(filename=rec.rel_path, date_time=dt)
+                        zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
+                        if self.compression_mode == "lzma":
+                            zinfo.compress_type = zipfile.ZIP_LZMA
+                        else:
+                            zinfo.compress_type = zipfile.ZIP_DEFLATED
+
+                        # Compute SHA-256 while writing exact compressed bytes so TOCTOU is also caught!
+                        h_live = hashlib.sha256()
+                        actual_written_size = 0
+                        with open(fpath, "rb") as src_f:
+                            # Pre-read first chunk before opening zf member so locked files don't create orphan members
+                            first_chunk = src_f.read(CHUNK_SIZE)
+                            dst_opened = True
+                            with zf.open(zinfo, "w", force_zip64=True) as dst_f:
+                                chunk = first_chunk
+                                while chunk:
+                                    if self._wait_or_check_cancel(cancel_event, pause_event):
+                                        was_cancelled_in_zip = True
+                                        break
+                                    h_live.update(chunk)
+                                    actual_written_size += len(chunk)
+                                    compressed_so_far_bytes += len(chunk)
+                                    dst_f.write(chunk)
+                                    if actual_written_size >= 2 * CHUNK_SIZE:
+                                        b_frac = min(1.0, compressed_so_far_bytes / total_rec_bytes)
+                                        f_frac = (idx - 0.5) / max(1, len(records))
+                                        progress_cb(
+                                            0.14 + 0.71 * (0.8 * b_frac + 0.2 * f_frac),
+                                            f"{entry.name}: compressione {idx}/{len(records)} ({format_bytes(compressed_so_far_bytes)}/{format_bytes(total_rec_bytes)})",
+                                        )
+                                    chunk = src_f.read(CHUNK_SIZE)
+                        if was_cancelled_in_zip or (cancel_event is not None and cancel_event.is_set()):
+                            was_cancelled_in_zip = True
+                            break
+
+                        written_records.append(
+                            VerifiedFileRecord(
+                                rel_path=rec.rel_path,
+                                size=actual_written_size,
+                                mtime_ns=rec.mtime_ns,
+                                sha256=h_live.hexdigest(),
+                            )
+                        )
+                    except OSError as exc:
+                        if dst_opened:
+                            has_orphan_member = True
+                        read_warnings.append(f"Errore compressione '{rec.rel_path}': {exc}")
+
+                    if idx % 5 == 0 or idx == len(records):
+                        b_frac = min(1.0, compressed_so_far_bytes / total_rec_bytes)
+                        f_frac = idx / max(1, len(records))
+                        progress_cb(
+                            0.14 + 0.71 * (0.8 * b_frac + 0.2 * f_frac),
+                            f"{entry.name}: compressione {idx}/{len(records)}",
+                        )
+
+            if was_cancelled_in_zip or (cancel_event is not None and cancel_event.is_set()):
+                if tmp_zip.exists():
+                    try:
+                        tmp_zip.unlink()
+                    except OSError:
+                        pass
+                return GameBackupResult(
+                    entry_id=entry.entry_id,
+                    name=entry.name,
+                    source_path=entry.source_path,
+                    root_label=entry.root_label,
+                    source_type=entry.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    errors=["Annullato"],
+                )
+
+            if not written_records:
+                if tmp_zip.exists():
+                    try:
+                        tmp_zip.unlink()
+                    except OSError:
+                        pass
+                if prev_item is not None and str(prev_item.get("zip_rel_path", "")):
+                    pres_res = self._preserve_and_verify_previous(prev_item, log=log)
+                    pres_res.warnings.extend(read_warnings)
+                    return pres_res
+                err_msg = f"Impossibile comprimere i file ({read_warnings[0] if read_warnings else 'nessun file scritto'})"
+                if on_entry_status:
+                    on_entry_status(entry, EntryStatus.ERROR, err_msg)
+                return GameBackupResult(
+                    entry_id=entry.entry_id,
+                    name=entry.name,
+                    source_path=entry.source_path,
+                    root_label=entry.root_label,
+                    source_type=entry.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    warnings=read_warnings,
+                    errors=[err_msg],
+                )
+
+            # If a mid-stream read error left an incomplete member inside tmp_zip, repack cleanly with only written_records
+            if has_orphan_member and written_records:
+                repack_zip = dest_zip.with_suffix(".repack.zip")
+                valid_names = {r.rel_path for r in written_records}
+                with zipfile.ZipFile(tmp_zip, "r") as zin, zipfile.ZipFile(repack_zip, "w", allowZip64=True, **zip_kwargs) as zout:
+                    for item_info in zin.infolist():
+                        if item_info.filename in valid_names:
+                            with zin.open(item_info, "r") as s_in, zout.open(item_info, "w", force_zip64=True) as d_out:
+                                shutil.copyfileobj(s_in, d_out, CHUNK_SIZE)
+                os.replace(repack_zip, tmp_zip)
+        except OSError as exc:
+            err_msg = f"Errore creazione archivio ZIP: {exc}"
+            log("ERROR", f"[{entry.name}] {err_msg}")
+            if tmp_zip.exists():
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
+            if on_entry_status:
+                on_entry_status(entry, EntryStatus.ERROR, err_msg)
+            return GameBackupResult(
+                entry_id=entry.entry_id,
+                name=entry.name,
+                source_path=entry.source_path,
+                root_label=entry.root_label,
+                source_type=entry.source_type.value,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                warnings=read_warnings,
+                errors=[err_msg],
+            )
+
+        os.replace(tmp_zip, dest_zip)
+
+        # Step 4: Full ZIP + SHA-256 verification
+        if on_entry_status:
+            on_entry_status(entry, EntryStatus.VERIFYING, f"Verifica SHA-256 ({len(written_records)} file)...")
+        progress_cb(0.85, f"{entry.name}: verifica integrità SHA-256...")
+
+        ok_ver, verified_count, ver_errors = verify_zip_against_records(dest_zip, written_records)
+        if not ok_ver:
+            for ve in ver_errors:
+                log("ERROR", f"[{entry.name}] VERIFICA FALLITA: {ve}")
+            try:
+                if dest_zip.exists():
+                    dest_zip.unlink()
+            except OSError:
+                pass
+            err_summary = "; ".join(ver_errors)
+            if on_entry_status:
+                on_entry_status(entry, EntryStatus.ERROR, f"Verifica fallita: {err_summary}")
+            return GameBackupResult(
+                entry_id=entry.entry_id,
+                name=entry.name,
+                source_path=entry.source_path,
+                root_label=entry.root_label,
+                source_type=entry.source_type.value,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                file_count=len(written_records),
+                verified_count=verified_count,
+                warnings=read_warnings,
+                errors=ver_errors,
+            )
+
+        comp_size = dest_zip.stat().st_size
+        final_uncomp = sum(r.size for r in written_records)
+
+        if read_warnings:
+            for w in read_warnings:
+                log("WARNING", f"[{entry.name}] {w}")
+            detail = f"Verificato {verified_count}/{len(written_records)} file ({len(read_warnings)} saltati)"
+            status = EntryStatus.WARNING
+        else:
+            detail = f"Verificato OK ({verified_count}/{len(written_records)} file • {format_bytes(comp_size)})"
+            status = EntryStatus.OK
+            log("INFO", f"[{entry.name}] {detail}")
+
+        if on_entry_status:
+            on_entry_status(entry, status, detail)
+
+        return GameBackupResult(
+            entry_id=entry.entry_id,
+            name=entry.name,
+            source_path=entry.source_path,
+            root_label=entry.root_label,
+            source_type=entry.source_type.value,
+            zip_rel_path=zip_rel,
+            status=status,
+            file_count=len(written_records),
+            verified_count=verified_count,
+            uncompressed_bytes=final_uncomp,
+            compressed_bytes=comp_size,
+            appid=entry.appid,
+            machine_id=get_machine_id(),
+            updated_at=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            latest_mtime_ns=max((r.mtime_ns for r in written_records), default=0),
+            warnings=read_warnings,
+            files=written_records,
+        )
+
+    def _preserve_and_verify_previous(
+        self,
+        prev_item: dict,
+        log: Callable[[str, str], None],
+    ) -> GameBackupResult:
+        eid = str(prev_item.get("entry_id", ""))
+        name = str(prev_item.get("name", eid))
+        source_path = str(prev_item.get("source_path", ""))
+        root_label = str(prev_item.get("root_label", "Backup"))
+        source_type = str(prev_item.get("source_type", "Sistema"))
+        zip_rel = str(prev_item.get("zip_rel_path", ""))
+        zip_subpath = str(prev_item.get("zip_subpath", "") or "").strip("/").replace("\\", "/")
+        appid = prev_item.get("appid")
+        expected_records = [VerifiedFileRecord.from_dict(f) for f in prev_item.get("files", [])]
+
+        src_zip = self.current_dir / zip_rel
+        if zip_subpath:
+            out_zip_rel = f"{sanitize_filename(source_type, 'Altro')}/{sanitize_filename(name, eid)}__{eid[:6]}.zip"
+        else:
+            out_zip_rel = zip_rel
+        dst_zip = self.staging_dir / out_zip_rel
+        dst_zip.parent.mkdir(parents=True, exist_ok=True)
+
+        if not zip_rel or not src_zip.is_file():
+            err = f"Archivio precedente mancante per gioco conservato: {src_zip}"
+            log("ERROR", f"[{name}] {err}")
+            return GameBackupResult(
+                entry_id=eid,
+                name=name,
+                source_path=source_path,
+                root_label=root_label,
+                source_type=source_type,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                errors=[err],
+            )
+
+        try:
+            if zip_subpath:
+                sub_prefix = f"{zip_subpath}/"
+                comp_const = zipfile.ZIP_LZMA if self.compression_mode == "lzma" else zipfile.ZIP_DEFLATED
+                z_kwargs = {"compresslevel": 9} if comp_const == zipfile.ZIP_DEFLATED else {}
+                tmp_dst = dst_zip.with_suffix(".tmp.zip")
+                try:
+                    with zipfile.ZipFile(src_zip, "r") as s_zf, zipfile.ZipFile(
+                        tmp_dst, "w", compression=comp_const, allowZip64=True, **z_kwargs
+                    ) as d_zf:
+                        for info in sorted(s_zf.infolist(), key=lambda x: x.filename):
+                            if info.is_dir():
+                                continue
+                            norm_fn = info.filename.replace("\\", "/")
+                            if not norm_fn.startswith(sub_prefix):
+                                continue
+                            rel_out = norm_fn[len(sub_prefix) :]
+                            if not rel_out:
+                                continue
+                            dt = info.date_time if info.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                            zinfo = zipfile.ZipInfo(filename=rel_out, date_time=dt)
+                            zinfo.compress_type = comp_const
+                            with s_zf.open(info, "r") as r_st, d_zf.open(zinfo, "w", force_zip64=True) as w_st:
+                                while True:
+                                    chunk = r_st.read(CHUNK_SIZE)
+                                    if not chunk:
+                                        break
+                                    w_st.write(chunk)
+                    os.replace(tmp_dst, dst_zip)
+                finally:
+                    if tmp_dst.exists():
+                        tmp_dst.unlink(missing_ok=True)
+            else:
+                shutil.copy2(src_zip, dst_zip)
+        except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+            err = f"Impossibile copiare archivio conservato: {exc}"
+            log("ERROR", f"[{name}] {err}")
+            return GameBackupResult(
+                entry_id=eid,
+                name=name,
+                source_path=source_path,
+                root_label=root_label,
+                source_type=source_type,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                errors=[err],
+            )
+
+        ok, vcount, verrs = verify_zip_against_records(dst_zip, expected_records)
+        if not ok:
+            for ve in verrs:
+                log("ERROR", f"[{name}] Archivio conservato corrotto: {ve}")
+            try:
+                dst_zip.unlink()
+            except OSError:
+                pass
+            return GameBackupResult(
+                entry_id=eid,
+                name=name,
+                source_path=source_path,
+                root_label=root_label,
+                source_type=source_type,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                file_count=len(expected_records),
+                verified_count=vcount,
+                errors=verrs,
+            )
+
+        comp_size = dst_zip.stat().st_size
+        uncomp_size = sum(r.size for r in expected_records)
+        log("INFO", f"[{name}] Conservato & verificato ({vcount}/{len(expected_records)} file)")
+        return GameBackupResult(
+            entry_id=eid,
+            name=name,
+            source_path=source_path,
+            root_label=root_label,
+            source_type=source_type,
+            zip_rel_path=out_zip_rel,
+            status=EntryStatus.PRESERVED,
+            file_count=len(expected_records),
+            verified_count=vcount,
+            uncompressed_bytes=uncomp_size,
+            compressed_bytes=comp_size,
+            reused_from_previous=True,
+            appid=appid,
+            machine_id=str(prev_item.get("machine_id") or "") or None,
+            updated_at=str(prev_item.get("updated_at") or "") or None,
+            latest_mtime_ns=int(prev_item.get("latest_mtime_ns", 0) or 0) or max((r.mtime_ns for r in expected_records), default=0),
+            files=expected_records,
+        )
+
+    @staticmethod
+    def _records_match_previous(records: List[VerifiedFileRecord], prev_item: dict) -> bool:
+        prev_files = prev_item.get("files")
+        if not isinstance(prev_files, list) or len(prev_files) != len(records):
+            return False
+        prev_map = {str(f["rel_path"]): (int(f["size"]), str(f["sha256"])) for f in prev_files}
+        for rec in records:
+            old = prev_map.get(rec.rel_path)
+            if old is None or old[0] != rec.size or old[1] != rec.sha256:
+                return False
+        return True
+
+    @staticmethod
+    def _tally_result(report: BackupRunReport, result: GameBackupResult) -> None:
+        report.total_files_verified += result.verified_count
+        report.total_uncompressed_bytes += result.uncompressed_bytes
+        report.total_compressed_bytes += result.compressed_bytes
+        if result.status == EntryStatus.OK:
+            report.ok_count += 1
+        elif result.status in (EntryStatus.UNCHANGED, EntryStatus.PRESERVED):
+            report.unchanged_count += 1
+        elif result.status == EntryStatus.WARNING:
+            report.warning_count += 1
+        elif result.status in (EntryStatus.ERROR, EntryStatus.MISSING):
+            report.error_count += 1
+
+    def _rotate_snapshots(self) -> Tuple[bool, str]:
+        """Rotate Precedente_N <- ... <- Precedente_1 <- Corrente <- _InCorso safely."""
+        try:
+            # Remove oldest slot and any leftover higher-numbered slots if retention was reduced
+            for idx in range(self.keep_previous_count, 11):
+                old_slot = self.previous_dir(idx)
+                if old_slot.exists():
+                    self._rmtree_resilient(old_slot)
+
+            for idx in range(self.keep_previous_count - 1, 0, -1):
+                src_slot = self.previous_dir(idx)
+                dst_slot = self.previous_dir(idx + 1)
+                if src_slot.exists():
+                    self._rename_resilient(src_slot, dst_slot)
+
+            if self.current_dir.exists():
+                self._rename_resilient(self.current_dir, self.previous_dir(1))
+            self._rename_resilient(self.staging_dir, self.current_dir)
+            return True, ""
+        except OSError as exc:
+            return (
+                False,
+                f"Errore durante la rotazione delle cartelle (possibile file bloccato da OneDrive o Esplora Risorse): {exc}. "
+                f"I nuovi file verificati sono comunque al sicuro in '{self.staging_dir}'.",
+            )
+
+    @staticmethod
+    def _rename_resilient(src: Path, dst: Path, retries: int = 5) -> None:
+        last_exc: Optional[OSError] = None
+        for attempt in range(retries):
+            try:
+                os.replace(src, dst)
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.35 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+
+    @staticmethod
+    def _rmtree_resilient(path: Path, retries: int = 4) -> None:
+        last_exc: Optional[OSError] = None
+        for attempt in range(retries):
+            try:
+                if path.exists():
+                    shutil.rmtree(path)
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.35 * (attempt + 1))
+        if last_exc is not None:
+            raise last_exc
+
+
+def remove_entry_from_current_backup(destination_root: Path | str, entry_id: str) -> Tuple[bool, str]:
+    """Remove a single entry and its archive from Corrente/manifest.json immediately."""
+    current_dir = Path(destination_root) / CURRENT_DIR_NAME
+    manifest_path = current_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return True, "Nessun manifest Corrente presente."
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"Impossibile leggere manifest Corrente: {exc}"
+
+    entries = manifest.get("entries", [])
+    kept: List[dict] = []
+    removed_item: Optional[dict] = None
+    for item in entries:
+        if str(item.get("entry_id", "")) == entry_id:
+            removed_item = item
+        else:
+            kept.append(item)
+
+    if removed_item is None:
+        return True, "Voce non presente in Corrente."
+
+    zip_rel = str(removed_item.get("zip_rel_path", ""))
+    if zip_rel:
+        zip_path = current_dir / zip_rel
+        if zip_path.is_file():
+            try:
+                zip_path.unlink()
+            except OSError as exc:
+                return False, f"Impossibile eliminare archivio '{zip_path}': {exc}"
+
+    manifest["entries"] = kept
+    manifest["total_files_verified"] = sum(int(i.get("verified_count", 0)) for i in kept)
+    manifest["total_uncompressed_bytes"] = sum(int(i.get("uncompressed_bytes", 0)) for i in kept)
+    manifest["total_compressed_bytes"] = sum(int(i.get("compressed_bytes", 0)) for i in kept)
+
+    tmp = manifest_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, manifest_path)
+    return True, "Voce rimossa dal backup Corrente."
+

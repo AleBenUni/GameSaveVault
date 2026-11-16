@@ -1,0 +1,1930 @@
+"""Unit and integration tests for GameSaveBackup."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+from game_save_backup.backup_engine import (
+    CURRENT_DIR_NAME,
+    PREV_1_DIR_NAME,
+    PREV_2_DIR_NAME,
+    BackupEngine,
+    analyze_entries,
+    remove_entry_from_current_backup,
+    sha256_file,
+    verify_zip_against_records,
+)
+from game_save_backup.config_store import (
+    ConfigStore,
+    build_sync_baseline_entry,
+    load_manifest_if_exists,
+    merge_entries,
+)
+from game_save_backup.discovery import SaveDiscovery, SystemRoots, make_entry_id
+from game_save_backup.grouping import extract_base_game_name, group_save_entries
+from game_save_backup.icon_manager import IconManager
+from game_save_backup.minecraft_utils import (
+    clone_local_minecraft_world_for_conflict,
+    expand_legacy_minecraft_manifest,
+)
+from game_save_backup.models import (
+    BackupConfig,
+    EntryStatus,
+    SaveEntry,
+    SourceType,
+    SyncState,
+    VerifiedFileRecord,
+)
+from game_save_backup.path_utils import (
+    decode_portable_path,
+    encode_portable_path,
+    remap_foreign_user_path,
+    remap_minecraft_bedrock_path,
+)
+from game_save_backup.restore_engine import (
+    list_available_snapshots,
+    restore_snapshot_entries,
+    sync_pull_entries_from_current,
+)
+from game_save_backup.steam_resolver import SteamResolver
+
+
+class TestGameSaveBackup(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="gsb_test_"))
+        self.roots = SystemRoots(
+            user_profile=self.tmp / "User",
+            documents=self.tmp / "User" / "Documents",
+            local_appdata=self.tmp / "User" / "AppData" / "Local",
+            locallow_appdata=self.tmp / "User" / "AppData" / "LocalLow",
+            roaming_appdata=self.tmp / "User" / "AppData" / "Roaming",
+            saved_games=self.tmp / "User" / "Saved Games",
+            public_documents=self.tmp / "Public" / "Documents",
+            program_files_x86=self.tmp / "PF86",
+            program_files=self.tmp / "PF",
+        )
+        for p in (
+            self.roots.documents,
+            self.roots.local_appdata,
+            self.roots.locallow_appdata,
+            self.roots.roaming_appdata,
+            self.roots.saved_games,
+            self.roots.public_documents,
+            self.roots.program_files_x86,
+            self.roots.program_files,
+        ):
+            p.mkdir(parents=True, exist_ok=True)
+
+        self.steam_dir = self.tmp / "Steam"
+        self.steam_dir.mkdir()
+        (self.steam_dir / "steamapps").mkdir()
+        self.data_dir = self.tmp / "app_data"
+        self.data_dir.mkdir()
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_file(self, path: Path, content: bytes = b"save-data-123") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        return path
+
+    def test_discovery_official_emulators_portable_and_heuristics(self) -> None:
+        # Minecraft Bedrock\Users (per-world + non-world com.mojang folder) + Java + ignored .pre_restore_*
+        bw1_dir = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "12345" / "games" / "com.mojang" / "minecraftWorlds" / "w1"
+        self._make_file(bw1_dir / "level.dat")
+        self._make_file(bw1_dir / "levelname.txt", b"Mondo Test (Sopravvivenza)")
+        self._make_file(
+            self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "12345" / "games" / "com.mojang" / "custom_skins" / "skin.png"
+        )
+        self._make_file(
+            self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "12345" / "games" / "com.mojang" / "minecraftWorlds" / ".pre_restore_old" / "level.dat"
+        )
+        self._make_file(self.roots.roaming_appdata / ".minecraft" / "saves" / "World1" / "level.dat")
+        self._make_file(self.roots.roaming_appdata / ".minecraft" / "saves" / ".pre_restore_2025" / "level.dat")
+
+        # Steam manifest + userdata (both official owned and Goldberg-in-Steam unowned)
+        (self.steam_dir / "steamapps" / "appmanifest_1091500.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"1091500"\n\t"name"\t\t"Cyberpunk 2077"\n}\n',
+            encoding="utf-8",
+        )
+        self._make_file(self.steam_dir / "userdata" / "111222" / "1091500" / "remote" / "save0.dat")
+        self._make_file(self.steam_dir / "userdata" / "111222" / "999888" / "remote" / "emu.dat")
+
+        # Roaming & Public emulators
+        self._make_file(self.roots.roaming_appdata / "Goldberg SteamEmu Saves" / "1091500" / "remote" / "slot1.sav")
+        self._make_file(self.roots.public_documents / "Steam" / "RUNE" / "777666" / "remote" / "save.bin")
+
+        # Portable saves inside a non-Steam game folder ("percorso dell'app")
+        games_root = self.tmp / "Games"
+        game1 = games_root / "Awesome Portable Game"
+        self._make_file(game1 / "steam_settings" / "local_save.txt", b"./MyGoldbergSaves")
+        self._make_file(game1 / "MyGoldbergSaves" / "save1.sav", b"goldberg-portable")
+
+        game2 = games_root / "Ali Game"
+        self._make_file(game2 / "ALI213.ini", b"[Settings]\nSavePath=ALI213\\Saves\n")
+        self._make_file(game2 / "ALI213" / "Saves" / "slot0.sav", b"ali-portable")
+
+        # Heuristic candidate vs ignored software vendor
+        self._make_file(self.roots.documents / "IndieMystery" / "Saves" / "slot1.sav")
+        self._make_file(self.roots.local_appdata / "Google" / "Chrome" / "Saves" / "cache.sav")
+
+        resolver = SteamResolver(self.data_dir / "appid_cache.json", steam_roots_override=[self.steam_dir])
+        discovery = SaveDiscovery(self.roots, resolver)
+        entries = discovery.discover_all(game_library_roots=[str(games_root)])
+
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in entries}
+
+        # Per-world Minecraft discovery (no monolithic Users / saves container)
+        monolithic_bedrock = os.path.normcase(os.path.normpath(str(self.roots.roaming_appdata / "Minecraft Bedrock" / "Users")))
+        monolithic_java = os.path.normcase(os.path.normpath(str(self.roots.roaming_appdata / ".minecraft" / "saves")))
+        self.assertNotIn(monolithic_bedrock, by_path)
+        self.assertNotIn(monolithic_java, by_path)
+
+        bw1_key = os.path.normcase(os.path.normpath(str(bw1_dir)))
+        self.assertIn(bw1_key, by_path)
+        self.assertEqual(by_path[bw1_key].source_type, SourceType.OFFICIAL)
+        self.assertIn("Mondo Test (Sopravvivenza)", by_path[bw1_key].name)
+        self.assertEqual(extract_base_game_name(by_path[bw1_key]), "Minecraft Bedrock")
+
+        java_w1_key = os.path.normcase(os.path.normpath(str(self.roots.roaming_appdata / ".minecraft" / "saves" / "World1")))
+        self.assertIn(java_w1_key, by_path)
+        self.assertEqual(by_path[java_w1_key].source_type, SourceType.OFFICIAL)
+        self.assertIn("World1", by_path[java_w1_key].name)
+        self.assertEqual(extract_base_game_name(by_path[java_w1_key]), "Minecraft Java")
+
+        skins_key = os.path.normcase(
+            os.path.normpath(
+                str(self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "12345" / "games" / "com.mojang" / "custom_skins")
+            )
+        )
+        self.assertIn(skins_key, by_path)
+
+        pre_restore_bedrock = os.path.normcase(os.path.normpath(str(bw1_dir.parent / ".pre_restore_old")))
+        pre_restore_java = os.path.normcase(os.path.normpath(str(self.roots.roaming_appdata / ".minecraft" / "saves" / ".pre_restore_2025")))
+        self.assertNotIn(pre_restore_bedrock, by_path)
+        self.assertNotIn(pre_restore_java, by_path)
+
+        groups = group_save_entries(entries)
+        bedrock_groups = [g for g in groups if g.display_name == "Minecraft Bedrock"]
+        java_groups = [g for g in groups if g.display_name == "Minecraft Java"]
+        self.assertEqual(len(bedrock_groups), 1)
+        self.assertGreaterEqual(len(bedrock_groups[0].entries), 2)
+        self.assertEqual(len(java_groups), 1)
+        self.assertGreaterEqual(len(java_groups[0].entries), 1)
+
+        steam_cp_key = os.path.normcase(os.path.normpath(str(self.steam_dir / "userdata" / "111222" / "1091500")))
+        self.assertIn(steam_cp_key, by_path)
+        self.assertIn("Cyberpunk 2077", by_path[steam_cp_key].name)
+
+        steam_unowned_key = os.path.normcase(os.path.normpath(str(self.steam_dir / "userdata" / "111222" / "999888")))
+        self.assertIn(steam_unowned_key, by_path)
+
+        goldberg_key = os.path.normcase(
+            os.path.normpath(str(self.roots.roaming_appdata / "Goldberg SteamEmu Saves" / "1091500"))
+        )
+        self.assertIn(goldberg_key, by_path)
+        self.assertEqual(by_path[goldberg_key].source_type, SourceType.EMULATOR)
+        self.assertIn("Cyberpunk 2077", by_path[goldberg_key].name)
+
+        portable_gb_key = os.path.normcase(os.path.normpath(str((game1 / "MyGoldbergSaves").resolve())))
+        self.assertIn(portable_gb_key, by_path)
+        self.assertEqual(by_path[portable_gb_key].source_type, SourceType.GAME_DIR)
+
+        portable_ali_key = os.path.normcase(os.path.normpath(str((game2 / "ALI213" / "Saves").resolve())))
+        self.assertIn(portable_ali_key, by_path)
+        self.assertEqual(by_path[portable_ali_key].source_type, SourceType.GAME_DIR)
+        # Ensure parent ALI213 folder wasn't duplicated alongside ALI213\Saves
+        dup_ali_key = os.path.normcase(os.path.normpath(str((game2 / "ALI213").resolve())))
+        self.assertNotIn(dup_ali_key, by_path)
+
+        cand_key = os.path.normcase(os.path.normpath(str(self.roots.documents / "IndieMystery")))
+        self.assertIn(cand_key, by_path)
+        self.assertTrue(by_path[cand_key].is_candidate)
+        self.assertFalse(by_path[cand_key].selected)
+
+        google_key = os.path.normcase(os.path.normpath(str(self.roots.local_appdata / "Google")))
+        self.assertNotIn(google_key, by_path)
+
+    def test_backup_max_compression_verification_and_3slot_rotation(self) -> None:
+        save_dir = self.roots.documents / "Teardown"
+        f1 = self._make_file(save_dir / "savegame.xml", b"<save>v1</save>" * 200)
+        f2 = self._make_file(save_dir / "sub" / "old.dat", b"old-timestamp-data")
+        # Set pre-1980 timestamp to ensure ZipInfo clamping works cleanly
+        os.utime(f2, (100000000, 100000000))
+
+        entry = SaveEntry(
+            entry_id=make_entry_id(save_dir),
+            name="Teardown",
+            source_path=str(save_dir),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+            selected=True,
+        )
+
+        dest = self.tmp / "BackupDest"
+        engine = BackupEngine(dest, compression_mode="deflate_max")
+
+        # Run 1: fresh backup + verify
+        r1 = engine.run_backup([entry])
+        self.assertTrue(r1.rotated)
+        self.assertEqual(r1.ok_count, 1)
+        self.assertEqual(r1.error_count, 0)
+        self.assertEqual(r1.total_files_verified, 2)
+        self.assertTrue((dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+        self.assertFalse((dest / PREV_1_DIR_NAME).exists())
+
+        # Verify compressed archive actually uses ZIP_DEFLATED and has smaller compressed size
+        zip_rel = r1.results[0].zip_rel_path
+        with zipfile.ZipFile(dest / CURRENT_DIR_NAME / zip_rel, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            self.assertEqual(zf.getinfo("savegame.xml").compress_type, zipfile.ZIP_DEFLATED)
+        self.assertLess(r1.total_compressed_bytes, r1.total_uncompressed_bytes)
+
+        # Run 2: unchanged -> reused & re-verified; Precedente_1 created
+        r2 = engine.run_backup([entry])
+        self.assertEqual(r2.unchanged_count, 1)
+        self.assertEqual(r2.total_files_verified, 2)
+        self.assertTrue((dest / PREV_1_DIR_NAME / "manifest.json").is_file())
+        self.assertFalse((dest / PREV_2_DIR_NAME).exists())
+
+        # Run 3: modified -> re-compressed & verified; Precedente_2 created
+        f1.write_bytes(b"<save>v3</save>" * 200)
+        r3 = engine.run_backup([entry])
+        self.assertEqual(r3.ok_count, 1)
+        self.assertTrue((dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+        self.assertTrue((dest / PREV_1_DIR_NAME / "manifest.json").is_file())
+        self.assertTrue((dest / PREV_2_DIR_NAME / "manifest.json").is_file())
+
+        # Run 4: modified again -> Precedente_2 rotated cleanly, still only 3 slots
+        f1.write_bytes(b"<save>v4</save>" * 200)
+        r4 = engine.run_backup([entry])
+        self.assertEqual(r4.ok_count, 1)
+        snaps = list_available_snapshots(dest)
+        self.assertEqual([s.slot_name for s in snaps], [CURRENT_DIR_NAME, PREV_1_DIR_NAME, PREV_2_DIR_NAME])
+
+    def test_corrupt_archive_detection_and_self_healing(self) -> None:
+        save_dir = self.roots.documents / "Assetto Corsa"
+        f1 = self._make_file(save_dir / "cfg.ini", b"steering=900\n" * 50)
+        entry = SaveEntry(
+            entry_id=make_entry_id(save_dir),
+            name="Assetto Corsa",
+            source_path=str(save_dir),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+            selected=True,
+        )
+        dest = self.tmp / "BackupDest"
+        engine = BackupEngine(dest)
+        r1 = engine.run_backup([entry])
+        zip_path = dest / CURRENT_DIR_NAME / r1.results[0].zip_rel_path
+        expected = [VerifiedFileRecord(rel_path="cfg.ini", size=f1.stat().st_size, mtime_ns=0, sha256=sha256_file(f1))]
+
+        # Tamper zip with different content (even valid zip fails SHA-256 verification!)
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("cfg.ini", b"tampered-content")
+
+        ok, _, errs = verify_zip_against_records(zip_path, expected)
+        self.assertFalse(ok)
+        self.assertTrue(errs)
+
+        # Next backup detects damaged Corrente zip and heals by re-compressing from source
+        r2 = engine.run_backup([entry])
+        self.assertEqual(r2.ok_count, 1)
+        self.assertFalse(r2.results[0].reused_from_previous)
+        ok_after, vcount, _ = verify_zip_against_records(dest / CURRENT_DIR_NAME / r2.results[0].zip_rel_path, expected)
+        self.assertTrue(ok_after)
+        self.assertEqual(vcount, 1)
+
+    def test_uninstalled_game_preserved_and_visible_in_gui(self) -> None:
+        dir_a = self.roots.local_appdata / "ride4"
+        dir_b = self.roots.local_appdata / "ride5"
+        self._make_file(dir_a / "career.sav", b"ride4-career")
+        self._make_file(dir_b / "career.sav", b"ride5-career")
+
+        cfg_store = ConfigStore(self.data_dir / "config.json")
+        cfg = cfg_store.load()
+        cfg.destination_dir = str(self.tmp / "BackupDest")
+
+        resolver = SteamResolver(self.data_dir / "appid_cache.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all()
+        engine = BackupEngine(Path(cfg.destination_dir))
+        r1 = engine.run_backup(entries)
+        self.assertEqual(r1.ok_count, 2)
+        cfg_store.save(cfg, entries)
+
+        # Uninstall Ride 5 (delete local folder!)
+        shutil.rmtree(dir_b)
+
+        # Re-scan & merge -> Ride 5 MUST still appear as ARCHIVED_ONLY ("Solo in backup")
+        new_discovered = SaveDiscovery(self.roots, resolver).discover_all()
+        manifest = load_manifest_if_exists(Path(cfg.destination_dir) / CURRENT_DIR_NAME)
+        merged = merge_entries(new_discovered, cfg, manifest)
+        analyze_entries(merged, cfg.heavy_warning_mb)
+
+        by_name = {e.name: e for e in merged}
+        self.assertIn("RIDE 5 (AppData/Local)", by_name)
+        ride5 = by_name["RIDE 5 (AppData/Local)"]
+        self.assertFalse(ride5.exists)
+        self.assertTrue(ride5.in_current_backup)
+        self.assertEqual(ride5.status, EntryStatus.ARCHIVED_ONLY)
+
+        # Run 3 more backups -> Ride 5 must STILL be preserved and verified in Corrente!
+        for i in range(3):
+            self._make_file(dir_a / "career.sav", f"ride4-career-{i}".encode("utf-8"))
+            r_next = engine.run_backup(merged)
+            self.assertEqual(r_next.error_count, 0)
+            self.assertEqual(r_next.unchanged_count, 1)  # Ride 5 preserved & verified
+
+        manifest_after = load_manifest_if_exists(Path(cfg.destination_dir) / CURRENT_DIR_NAME)
+        preserved_ids = {item["entry_id"] for item in manifest_after["entries"]}
+        self.assertIn(ride5.entry_id, preserved_ids)
+
+        # Explicit removal removes from Corrente
+        ok_rem, _ = remove_entry_from_current_backup(Path(cfg.destination_dir), ride5.entry_id)
+        self.assertTrue(ok_rem)
+        manifest_final = load_manifest_if_exists(Path(cfg.destination_dir) / CURRENT_DIR_NAME)
+        self.assertNotIn(ride5.entry_id, {item["entry_id"] for item in manifest_final["entries"]})
+
+    def test_restore_with_safety_backup_and_sha256_verification(self) -> None:
+        save_dir = self.roots.saved_games / "CD Projekt Red"
+        f_orig = self._make_file(save_dir / "Cyberpunk 2077" / "ManualSave-0" / "sav.dat", b"save-v1-bytes")
+        orig_sha = sha256_file(f_orig)
+
+        entry = SaveEntry(
+            entry_id=make_entry_id(save_dir),
+            name="CD Projekt Red",
+            source_path=str(save_dir),
+            source_type=SourceType.SYSTEM,
+            root_label="Saved Games",
+            selected=True,
+        )
+        dest = self.tmp / "BackupDest"
+        engine = BackupEngine(dest)
+        engine.run_backup([entry])
+
+        # Overwrite local file with corrupted/newer state, then restore from Corrente
+        f_orig.write_bytes(b"corrupted-local-save")
+        snaps = list_available_snapshots(dest)
+        self.assertEqual(len(snaps), 1)
+        res = restore_snapshot_entries(snaps[0], snaps[0].entries, create_safety_backup=True)
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0].success)
+        self.assertEqual(res[0].verified_files, 1)
+        self.assertEqual(sha256_file(f_orig), orig_sha)
+        self.assertIsNotNone(res[0].safety_backup_path)
+        self.assertTrue(Path(res[0].safety_backup_path).is_dir())
+
+    def test_lzma_compression_and_zipslip_guard(self) -> None:
+        save_dir = self.roots.documents / "TheLongDrive"
+        self._make_file(save_dir / "slot.sav", b"long-drive-data" * 100)
+        entry = SaveEntry(
+            entry_id=make_entry_id(save_dir),
+            name="TheLongDrive",
+            source_path=str(save_dir),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+            selected=True,
+        )
+        dest = self.tmp / "LzmaDest"
+        engine = BackupEngine(dest, compression_mode="lzma")
+        r = engine.run_backup([entry])
+        self.assertEqual(r.ok_count, 1)
+        self.assertEqual(r.total_files_verified, 1)
+
+        # Inject a zip-slip malicious entry and verify restore blocks it
+        zip_path = dest / CURRENT_DIR_NAME / r.results[0].zip_rel_path
+        with zipfile.ZipFile(zip_path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("../../escaped.txt", b"evil")
+
+        snaps = list_available_snapshots(dest)
+        out_custom = self.tmp / "RestoreOut"
+        res = restore_snapshot_entries(snaps[0], snaps[0].entries, custom_target_root=out_custom, create_safety_backup=False)
+        self.assertFalse(res[0].success)
+        self.assertFalse((self.tmp / "escaped.txt").exists())
+
+    def test_grouping_merges_multi_location_games_cleanly(self) -> None:
+        e1 = SaveEntry("1", "RiMS Racing (AppData/Roaming)", r"C:\x\Roaming\RiMS Racing", SourceType.SYSTEM, "AppData/Roaming")
+        e2 = SaveEntry("2", "RiMS Racing (Documents/My Games)", r"C:\x\Docs\My Games\RiMS Racing", SourceType.SYSTEM, "Documents/My Games")
+        e3 = SaveEntry("3", "F1® 22 (Steam userdata/123 - 1692250)", r"C:\Steam\userdata\123\1692250", SourceType.OFFICIAL, "Steam userdata/123", appid="1692250")
+        e4 = SaveEntry("4", "F1 22 (Documents/My Games)", r"C:\x\Docs\My Games\F1 22", SourceType.SYSTEM, "Documents/My Games")
+        e5 = SaveEntry("5", "ride4 (AppData/Local)", r"C:\x\Local\ride4", SourceType.SYSTEM, "AppData/Local")
+        e6 = SaveEntry("6", "ride5 (AppData/Local)", r"C:\x\Local\ride5", SourceType.SYSTEM, "AppData/Local")
+        e7 = SaveEntry("7", "Minecraft Bedrock (Users)", r"C:\x\Roaming\Minecraft Bedrock\Users", SourceType.OFFICIAL, "Roaming")
+        e8 = SaveEntry("8", "Minecraft Java (Mondi)", r"C:\x\Roaming\.minecraft\saves", SourceType.OFFICIAL, "Roaming/.minecraft")
+
+        groups = group_save_entries([e1, e2, e3, e4, e5, e6, e7, e8], enabled=True)
+        self.assertEqual(len(groups), 6)
+
+        by_key = {g.group_key: g for g in groups}
+        self.assertEqual(len(by_key["name:rimsracing"].entries), 2)
+        self.assertEqual(len(by_key["name:f122"].entries), 2)
+        self.assertEqual(by_key["name:f122"].primary_appid, "1692250")
+        self.assertIn("name:ride4", by_key)
+        self.assertIn("name:ride5", by_key)
+        self.assertIn("name:minecraftbedrock", by_key)
+        self.assertIn("name:minecraftjava", by_key)
+
+    def test_cross_pc_portability_retention_and_icons(self) -> None:
+        # Encode & decode portable tokens
+        roaming = os.environ.get("APPDATA", "")
+        if roaming:
+            sample = str(Path(roaming) / "Minecraft Bedrock" / "Users")
+            encoded = encode_portable_path(sample)
+            self.assertTrue(encoded.startswith("%APPDATA%"), encoded)
+            self.assertEqual(os.path.normcase(decode_portable_path(encoded)), os.path.normcase(os.path.normpath(sample)))
+
+        # Remap another PC user's path onto current user
+        foreign = r"C:\Users\UtenteAltroPC\Documents\My Games\F1 22"
+        remapped = remap_foreign_user_path(foreign)
+        self.assertIsNotNone(remapped)
+        self.assertTrue(remapped.lower().endswith(r"documents\my games\f1 22"))
+
+        # Retention keep_previous_count=3
+        save_dir = self.roots.documents / "TrailMakers"
+        f = self._make_file(save_dir / "save.dat", b"v0")
+        entry = SaveEntry(make_entry_id(save_dir), "TrailMakers", str(save_dir), SourceType.SYSTEM, "Documents", selected=True)
+        dest = self.tmp / "RetentionDest"
+        engine = BackupEngine(dest, keep_previous_count=3)
+        for i in range(4):
+            f.write_bytes(f"v{i}".encode("utf-8"))
+            engine.run_backup([entry])
+        snaps = list_available_snapshots(dest)
+        self.assertEqual([s.slot_name for s in snaps], [CURRENT_DIR_NAME, PREV_1_DIR_NAME, PREV_2_DIR_NAME, "Precedente_3"])
+
+        # Icon generation (Pillow badge)
+        resolver = SteamResolver(self.data_dir / "cache.json", steam_roots_override=[])
+        icons = IconManager(self.data_dir / "icons_cache", resolver)
+        img = icons.get_icon("Minecraft Bedrock", SourceType.OFFICIAL, None)
+        self.assertIsNotNone(img)
+        icons.clear_cache()
+
+        # Config export / import
+        store = ConfigStore(self.data_dir / "config.json")
+        cfg = store.load(resolver)
+        cfg.keep_previous_count = 4
+        cfg.theme_mode = "Dark"
+        exported = self.tmp / "exported.json"
+        store.export_to(exported, cfg, [entry])
+        reloaded = store.import_from(exported, resolver)
+        self.assertEqual(reloaded.keep_previous_count, 4)
+        self.assertEqual(reloaded.theme_mode, "Dark")
+
+    def test_studio_splitting_and_canonical_game_names(self) -> None:
+        # Studio folders containing one or more game subfolders
+        self._make_file(self.roots.saved_games / "CD Projekt Red" / "Cyberpunk 2077" / "ManualSave-0" / "sav.dat")
+        self._make_file(self.roots.documents / "CD Projekt Red" / "Cyberpunk 2077" / "UserSettings.json")
+        self._make_file(self.roots.public_documents / "Steam" / "CODEX" / "1091500" / "remote" / "save.dat")
+        self._make_file(self.roots.locallow_appdata / "Colossal Order" / "Cities_ Skylines" / "Saves" / "city1.crp")
+        self._make_file(self.roots.locallow_appdata / "Colossal Order" / "Cities Skylines II" / "Saves" / "city2.cok")
+
+        # Raw folder codenames
+        self._make_file(self.roots.local_appdata / "motogp20" / "Saved" / "SaveGames" / "career.sav")
+        self._make_file(self.roots.local_appdata / "GSS2" / "Saved" / "SaveGames" / "station.sav")
+        self._make_file(self.roots.local_appdata / "Goat2" / "Saved" / "SaveGames" / "goat.sav")
+        self._make_file(self.roots.roaming_appdata / "Goldberg UplayEmu Saves" / "3353" / "1.save")
+
+        resolver = SteamResolver(self.data_dir / "appid_cache.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all()
+        groups = group_save_entries(entries, enabled=True)
+        by_display = {g.display_name: g for g in groups}
+
+        # Studio parent "CD Projekt Red" must NOT be a separate group from Cyberpunk 2077
+        self.assertNotIn("CD Projekt Red", by_display)
+        self.assertIn("Cyberpunk 2077", by_display)
+        self.assertEqual(len(by_display["Cyberpunk 2077"].entries), 3)
+        self.assertEqual(by_display["Cyberpunk 2077"].primary_appid, "1091500")
+
+        # Colossal Order split into Cities: Skylines and Cities: Skylines II
+        self.assertNotIn("Colossal Order", by_display)
+        self.assertIn("Cities: Skylines", by_display)
+        self.assertIn("Cities: Skylines II", by_display)
+
+        # Codenames mapped to real titles + AppIDs
+        self.assertIn("MotoGP 20", by_display)
+        self.assertEqual(by_display["MotoGP 20"].primary_appid, "1161490")
+        self.assertIn("Gas Station Simulator", by_display)
+        self.assertEqual(by_display["Gas Station Simulator"].primary_appid, "1149620")
+        self.assertIn("Goat Simulator 3", by_display)
+        self.assertEqual(by_display["Goat Simulator 3"].primary_appid, "850190")
+        self.assertIn("Watch Dogs: Legion", by_display)
+        self.assertEqual(by_display["Watch Dogs: Legion"].primary_appid, "2239550")
+
+    def test_ui_sprites_and_tristate_group_logic(self) -> None:
+        from game_save_backup.icon_manager import (
+            CARD_BG_DARK,
+            SUBROW_BG_DARK,
+            make_app_logo_pil,
+            make_checkbox_pil,
+            make_pill_sprite_pil,
+            make_tree_branch_pil,
+        )
+        from game_save_backup.models import GameGroup
+        from game_save_backup.ui import (
+            ROW_PILL_GAP,
+            ROW_PILL_GROUP_W,
+            ROW_PILL_H,
+            ROW_PILL_W_DEL,
+            ROW_PILL_W_INFO,
+            ROW_PILL_W_OPEN,
+            GameSaveBackupApp,
+        )
+
+        # Action pill widths align strictly to Expand/Collapse pill width
+        self.assertEqual(ROW_PILL_W_OPEN + ROW_PILL_GAP + ROW_PILL_W_INFO + ROW_PILL_GAP + ROW_PILL_W_DEL, ROW_PILL_GROUP_W)
+
+        # Tri-state checkbox sprites render distinct center visuals in opaque RGB
+        cb_checked = make_checkbox_pil("checked", outer_bg=CARD_BG_DARK)
+        cb_partial = make_checkbox_pil("partial", outer_bg=CARD_BG_DARK)
+        cb_unchecked = make_checkbox_pil("unchecked", outer_bg=SUBROW_BG_DARK)
+        self.assertEqual(cb_checked.mode, "RGB")
+        self.assertEqual(cb_partial.size, (20, 20))
+        self.assertNotEqual(cb_checked.tobytes(), cb_partial.tobytes())
+        self.assertNotEqual(cb_partial.tobytes(), cb_unchecked.tobytes())
+        # Middle horizontal bar on partial dash (x=10, y=10) should be bright white/light
+        self.assertGreater(cb_partial.getpixel((10, 10))[0], 200)
+        self.assertLess(cb_unchecked.getpixel((10, 10))[0], 60)
+
+        # Rounded pill, tree connector & emblem sprites
+        pill = make_pill_sprite_pil(ROW_PILL_GROUP_W, ROW_PILL_H, "#2563EB", "#60A5FA", CARD_BG_DARK)
+        self.assertEqual(pill.size, (ROW_PILL_GROUP_W, ROW_PILL_H))
+        self.assertEqual(pill.getpixel((0, 0)), CARD_BG_DARK)  # Rounded outer corner matted cleanly
+        branch_mid = make_tree_branch_pil(False, is_dark=True)
+        branch_last = make_tree_branch_pil(True, is_dark=True)
+        self.assertEqual(branch_mid.size, (56, 44))
+        self.assertNotEqual(branch_mid.getpixel((18, 42)), branch_last.getpixel((18, 42)))
+        logo = make_app_logo_pil(28, CARD_BG_DARK)
+        self.assertEqual(logo.size, (28, 28))
+
+        # Tri-state group selection calculation
+        e1 = SaveEntry(entry_id="1", name="Test Game", source_path="C:/a", source_type=SourceType.OFFICIAL, root_label="Steam", selected=True, status=EntryStatus.READY)
+        e2 = SaveEntry(entry_id="2", name="Test Game", source_path="C:/b", source_type=SourceType.EMULATOR, root_label="Empress", selected=False, status=EntryStatus.READY)
+        e3 = SaveEntry(entry_id="3", name="Test Game", source_path="C:/c", source_type=SourceType.OFFICIAL, root_label="Backup", selected=False, status=EntryStatus.ARCHIVED_ONLY)
+        grp = GameGroup(
+            group_key="test",
+            display_name="Test Game",
+            primary_appid=None,
+            primary_source_type=SourceType.OFFICIAL,
+            entries=[e1, e2, e3],
+        )
+        self.assertEqual(GameSaveBackupApp._compute_group_check_state(grp), ("partial", False))
+        e2.selected = True
+        self.assertEqual(GameSaveBackupApp._compute_group_check_state(grp), ("checked", False))
+        e1.selected = False
+        e2.selected = False
+        self.assertEqual(GameSaveBackupApp._compute_group_check_state(grp), ("unchecked", False))
+        grp_arch = GameGroup(
+            group_key="arch",
+            display_name="Only",
+            entries=[e3],
+            primary_source_type=SourceType.OFFICIAL,
+        )
+        self.assertEqual(GameSaveBackupApp._compute_group_check_state(grp_arch), ("checked", True))
+
+    def test_rounded_card_and_multiselect_filter_helpers(self) -> None:
+        from game_save_backup.icon_manager import make_rounded_card_pil
+        from game_save_backup.ui import GameSaveBackupApp
+
+        card = make_rounded_card_pil(
+            width=640,
+            height=52,
+            fill_hex="#1B263B",
+            border_hex="#3B82F6",
+            outer_bg="#162032",
+            radius=10,
+            left_accent_hex="#38BDF8",
+        )
+        self.assertEqual(card.mode, "RGB")
+        self.assertEqual(card.size, (640, 52))
+        # Outer corner (0, 0) matches outer_bg (#162032 = (22, 32, 50))
+        self.assertEqual(card.getpixel((0, 0)), (22, 32, 50))
+        # Center pixel matches fill_hex (#1B263B = (27, 38, 59))
+        self.assertEqual(card.getpixel((320, 26)), (27, 38, 59))
+
+        e_off = SaveEntry("1", "Official Game", "C:/a", SourceType.OFFICIAL, "Steam", selected=True, status=EntryStatus.READY)
+        e_emu = SaveEntry("2", "Emu Game", "C:/b", SourceType.EMULATOR, "Goldberg", selected=False, status=EntryStatus.HEAVY)
+        e_cand = SaveEntry("3", "Cand Game", "C:/c", SourceType.SYSTEM, "AppData", selected=False, is_candidate=True, status=EntryStatus.CANDIDATE)
+
+        self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(e_off, "Ufficiali"))
+        self.assertFalse(GameSaveBackupApp._entry_matches_single_filter_tag(e_off, "Emulatori"))
+        self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(e_emu, "Emulatori"))
+        self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(e_emu, "Con problemi / Pesanti"))
+        self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(e_cand, "Candidati"))
+        self.assertEqual(GameSaveBackupApp._format_duration_human(12), "12s")
+        self.assertEqual(GameSaveBackupApp._format_duration_human(125), "2m 05s")
+
+    def test_backup_pause_resume_and_safe_cancel(self) -> None:
+        import threading
+        import time
+
+        src1 = self.tmp / "saves" / "GameOne"
+        src2 = self.tmp / "saves" / "GameTwo"
+        src1.mkdir(parents=True)
+        src2.mkdir(parents=True)
+        (src1 / "slot1.sav").write_bytes(b"A" * 65536)
+        (src2 / "slot2.sav").write_bytes(b"B" * 65536)
+
+        dest = self.tmp / "backup_dest"
+        engine = BackupEngine(dest, "Standard (ZIP Deflate)", keep_previous_count=2)
+
+        e1 = SaveEntry("g1", "GameOne", str(src1), SourceType.OFFICIAL, "Documenti", selected=True, size_bytes=65536, file_count=1)
+        e2 = SaveEntry("g2", "GameTwo", str(src2), SourceType.OFFICIAL, "Documenti", selected=True, size_bytes=65536, file_count=1)
+
+        # 1. Pause before starting, verify worker waits until resumed, then completes cleanly
+        pause_ev = threading.Event()
+        cancel_ev = threading.Event()
+        pause_ev.set()  # Paused!
+
+        finished_flag = threading.Event()
+        reports = []
+
+        def run_paused() -> None:
+            rep = engine.run_backup([e1, e2], cancel_event=cancel_ev, pause_event=pause_ev)
+            reports.append(rep)
+            finished_flag.set()
+
+        t = threading.Thread(target=run_paused, daemon=True)
+        t.start()
+        time.sleep(0.12)
+        self.assertFalse(finished_flag.is_set(), "Backup should remain paused while pause_event is set")
+        pause_ev.clear()  # Resume!
+        self.assertTrue(finished_flag.wait(timeout=5.0), "Backup should complete promptly after resume")
+        self.assertFalse(reports[0].cancelled)
+        self.assertEqual(reports[0].ok_count, 2)
+        self.assertTrue((dest / "Corrente" / "manifest.json").exists())
+
+        # 2. Now modify GameOne, start a second backup while paused, then cancel while paused
+        (src1 / "slot1.sav").write_bytes(b"C" * 65536)
+        pause_ev.set()
+        cancel_ev.clear()
+        reports.clear()
+        finished_flag.clear()
+
+        t2 = threading.Thread(target=run_paused, daemon=True)
+        t2.start()
+        time.sleep(0.10)
+        cancel_ev.set()
+        self.assertTrue(finished_flag.wait(timeout=5.0), "Cancelling while paused must break pause wait immediately")
+        self.assertTrue(reports[0].cancelled)
+        self.assertFalse((dest / "_InCorso").exists(), "_InCorso temporary directory must be cleaned up on cancel")
+        self.assertTrue((dest / "Corrente" / "manifest.json").exists(), "Existing Corrente backup must remain intact")
+
+    def test_multi_pc_sync_same_and_different_games(self) -> None:
+        import os
+        from game_save_backup.backup_engine import analyze_entries, load_manifest_if_exists
+        from game_save_backup.config_store import ConfigStore, merge_entries
+        from game_save_backup.models import BackupConfig, SyncState
+        from game_save_backup.restore_engine import sync_pull_entries_from_current
+
+        # Shared backup destination (e.g., OneDrive or NAS shared between PC 1 and PC 2)
+        shared_dest = self.tmp / "OneDrive_Shared_Backups"
+        cfg_path = shared_dest / "config.json"
+        store = ConfigStore(config_path=cfg_path)
+
+        # --- PC 1 Setup: game library at pc1_lib, saves for SharedPortableGame + PC1ExclusiveGame ---
+        pc1_lib = self.tmp / "PC1_DiskG" / "Games"
+        pc1_shared_save = pc1_lib / "SharedPortableGame" / "SaveData"
+        pc1_excl_save = pc1_lib / "PC1ExclusiveGame" / "SaveData"
+        pc1_shared_save.mkdir(parents=True)
+        pc1_excl_save.mkdir(parents=True)
+
+        f_pc1_shared = pc1_shared_save / "progress.sav"
+        f_pc1_shared.write_bytes(b"PC1_PROGRESS_LEVEL_50")
+        # Set newer timestamp on PC 1's shared save (e.g. t = 2_000_000_000 seconds)
+        newer_ns = 2_000_000_000 * 1_000_000_000
+        os.utime(f_pc1_shared, ns=(newer_ns, newer_ns))
+
+        (pc1_excl_save / "campaign.sav").write_bytes(b"PC1_EXCLUSIVE_CAMPAIGN")
+
+        e_pc1_shared = SaveEntry(
+            entry_id="pc1_id_shared",
+            name="SharedPortableGame — Cartella Gioco",
+            source_path=str(pc1_shared_save),
+            source_type=SourceType.GAME_DIR,
+            root_label="Cartella Gioco (SaveData)",
+            selected=True,
+        )
+        e_pc1_excl = SaveEntry(
+            entry_id="pc1_id_excl",
+            name="PC1ExclusiveGame — Cartella Gioco",
+            source_path=str(pc1_excl_save),
+            source_type=SourceType.GAME_DIR,
+            root_label="Cartella Gioco (SaveData)",
+            selected=True,
+        )
+        cfg = BackupConfig(
+            destination_dir=str(shared_dest),
+            game_library_roots=[str(pc1_lib)],
+        )
+        analyze_entries([e_pc1_shared, e_pc1_excl], 500)
+        engine = BackupEngine(shared_dest, "Standard (ZIP Deflate)", keep_previous_count=2)
+        rep1 = engine.run_backup([e_pc1_shared, e_pc1_excl], game_library_roots=[str(pc1_lib)])
+        self.assertEqual(rep1.ok_count, 2)
+        store.save(cfg, [e_pc1_shared, e_pc1_excl])
+
+        # --- PC 2 Setup: different drive/library root (pc2_lib), older save for SharedPortableGame + PC2ExclusiveGame ---
+        pc2_lib = self.tmp / "PC2_DiskD" / "Giochi"
+        pc2_shared_save = pc2_lib / "SharedPortableGame" / "SaveData"
+        pc2_excl_save = pc2_lib / "PC2ExclusiveGame" / "SaveData"
+        pc2_shared_save.mkdir(parents=True)
+        pc2_excl_save.mkdir(parents=True)
+
+        f_pc2_shared = pc2_shared_save / "progress.sav"
+        f_pc2_shared.write_bytes(b"PC2_OLD_PROGRESS_LEVEL_10")
+        older_ns = 1_900_000_000 * 1_000_000_000
+        os.utime(f_pc2_shared, ns=(older_ns, older_ns))
+
+        (pc2_excl_save / "world.sav").write_bytes(b"PC2_EXCLUSIVE_WORLD")
+
+        # Remove PC 1's exclusive game folder so it truly does not exist on PC 2
+        import shutil
+        shutil.rmtree(pc1_excl_save)
+
+        cfg_pc2 = store.load()
+        cfg_pc2.game_library_roots = [str(pc2_lib)]
+        manifest_after_pc1 = load_manifest_if_exists(shared_dest / "Corrente")
+        self.assertIsNotNone(manifest_after_pc1)
+
+        # PC 2 discovers its local games with PC 2-specific paths and entry_ids
+        discovered_pc2 = [
+            SaveEntry(
+                entry_id="pc2_different_hash_shared",
+                name="SharedPortableGame — Cartella Gioco",
+                source_path=str(pc2_shared_save),
+                source_type=SourceType.GAME_DIR,
+                root_label="Cartella Gioco (SaveData)",
+                selected=True,
+            ),
+            SaveEntry(
+                entry_id="pc2_id_excl",
+                name="PC2ExclusiveGame — Cartella Gioco",
+                source_path=str(pc2_excl_save),
+                source_type=SourceType.GAME_DIR,
+                root_label="Cartella Gioco (SaveData)",
+                selected=True,
+            ),
+        ]
+
+        merged_pc2 = merge_entries(discovered_pc2, cfg_pc2, current_manifest=manifest_after_pc1)
+        analyze_entries(
+            merged_pc2,
+            500,
+            current_manifest=manifest_after_pc1,
+            game_library_roots=cfg_pc2.game_library_roots,
+        )
+
+        by_name = {e.name: e for e in merged_pc2}
+        self.assertEqual(len(by_name), 3, "Must have SharedPortableGame, PC1ExclusiveGame (archived), and PC2ExclusiveGame")
+
+        shared_on_pc2 = by_name["SharedPortableGame — Cartella Gioco"]
+        pc1_excl_on_pc2 = by_name["PC1ExclusiveGame — Cartella Gioco"]
+        pc2_excl_on_pc2 = by_name["PC2ExclusiveGame — Cartella Gioco"]
+
+        # 1. Entry ID of SharedPortableGame on PC 2 was reconciled with PC 1's entry_id!
+        self.assertEqual(shared_on_pc2.entry_id, "pc1_id_shared")
+        self.assertTrue(shared_on_pc2.in_current_backup)
+        # 2. SharedPortableGame on PC 2 is detected as BACKUP_NEWER (since PC 1 has level 50 at newer_ns)
+        self.assertEqual(shared_on_pc2.sync_state, SyncState.BACKUP_NEWER)
+        # 3. PC 1's exclusive game is preserved as ARCHIVED_ONLY / BACKUP_ONLY
+        self.assertEqual(pc1_excl_on_pc2.status, EntryStatus.ARCHIVED_ONLY)
+        self.assertEqual(pc1_excl_on_pc2.sync_state, SyncState.BACKUP_ONLY)
+        # 4. PC 2's exclusive game is LOCAL_ONLY
+        self.assertEqual(pc2_excl_on_pc2.sync_state, SyncState.LOCAL_ONLY)
+
+        # --- Pull newer save from Corrente onto PC 2 ---
+        pull_res = sync_pull_entries_from_current(
+            shared_dest,
+            [shared_on_pc2],
+            create_safety_backup=True,
+            game_library_roots=cfg_pc2.game_library_roots,
+        )
+        self.assertEqual(len(pull_res), 1)
+        self.assertTrue(pull_res[0].success)
+        self.assertEqual(pull_res[0].verified_files, 1)
+        self.assertEqual((pc2_shared_save / "progress.sav").read_bytes(), b"PC1_PROGRESS_LEVEL_50")
+
+        # Re-analyze on PC 2 after pull: SharedPortableGame must now be IN_SYNC!
+        analyze_entries(
+            merged_pc2,
+            500,
+            current_manifest=manifest_after_pc1,
+            game_library_roots=cfg_pc2.game_library_roots,
+        )
+        self.assertEqual(shared_on_pc2.sync_state, SyncState.IN_SYNC)
+
+        # --- Now PC 2 runs backup: must back up PC2ExclusiveGame, reuse SharedPortableGame, AND preserve PC1ExclusiveGame ---
+        rep2 = engine.run_backup(merged_pc2, game_library_roots=cfg_pc2.game_library_roots)
+        self.assertEqual(rep2.error_count, 0)
+        self.assertEqual(rep2.total_entries, 3, "All 3 games (shared + PC1 exclusive + PC2 exclusive) must be in Corrente")
+        self.assertEqual(rep2.ok_count, 1, "PC2ExclusiveGame is newly compressed")
+        self.assertEqual(rep2.unchanged_count, 2, "SharedPortableGame (unchanged) + PC1ExclusiveGame (preserved) are verified without re-zipping")
+        manifest_after_pc2 = load_manifest_if_exists(shared_dest / "Corrente")
+        self.assertIsNotNone(manifest_after_pc2)
+        self.assertEqual(len(manifest_after_pc2.get("entries", [])), 3)
+        store.save(cfg_pc2, merged_pc2)
+
+    def test_automatic_engine_suffix_and_steam_candidate_promotion(self) -> None:
+        from game_save_backup.config_store import ConfigStore, merge_entries
+        from game_save_backup.models import BackupConfig
+
+        # Steam has both Automation (293760) AND an arbitrary future game "Nova Chronicles - Deluxe Edition" (987654)
+        (self.steam_dir / "steamapps" / "appmanifest_293760.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"293760"\n\t"name"\t\t"Automation - The Car Company Tycoon Game"\n}\n',
+            encoding="utf-8",
+        )
+        (self.steam_dir / "steamapps" / "appmanifest_987654.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"987654"\n\t"name"\t\t"Nova Chronicles - Deluxe Edition"\n}\n',
+            encoding="utf-8",
+        )
+        self._make_file(self.steam_dir / "userdata" / "555" / "293760" / "remote" / "cloud.sav", b"steam-auto")
+        self._make_file(self.steam_dir / "userdata" / "555" / "987654" / "remote" / "cloud.sav", b"steam-nova")
+
+        # Unreal / engine folders in AppData\Local ending with 'Game' + one genuinely unknown indie folder
+        auto_dir = self.roots.local_appdata / "AutomationGame"
+        nova_dir = self.roots.local_appdata / "NovaChroniclesGame"
+        unknown_dir = self.roots.documents / "ZebraUnknownTool"
+        self._make_file(auto_dir / "Saved" / "SaveGames" / "car1.sav", b"auto-local")
+        self._make_file(nova_dir / "Saved" / "SaveGames" / "save1.sav", b"nova-local")
+        self._make_file(unknown_dir / "Saves" / "z.sav", b"unknown-save")
+
+        resolver = SteamResolver(self.data_dir / "appid_cache.json", steam_roots_override=[self.steam_dir])
+        discovered = SaveDiscovery(self.roots, resolver).discover_all()
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in discovered}
+
+        k_auto = os.path.normcase(os.path.normpath(str(auto_dir)))
+        k_nova = os.path.normcase(os.path.normpath(str(nova_dir)))
+        k_unk = os.path.normcase(os.path.normpath(str(unknown_dir)))
+
+        # Both AutomationGame and arbitrary Steam-installed NovaChroniclesGame auto-promoted & named cleanly
+        self.assertEqual(by_path[k_auto].source_type, SourceType.SYSTEM)
+        self.assertFalse(by_path[k_auto].is_candidate)
+        self.assertTrue(by_path[k_auto].selected)
+        self.assertEqual(by_path[k_auto].appid, "293760")
+        self.assertIn("Automation - The Car Company Tycoon Game", by_path[k_auto].name)
+
+        self.assertEqual(by_path[k_nova].source_type, SourceType.SYSTEM)
+        self.assertFalse(by_path[k_nova].is_candidate)
+        self.assertTrue(by_path[k_nova].selected)
+        self.assertEqual(by_path[k_nova].appid, "987654")
+        self.assertIn("Nova Chronicles - Deluxe Edition", by_path[k_nova].name)
+
+        # Truly unknown heuristic folder stays an unchecked Candidate
+        self.assertEqual(by_path[k_unk].source_type, SourceType.CANDIDATE)
+        self.assertTrue(by_path[k_unk].is_candidate)
+        self.assertFalse(by_path[k_unk].selected)
+
+        # Grouping merges Steam userdata + AppData/Local for both games automatically (2 grouped games + 1 unknown)
+        groups = group_save_entries(discovered, enabled=True)
+        auto_grp = [g for g in groups if g.primary_appid == "293760"]
+        nova_grp = [g for g in groups if g.primary_appid == "987654"]
+        self.assertEqual(len(auto_grp), 1)
+        self.assertEqual(len(auto_grp[0].entries), 2)
+        self.assertEqual(len(nova_grp), 1)
+        self.assertEqual(len(nova_grp[0].entries), 2)
+
+        # Simulate older config.json that previously saved AutomationGame as an unconfirmed candidate
+        cfg = BackupConfig(destination_dir=str(self.tmp / "Dest"))
+        cfg.entries[by_path[k_auto].entry_id] = {
+            "entry_id": by_path[k_auto].entry_id,
+            "name": "Automation Game (AppData/Local)",
+            "source_path": str(auto_dir),
+            "source_type": SourceType.CANDIDATE.value,
+            "root_label": "AppData/Local",
+            "selected": False,
+            "is_candidate": True,
+            "ignored": False,
+        }
+        merged = merge_entries(discovered, cfg, None)
+        merged_auto = next(e for e in merged if e.entry_id == by_path[k_auto].entry_id)
+        self.assertTrue(merged_auto.selected)
+        self.assertFalse(merged_auto.is_candidate)
+        self.assertLess(merged.index(merged_auto), len(merged) - 1, "Automation must be in main A-Z list, not at bottom")
+
+    def test_custom_entry_validation_and_app_logo(self) -> None:
+        from unittest import mock
+        from game_save_backup.icon_manager import ensure_app_ico, make_app_logo_pil
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # Blank, dot, OS system drive root, missing folder, empty folder, and blank name must be rejected
+        sys_root = os.environ.get("SystemDrive", "C:") + "\\"
+        for bad_path in ("", "   ", ".", "..", sys_root, str(self.tmp / "does_not_exist")):
+            ok, _, _, err = GameSaveBackupApp._validate_custom_entry_input(bad_path, "TestGame")
+            self.assertFalse(ok, f"Expected rejection for path {bad_path!r}")
+            self.assertTrue(bool(err))
+
+        # System drive root check blocks C:\ but unlocks secondary drive roots like D:\
+        self.assertTrue(GameSaveBackupApp._is_system_drive_root(Path(sys_root)))
+        if not sys_root.upper().startswith("D:"):
+            self.assertFalse(GameSaveBackupApp._is_system_drive_root(Path("D:\\")))
+
+        empty_dir = self.tmp / "EmptySaves" / "SubEmpty"
+        empty_dir.mkdir(parents=True)
+        self.assertFalse(GameSaveBackupApp._dir_has_any_file(empty_dir.parent))
+        ok_empty, _, _, err_empty = GameSaveBackupApp._validate_custom_entry_input(str(empty_dir.parent), "EmptyGame")
+        self.assertFalse(ok_empty)
+        self.assertIn("vuota", err_empty.lower())
+
+        # Populated save folder requires an explicit non-empty name
+        valid_dir = self.tmp / "AutomationGame" / "Saved" / "SaveGames"
+        self._make_file(valid_dir / "slot0" / "save.dat", b"save-data")
+        self.assertTrue(GameSaveBackupApp._dir_has_any_file(valid_dir))
+        self.assertEqual(GameSaveBackupApp._suggest_game_name_from_path(valid_dir), "AutomationGame")
+        self.assertEqual(GameSaveBackupApp._suggest_game_name_from_path(Path("D:\\")), "")
+
+        ok_no_name, _, _, err_no_name = GameSaveBackupApp._validate_custom_entry_input(f" {valid_dir} ", "   ")
+        self.assertFalse(ok_no_name)
+        self.assertIn("nome", err_no_name.lower())
+
+        ok_valid, norm_p, name_p, err_valid = GameSaveBackupApp._validate_custom_entry_input(
+            f" {valid_dir} ", "Automation Game"
+        )
+        self.assertTrue(ok_valid, err_valid)
+        self.assertEqual(Path(norm_p), valid_dir)
+        self.assertEqual(name_p, "Automation Game")
+
+        # Backup destination directory & overlaps must be rejected to prevent self-recursion
+        dest_dir = self.tmp / "MyBackupDest"
+        dest_dir.mkdir(parents=True)
+        self._make_file(dest_dir / "dummy.dat", b"x")
+        ok_dest, _, _, err_dest = GameSaveBackupApp._validate_custom_entry_input(
+            str(dest_dir), "DestFolder", backup_dest=str(dest_dir)
+        )
+        self.assertFalse(ok_dest)
+        self.assertIn("destinazione", err_dest.lower())
+
+        # Simulate a populated non-system drive root (D:\) with explicit name -> allowed!
+        if not sys_root.upper().startswith("D:"):
+            non_os_root = Path("D:\\")
+            with mock.patch("pathlib.Path.exists", return_value=True), \
+                 mock.patch("pathlib.Path.is_dir", return_value=True), \
+                 mock.patch.object(GameSaveBackupApp, "_dir_has_any_file", return_value=True):
+                ok_d, _, name_d, err_d = GameSaveBackupApp._validate_custom_entry_input(str(non_os_root), "Disco Giochi")
+                self.assertTrue(ok_d, err_d)
+                self.assertEqual(name_d, "Disco Giochi")
+
+        # Restored vault-core badge renders crisp with non-black transparent edge RGB and valid multi-res ICO
+        logo = make_app_logo_pil(size=128, bg_rgb=None)
+        self.assertEqual(logo.mode, "RGBA")
+        self.assertEqual(logo.size, (128, 128))
+        self.assertEqual(logo.getpixel((0, 0))[3], 0)
+        self.assertGreater(logo.getpixel((0, 0))[2], 150)  # Blue base RGB, no black edge bleed
+        logo_32 = make_app_logo_pil(size=32, bg_rgb=(22, 32, 50))
+        self.assertEqual(logo_32.mode, "RGB")
+        self.assertEqual(logo_32.getpixel((0, 0)), (22, 32, 50))
+        ico_out = ensure_app_ico(self.data_dir / "app_icon.ico")
+        self.assertIsNotNone(ico_out)
+        self.assertTrue(ico_out.exists() and ico_out.stat().st_size > 1000)
+
+    def test_sync_pull_pause_cancel_and_atomic_recovery(self) -> None:
+        import threading
+        from game_save_backup.backup_engine import BackupEngine, analyze_entries
+        from game_save_backup.models import BackupRunReport
+        from game_save_backup.restore_engine import sync_pull_entries_from_current
+
+        src_a = self.tmp / "Saves" / "GameA"
+        src_b = self.tmp / "Saves" / "GameB"
+        dest_root = self.tmp / "VaultDest"
+        self._make_file(src_a / "slot1.sav", b"A-payload" * 512)
+        self._make_file(src_b / "slot1.sav", b"B-payload" * 512)
+        # Simulate an orphaned temp file from an abrupt prior crash inside src_a: backup engine must ignore it
+        self._make_file(src_a / ".__gsv_tmp__slot1.sav", b"stale-partial")
+
+        entries = [
+            SaveEntry(entry_id="game_a", name="GameA", source_path=str(src_a), source_type=SourceType.CUSTOM, root_label="Custom"),
+            SaveEntry(entry_id="game_b", name="GameB", source_path=str(src_b), source_type=SourceType.CUSTOM, root_label="Custom"),
+        ]
+        analyze_entries(entries, 200)
+        engine = BackupEngine(dest_root, compression_mode="deflate_max", keep_previous_count=2)
+        report = engine.run_backup(entries)
+        self.assertIsInstance(report, BackupRunReport)
+        self.assertEqual(report.error_count, 0)
+        # Confirm stale crash temp file was never backed up into GameA's verified count
+        self.assertEqual(report.results[0].file_count, 1)
+
+        # Modify local files & leave another orphaned temp file, then test pause + resume + cancel on sync_pull
+        (src_a / "slot1.sav").unlink()
+        cancel_ev = threading.Event()
+        pause_ev = threading.Event()
+        prog_events = []
+
+        def on_prog(frac: float, txt: str) -> None:
+            prog_events.append((frac, txt))
+            if "GameA" in txt and not pause_ev.is_set() and frac > 0.0:
+                cancel_ev.set()
+
+        # Cancellation after starting stops cleanly without leaving temp files
+        res_cancel = sync_pull_entries_from_current(
+            dest_root, entries, cancel_event=cancel_ev, pause_event=pause_ev, on_progress=on_prog
+        )
+        self.assertTrue(any(r.cancelled for r in res_cancel) or len(res_cancel) <= len(entries))
+        self.assertFalse((src_a / ".__gsv_tmp__slot1.sav").exists())
+
+        # Now run full sync cleanly (re-enabling with clean events) and verify all files + temp sweep
+        cancel_ev.clear()
+        self._make_file(src_b / ".__gsv_tmp__orphan.sav", b"orphan")
+        res_ok = sync_pull_entries_from_current(dest_root, entries, cancel_event=cancel_ev, pause_event=pause_ev)
+        self.assertEqual(len(res_ok), 2)
+        self.assertTrue(all(r.success and not r.cancelled for r in res_ok))
+        self.assertEqual((src_a / "slot1.sav").read_bytes(), b"A-payload" * 512)
+        self.assertFalse((src_b / ".__gsv_tmp__orphan.sav").exists())
+        # Safety copy created for GameB because it existed before pull
+        self.assertTrue(any(r.safety_backup_path for r in res_ok))
+
+    def test_empty_local_dir_preserves_previous_backup_and_icon_fixes(self) -> None:
+        from game_save_backup.backup_engine import BackupEngine, analyze_entries
+        from game_save_backup.config_store import ConfigStore, load_manifest_if_exists
+        from game_save_backup.icon_manager import IconManager
+        from game_save_backup.models import BackupConfig, EntryStatus
+        from game_save_backup.path_utils import get_local_drives
+        from game_save_backup.steam_resolver import SteamResolver
+
+        # 1. Verify get_local_drives returns valid local drives without hanging
+        drives = get_local_drives()
+        self.assertTrue(len(drives) >= 1)
+
+        # 2. Verify empty local folder never overwrites an existing backup in Corrente with a 0-file zip
+        src_game = self.tmp / "Saves" / "EldenRing"
+        dest_root = self.tmp / "VaultProtected"
+        self._make_file(src_game / "ER0000.sl2", b"elden-ring-progress" * 256)
+
+        entry = SaveEntry(
+            entry_id="elden_ring",
+            name="Elden Ring",
+            source_path=str(src_game),
+            source_type=SourceType.OFFICIAL,
+            root_label="Roaming/EldenRing",
+        )
+        analyze_entries([entry], 200)
+        engine = BackupEngine(dest_root, compression_mode="deflate_max", keep_previous_count=2)
+        rep1 = engine.run_backup([entry])
+        self.assertEqual(rep1.ok_count, 1)
+        self.assertEqual(rep1.results[0].verified_count, 1)
+
+        # Now simulate an accidentally emptied local save directory (0 files on disk)
+        (src_game / "ER0000.sl2").unlink()
+        self.assertTrue(src_game.is_dir())
+        self.assertEqual(list(src_game.iterdir()), [])
+
+        rep2 = engine.run_backup([entry])
+        # Must preserve the 1-file archive from Corrente instead of overwriting with a 0-file zip!
+        self.assertEqual(rep2.results[0].status, EntryStatus.PRESERVED)
+        self.assertEqual(rep2.results[0].verified_count, 1)
+        manifest_after = load_manifest_if_exists(dest_root / "Corrente")
+        self.assertIsNotNone(manifest_after)
+        self.assertEqual(manifest_after["entries"][0]["verified_count"], 1)
+
+        # 3. Verify ConfigStore.save deduplicates stale cross-PC IDs with identical canonical_portable_key
+        cfg_store = ConfigStore(self.data_dir / "config_dedup.json")
+        cfg = BackupConfig(destination_dir=str(dest_root))
+        cfg.entries["old_foreign_id"] = {
+            "entry_id": "old_foreign_id",
+            "name": "Elden Ring",
+            "source_path": str(src_game),
+            "source_type": "Ufficiale",
+            "root_label": "Roaming/EldenRing",
+            "selected": True,
+            "ignored": False,
+        }
+        cfg_store.save(cfg, [entry])
+        self.assertNotIn("old_foreign_id", cfg.entries)
+        self.assertIn("elden_ring", cfg.entries)
+
+        # 4. Verify IconManager.fetch_steam_icon_online uses resolve_local_only without AttributeError
+        resolver = SteamResolver(self.data_dir / "appid_cache.json")
+        im = IconManager(self.data_dir / "icons_cache_test", resolver)
+        # With timeout=0.01 it won't block on network, and must not raise AttributeError
+        res_icon = im.fetch_steam_icon_online("999999999", timeout=0.05)
+        self.assertIn(res_icon, (True, False))
+
+    def test_minecraft_multi_pc_worlds_survive_backup_rotations(self) -> None:
+        dest_root = self.tmp / "mc_multi_pc_vault"
+        no_steam = [self.tmp / "no_steam"]
+        cfg = BackupConfig(destination_dir=str(dest_root))
+
+        # PC 1: Mondo_Fisso
+        pc1_roaming = self.tmp / "PC1" / "AppData" / "Roaming"
+        pc1_roots = SystemRoots(
+            user_profile=self.tmp / "PC1",
+            documents=self.tmp / "PC1" / "Documents",
+            local_appdata=self.tmp / "PC1" / "AppData" / "Local",
+            locallow_appdata=self.tmp / "PC1" / "AppData" / "LocalLow",
+            roaming_appdata=pc1_roaming,
+            saved_games=self.tmp / "PC1" / "Saved Games",
+            public_documents=self.tmp / "Public" / "Documents",
+            program_files_x86=self.tmp / "PF86",
+            program_files=self.tmp / "PF",
+        )
+        fisso_dir = pc1_roaming / ".minecraft" / "saves" / "Mondo_Fisso"
+        self._make_file(fisso_dir / "level.dat", b"fisso-data-v1")
+
+        engine = BackupEngine(dest_root, compression_mode="deflate_max", keep_previous_count=2)
+        with mock.patch.dict(os.environ, {"APPDATA": str(pc1_roaming)}):
+            disc1 = SaveDiscovery(pc1_roots, SteamResolver(self.data_dir / "c1.json", steam_roots_override=no_steam))
+            entries_pc1 = disc1.discover_all()
+            analyze_entries(entries_pc1, 200)
+            rep_pc1 = engine.run_backup(entries_pc1)
+            self.assertEqual(rep_pc1.ok_count, 1)
+
+        # PC 2: Mondo_Portatile only (Mondo_Fisso absent locally)
+        pc2_roaming = self.tmp / "PC2" / "AppData" / "Roaming"
+        pc2_roots = SystemRoots(
+            user_profile=self.tmp / "PC2",
+            documents=self.tmp / "PC2" / "Documents",
+            local_appdata=self.tmp / "PC2" / "AppData" / "Local",
+            locallow_appdata=self.tmp / "PC2" / "AppData" / "LocalLow",
+            roaming_appdata=pc2_roaming,
+            saved_games=self.tmp / "PC2" / "Saved Games",
+            public_documents=self.tmp / "Public" / "Documents",
+            program_files_x86=self.tmp / "PF86",
+            program_files=self.tmp / "PF",
+        )
+        portatile_dir = pc2_roaming / ".minecraft" / "saves" / "Mondo_Portatile"
+        self._make_file(portatile_dir / "level.dat", b"portatile-data-v1")
+
+        # 4 consecutive backups on PC2 with keep_previous_count=2
+        with mock.patch.dict(os.environ, {"APPDATA": str(pc2_roaming)}):
+            for round_idx in range(1, 5):
+                time.sleep(0.01)
+                (portatile_dir / "level.dat").write_bytes(f"portatile-data-v{round_idx}".encode("utf-8"))
+                disc2 = SaveDiscovery(pc2_roots, SteamResolver(self.data_dir / "c2.json", steam_roots_override=no_steam))
+                current_m = load_manifest_if_exists(dest_root / CURRENT_DIR_NAME)
+                merged_pc2 = merge_entries(
+                    disc2.discover_all(),
+                    cfg,
+                    current_manifest=current_m,
+                    snapshot_dir=dest_root / CURRENT_DIR_NAME,
+                )
+                analyze_entries(
+                    merged_pc2,
+                    200,
+                    current_manifest=current_m,
+                    snapshot_dir=dest_root / CURRENT_DIR_NAME,
+                )
+                fisso_archived = [e for e in merged_pc2 if "Mondo_Fisso" in e.name]
+                self.assertEqual(len(fisso_archived), 1)
+                self.assertFalse(fisso_archived[0].exists)
+                self.assertEqual(fisso_archived[0].status, EntryStatus.ARCHIVED_ONLY)
+                self.assertEqual(fisso_archived[0].sync_state, SyncState.BACKUP_ONLY)
+
+                rep = engine.run_backup(merged_pc2)
+                self.assertEqual(rep.error_count, 0)
+                self.assertEqual(rep.global_errors, [])
+
+        final_manifest = load_manifest_if_exists(dest_root / CURRENT_DIR_NAME)
+        self.assertIsNotNone(final_manifest)
+        names_in_current = [item["name"] for item in final_manifest["entries"]]
+        self.assertEqual(len(names_in_current), 2)
+        self.assertTrue(any("Mondo_Fisso" in n for n in names_in_current))
+        self.assertTrue(any("Mondo_Portatile" in n for n in names_in_current))
+        fisso_item = [item for item in final_manifest["entries"] if "Mondo_Fisso" in item["name"]][0]
+        self.assertTrue((dest_root / CURRENT_DIR_NAME / fisso_item["zip_rel_path"]).is_file())
+
+    def test_legacy_minecraft_monolithic_zip_expansion_sync_and_split_conversion(self) -> None:
+        import hashlib
+
+        dest_root = self.tmp / "legacy_mc_vault"
+        current_dir = dest_root / CURRENT_DIR_NAME
+        current_dir.mkdir(parents=True, exist_ok=True)
+        no_steam = [self.tmp / "no_steam"]
+
+        def _frec(rel: str, data: bytes, mtime_ns: int = 1000) -> dict:
+            return {
+                "rel_path": rel,
+                "size": len(data),
+                "mtime_ns": mtime_ns,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
+        java_a_bytes = b"java-world-a-bytes"
+        java_b_bytes = b"java-world-b-bytes"
+        br_level_bytes = b"bedrock-world-bytes"
+        br_name_bytes = b"Bedrock Classico"
+        br_opts_bytes = b"gfx_renderdistance:16"
+
+        # Build legacy monolithic Java ZIP containing two worlds
+        java_zip_rel = "archives/legacy_java.zip"
+        java_zip_path = current_dir / java_zip_rel
+        java_zip_path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(java_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("Vecchio_Mondo_A/level.dat", java_a_bytes)
+            zf.writestr("Vecchio_Mondo_B/level.dat", java_b_bytes)
+
+        # Build legacy monolithic Bedrock Users ZIP containing one world + non-world folder
+        bedrock_zip_rel = "archives/legacy_bedrock.zip"
+        bedrock_zip_path = current_dir / bedrock_zip_rel
+        with zipfile.ZipFile(bedrock_zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("253327/games/com.mojang/minecraftWorlds/BedrockLegacy/level.dat", br_level_bytes)
+            zf.writestr("253327/games/com.mojang/minecraftWorlds/BedrockLegacy/levelname.txt", br_name_bytes)
+            zf.writestr("253327/games/com.mojang/minecraftpe/options.txt", br_opts_bytes)
+
+        raw_java_src = str(self.roots.roaming_appdata / ".minecraft" / "saves")
+        raw_bedrock_src = str(self.roots.roaming_appdata / "Minecraft Bedrock" / "Users")
+        legacy_java_id = make_entry_id(Path(raw_java_src))
+        legacy_bedrock_id = make_entry_id(Path(raw_bedrock_src))
+
+        legacy_manifest = {
+            "version": 1,
+            "timestamp": "2026-01-01T12:00:00",
+            "compression_mode": "deflate_max",
+            "entries": [
+                {
+                    "entry_id": legacy_java_id,
+                    "name": "Minecraft (Java Saves)",
+                    "source_type": "Ufficiale",
+                    "root_label": "Java Edition",
+                    "source_path": raw_java_src,
+                    "zip_rel_path": java_zip_rel,
+                    "compressed_bytes": java_zip_path.stat().st_size,
+                    "uncompressed_bytes": len(java_a_bytes) + len(java_b_bytes),
+                    "verified_count": 2,
+                    "status": "Verificato OK",
+                    "updated_at": "2026-01-01T12:00:00",
+                    "latest_mtime_ns": 1000,
+                    "files": [
+                        _frec("Vecchio_Mondo_A/level.dat", java_a_bytes),
+                        _frec("Vecchio_Mondo_B/level.dat", java_b_bytes),
+                    ],
+                },
+                {
+                    "entry_id": legacy_bedrock_id,
+                    "name": "Minecraft Bedrock",
+                    "source_type": "Ufficiale",
+                    "root_label": "Bedrock Edition",
+                    "source_path": raw_bedrock_src,
+                    "zip_rel_path": bedrock_zip_rel,
+                    "compressed_bytes": bedrock_zip_path.stat().st_size,
+                    "uncompressed_bytes": len(br_level_bytes) + len(br_name_bytes) + len(br_opts_bytes),
+                    "verified_count": 3,
+                    "status": "Verificato OK",
+                    "updated_at": "2026-01-01T12:00:00",
+                    "latest_mtime_ns": 1000,
+                    "files": [
+                        _frec("253327/games/com.mojang/minecraftWorlds/BedrockLegacy/level.dat", br_level_bytes),
+                        _frec("253327/games/com.mojang/minecraftWorlds/BedrockLegacy/levelname.txt", br_name_bytes),
+                        _frec("253327/games/com.mojang/minecraftpe/options.txt", br_opts_bytes),
+                    ],
+                },
+            ],
+        }
+        (current_dir / "manifest.json").write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
+
+        expanded, suppressed = expand_legacy_minecraft_manifest(legacy_manifest, current_dir)
+        self.assertEqual(suppressed, {legacy_java_id, legacy_bedrock_id})
+        self.assertEqual(len(expanded["entries"]), 4)
+        self.assertTrue(any("Bedrock Classico" in item["name"] for item in expanded["entries"]))
+        self.assertTrue(all(item.get("zip_subpath") for item in expanded["entries"]))
+
+        # Snapshots dialog listing also expands cleanly
+        snaps = list_available_snapshots(dest_root)
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(len(snaps[0].entries), 4)
+
+        # Merge + pull only Vecchio_Mondo_A from legacy monolithic ZIP
+        cfg = BackupConfig(destination_dir=str(dest_root))
+        merged = merge_entries([], cfg, current_manifest=legacy_manifest, snapshot_dir=current_dir)
+        self.assertEqual(len(merged), 4)
+        world_a_entry = [e for e in merged if "Vecchio_Mondo_A" in e.name][0]
+        self.assertEqual(world_a_entry.archived_zip_subpath, "Vecchio_Mondo_A")
+
+        pull_res = sync_pull_entries_from_current(dest_root, [world_a_entry])
+        self.assertTrue(pull_res[0].success)
+        pulled_a_file = self.roots.roaming_appdata / ".minecraft" / "saves" / "Vecchio_Mondo_A" / "level.dat"
+        self.assertTrue(pulled_a_file.is_file())
+        self.assertEqual(pulled_a_file.read_bytes(), java_a_bytes)
+        # World B was NOT extracted into World A
+        self.assertFalse((pulled_a_file.parent / "Vecchio_Mondo_A").exists())
+        self.assertFalse((self.roots.roaming_appdata / ".minecraft" / "saves" / "Vecchio_Mondo_B").exists())
+
+        # Re-discover local World A, merge with Vecchio_Mondo_B + Bedrock entries archived, and run BackupEngine
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "legacy_steam.json", steam_roots_override=no_steam))
+        # Pass stale config with legacy_java_id to verify merge_entries suppresses it
+        cfg_with_stale = BackupConfig(
+            destination_dir=str(dest_root),
+            entries={
+                legacy_java_id: {"entry_id": legacy_java_id, "name": "Minecraft (Java Saves)", "selected": True}
+            },
+        )
+        cur_m = load_manifest_if_exists(current_dir)
+        merged2 = merge_entries(
+            disc.discover_all(),
+            cfg_with_stale,
+            current_manifest=cur_m,
+            snapshot_dir=current_dir,
+        )
+        self.assertFalse(any(e.entry_id == legacy_java_id for e in merged2))
+        self.assertEqual(len(merged2), 4)
+
+        analyze_entries(merged2, 200, current_manifest=cur_m, snapshot_dir=current_dir)
+        engine = BackupEngine(dest_root, compression_mode="deflate_max", keep_previous_count=1)
+        rep = engine.run_backup(merged2)
+        self.assertEqual(rep.error_count, 0)
+        self.assertEqual(rep.global_errors, [])
+
+        new_manifest = load_manifest_if_exists(current_dir)
+        self.assertEqual(len(new_manifest["entries"]), 4)
+        for item in new_manifest["entries"]:
+            self.assertFalse(item.get("zip_subpath"))
+            self.assertTrue((current_dir / item["zip_rel_path"]).is_file())
+
+        # Standalone split ZIP for Vecchio_Mondo_B restores cleanly without nested parent dirs
+        cur_snap = [s for s in list_available_snapshots(dest_root) if s.slot_name == CURRENT_DIR_NAME][0]
+        world_b_item = [item for item in cur_snap.entries if "Vecchio_Mondo_B" in item["name"]][0]
+        world_b_target = self.roots.roaming_appdata / ".minecraft" / "saves" / "Vecchio_Mondo_B"
+        restore_res = restore_snapshot_entries(
+            cur_snap,
+            [world_b_item],
+            target_path_overrides={world_b_item["entry_id"]: str(world_b_target)},
+        )
+        self.assertTrue(restore_res[0].success)
+        self.assertEqual((world_b_target / "level.dat").read_bytes(), java_b_bytes)
+
+    def test_multi_pc_conflict_detection_clone_and_pre_restore_placement(self) -> None:
+        dest_root = self.tmp / "conflict_vault"
+        current_dir = dest_root / CURRENT_DIR_NAME
+        no_steam = [self.tmp / "no_steam"]
+
+        # Local Java + Bedrock worlds
+        java_dir = self.roots.roaming_appdata / ".minecraft" / "saves" / "Mondo_Condiviso"
+        bedrock_dir = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "7777" / "games" / "com.mojang" / "minecraftWorlds" / "bw1"
+        self._make_file(java_dir / "level.dat", b"shared-v1")
+        self._make_file(bedrock_dir / "level.dat", b"bedrock-v1")
+        self._make_file(bedrock_dir / "levelname.txt", b"Shared Bedrock")
+
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "conf_steam.json", steam_roots_override=no_steam))
+        entries = disc.discover_all()
+        analyze_entries(entries, 200)
+        engine = BackupEngine(dest_root, compression_mode="deflate_max", keep_previous_count=2)
+        rep1 = engine.run_backup(entries)
+        self.assertEqual(rep1.ok_count, 2)
+
+        # Capture v1 manifest before advancing to v2
+        manifest_v1 = load_manifest_if_exists(current_dir)
+
+        # Simulate PC-A advancing Corrente to v2
+        time.sleep(0.02)
+        (java_dir / "level.dat").write_bytes(b"pc_a-advanced-v2-longer")
+        (bedrock_dir / "level.dat").write_bytes(b"pc_a-bedrock-v2-longer")
+        analyze_entries(entries, 200)
+        rep2 = engine.run_backup(entries)
+        self.assertEqual(rep2.ok_count, 2)
+        manifest_v2 = load_manifest_if_exists(current_dir)
+
+        # Case 1: Restore Precedente_1 onto local disk to simulate PC-B still at v1 -> REMOTE_NEWER
+        snaps = {s.slot_name: s for s in list_available_snapshots(dest_root)}
+        prev1_snap = snaps[PREV_1_DIR_NAME]
+        prev_entries = restore_snapshot_entries(prev1_snap, prev1_snap.entries)
+        self.assertTrue(all(r.success for r in prev_entries))
+
+        java_entry = [x for x in disc.discover_all() if "Mondo_Condiviso" in x.name][0]
+        analyze_entries([java_entry], 200, current_manifest=manifest_v2, snapshot_dir=current_dir)
+        baselines_clean = {
+            java_entry.entry_id: build_sync_baseline_entry(
+                [it for it in manifest_v1["entries"] if it["entry_id"] == java_entry.entry_id][0],
+                java_entry.local_latest_mtime_ns,
+                java_entry.file_count,
+                java_entry.size_bytes,
+            )
+        }
+        analyze_entries(
+            [java_entry],
+            200,
+            current_manifest=manifest_v2,
+            snapshot_dir=current_dir,
+            sync_baselines=baselines_clean,
+        )
+        self.assertEqual(java_entry.sync_state, SyncState.BACKUP_NEWER)
+
+        # Case 2: Now modify Java world locally on PC-B as well -> two-sided CONFLICT
+        time.sleep(0.02)
+        (java_dir / "level.dat").write_bytes(b"pc_b-diverged-local-save")
+        analyze_entries(
+            [java_entry],
+            200,
+            current_manifest=manifest_v2,
+            snapshot_dir=current_dir,
+            sync_baselines=baselines_clean,
+        )
+        self.assertEqual(java_entry.sync_state, SyncState.CONFLICT)
+
+        # Test cloning both Java and Bedrock worlds without overwriting originals
+        java_clone = clone_local_minecraft_world_for_conflict(java_dir, "PORTATILE-PC")
+        self.assertTrue(java_clone.is_dir())
+        self.assertEqual(java_clone.parent, java_dir.parent)
+        self.assertEqual((java_clone / "level.dat").read_bytes(), b"pc_b-diverged-local-save")
+
+        bedrock_clone = clone_local_minecraft_world_for_conflict(bedrock_dir, "PORTATILE-PC")
+        self.assertTrue(bedrock_clone.is_dir())
+        self.assertEqual(bedrock_clone.parent, bedrock_dir.parent)
+        cloned_title = (bedrock_clone / "levelname.txt").read_text(encoding="utf-8")
+        self.assertIn("Shared Bedrock", cloned_title)
+        self.assertIn("Copia", cloned_title)
+
+        # Test .pre_restore_saves placement outside saves/ and minecraftWorlds/
+        cur_snap = snaps[CURRENT_DIR_NAME]
+        java_mitem = [it for it in cur_snap.entries if "Mondo_Condiviso" in it["name"]][0]
+        bedrock_mitem = [it for it in cur_snap.entries if "Shared Bedrock" in it["name"]][0]
+        res_restore = restore_snapshot_entries(
+            cur_snap,
+            [java_mitem, bedrock_mitem],
+            target_path_overrides={
+                java_mitem["entry_id"]: str(java_dir),
+                bedrock_mitem["entry_id"]: str(bedrock_dir),
+            },
+        )
+        self.assertTrue(all(r.success for r in res_restore))
+        self.assertEqual((java_dir / "level.dat").read_bytes(), b"pc_a-advanced-v2-longer")
+        self.assertEqual((bedrock_dir / "level.dat").read_bytes(), b"pc_a-bedrock-v2-longer")
+
+        # No .pre_restore_* inside active world list directories!
+        self.assertFalse(any(p.name.startswith(".pre_restore_") for p in java_dir.parent.iterdir()))
+        self.assertFalse(any(p.name.startswith(".pre_restore_") for p in bedrock_dir.parent.iterdir()))
+        self.assertTrue((java_dir.parent.parent / ".pre_restore_saves").is_dir())
+        self.assertTrue((bedrock_dir.parent.parent / ".pre_restore_saves").is_dir())
+
+        # Re-discovery must NOT treat .pre_restore_saves as a game world
+        entries_after = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "conf_steam.json", steam_roots_override=no_steam)).discover_all()
+        self.assertFalse(any(".pre_restore" in e.source_path.lower() for e in entries_after))
+
+    def test_bedrock_xuid_cross_pc_remapping_and_matching(self) -> None:
+        fake_appdata = str(self.roots.roaming_appdata)
+        no_steam = [self.tmp / "no_steam"]
+        cfg = BackupConfig(destination_dir=str(self.tmp / "xuid_vault"))
+        local_world = (
+            self.roots.roaming_appdata
+            / "Minecraft Bedrock"
+            / "Users"
+            / "253549999"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "world_xyz"
+        )
+        self._make_file(local_world / "level.dat", b"local-bedrock")
+        self._make_file(local_world / "levelname.txt", b"Avventura CrossPC")
+
+        with mock.patch.dict(os.environ, {"APPDATA": fake_appdata}):
+            remapped = remap_minecraft_bedrock_path(
+                "%APPDATA%/Minecraft Bedrock/Users/11112222/games/com.mojang/minecraftWorlds/world_xyz"
+            )
+            self.assertIsNotNone(remapped)
+            self.assertEqual(os.path.normcase(os.path.normpath(remapped)), os.path.normcase(os.path.normpath(str(local_world))))
+
+            # Merge remote manifest item authored on PC with different numeric XUID 11112222
+            disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "xuid_steam.json", steam_roots_override=no_steam))
+            discovered = disc.discover_all()
+            remote_manifest = {
+                "version": 1,
+                "entries": [
+                    {
+                        "entry_id": "remote_xuid_id",
+                        "name": "Minecraft Bedrock (Mondo Bedrock: Avventura CrossPC)",
+                        "source_type": "Ufficiale",
+                        "root_label": "Mondo Bedrock: Avventura CrossPC",
+                        "source_path": "%APPDATA%/Minecraft Bedrock/Users/11112222/games/com.mojang/minecraftWorlds/world_xyz",
+                        "zip_rel_path": "archives/remote_bedrock.zip",
+                        "source_mtime_ns": 5000,
+                        "verified_count": 2,
+                    }
+                ],
+            }
+            merged = merge_entries(discovered, cfg, current_manifest=remote_manifest)
+            # Matched to local entry, NOT duplicated as an orphan ARCHIVED_ONLY entry!
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(os.path.normcase(merged[0].source_path), os.path.normcase(os.path.normpath(str(local_world))))
+
+    def test_advanced_heuristics_engines_studios_and_false_positive_guards(self) -> None:
+        no_steam = [self.tmp / "steam_heur"]
+        steam_apps = self.tmp / "steam_heur" / "steamapps"
+        steam_apps.mkdir(parents=True, exist_ok=True)
+        # Installed Steam game whose name appears in Roaming with just config.json
+        (steam_apps / "appmanifest_123456.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"123456"\n\t"name"\t\t"Galaxy Racer"\n}\n',
+            encoding="utf-8",
+        )
+        self._make_file(self.roots.roaming_appdata / "Galaxy Racer" / "profile.json", b'{"xp": 100}')
+
+        # 1. Cache bloat (>200 cache files) must NOT exhaust budget before reaching depth-2 steam_autocloud.vdf
+        beam_dir = self.roots.local_appdata / "BeamClone"
+        for i in range(210):
+            self._make_file(beam_dir / "current" / "temp" / "DawnCache" / f"data_{i}.bin", b"cache")
+        self._make_file(beam_dir / "current.cloud" / "steam_autocloud.vdf", b'"sync"{}')
+
+        # 2. Unknown LocalLow Unity studio + deep Steam64 + .rgd save vs log-only Unity folder
+        raft_like = self.roots.locallow_appdata / "IndieOceanStudio" / "OceanCraft"
+        self._make_file(raft_like / "Player.log", b"Unity log")
+        self._make_file(raft_like / "Unity" / "abc-uuid" / "Analytics" / "values", b"{}")
+        self._make_file(raft_like / "User" / "User_76561197960267366" / "World" / "Island1" / "island.rgd", b"world")
+
+        log_only_unity = self.roots.locallow_appdata / "IndieOceanStudio" / "LogOnlyTitle"
+        self._make_file(log_only_unity / "Player.log", b"only log")
+        self._make_file(log_only_unity / "Player-prev.log", b"prev log")
+        self._make_file(log_only_unity / "Unity" / "def-uuid" / "Analytics" / "config", b"{}")
+
+        # 3. Known studio with a brand-new unlisted child game must NOT be skipped
+        self._make_file(self.roots.documents / "CD Projekt Red" / "Cyberpunk 2077" / "settings.json", b"{}")
+        self._make_file(self.roots.documents / "CD Projekt Red" / "WitcherNext" / "AutoSave-0" / "sav.dat", b"w4")
+
+        # 4. Unreal Engine Saved\SaveGames & Saved\Config\WindowsNoEditor
+        ue_dir = self.roots.local_appdata / "EpicIndieGame"
+        self._make_file(ue_dir / "Saved" / "SaveGames" / "Slot1.sav", b"ue-save")
+
+        # 5. Saved Games studio split vs single game with slot subdirs (must NOT split AutoSave-0 as a game)
+        self._make_file(
+            self.roots.saved_games / "NewSavedStudio" / "GameAlpha" / "76561198000000001" / "Saves" / "run.career",
+            b"career",
+        )
+        self._make_file(self.roots.saved_games / "SingleSlotGame" / "AutoSave-0" / "slot.dat", b"s0")
+        self._make_file(self.roots.saved_games / "SingleSlotGame" / "ManualSave-1" / "slot.dat", b"s1")
+
+        # 6. Forza / ConnectedStorage + RPG Maker (.rmmzsave / .rxdata)
+        self._make_file(
+            self.roots.local_appdata / "ForzaHorizonNext" / "LocalStorage_Shared" / "ForzaUserConfigSelections",
+            b"fh",
+        )
+        self._make_file(self.roots.local_appdata / "RpgIndie" / "Save01.rxdata", b"rpg")
+
+        # 7. Dedicated engines: Godot, Ren'Py, Ryujinx
+        self._make_file(self.roots.roaming_appdata / "Godot" / "app_userdata" / "PixelQuest" / "save.cfg", b"gd")
+        self._make_file(self.roots.roaming_appdata / "RenPy" / "VNStory" / "1-1-LT1.save", b"renpy")
+        self._make_file(self.roots.roaming_appdata / "RenPy" / "launcher" / "prefs.dat", b"skip")
+        self._make_file(self.roots.roaming_appdata / "Ryujinx" / "bis" / "user" / "save" / "0000000000000001" / "main.bin", b"ryu")
+
+        # 8. False-positive traps that MUST NOT be discovered
+        self._make_file(self.roots.local_appdata / "GameWithSentryOnly" / ".sentry-native" / "events" / "run.envelope", b"crash")
+        self._make_file(self.roots.local_appdata / "PresidentSimulator_SaveBackup_20261114_192603_256fa6c4" / "slot.sav", b"tmp")
+        self._make_file(self.roots.roaming_appdata / "chrome_profile" / "random.bin", b"not-a-game")
+        self._make_file(self.roots.local_appdata / "Cisco Packet Tracer" / "Saves" / "topology.pkt", b"net")
+
+        disc = SaveDiscovery(
+            self.roots,
+            SteamResolver(self.data_dir / "heur_cache.json", steam_roots_override=no_steam),
+        )
+        entries = disc.discover_all()
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in entries}
+
+        def k(p: Path) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        # Positives + promotions
+        self.assertIn(k(self.roots.roaming_appdata / "Galaxy Racer"), by_path)
+        self.assertEqual(by_path[k(self.roots.roaming_appdata / "Galaxy Racer")].source_type, SourceType.SYSTEM)
+
+        self.assertIn(k(beam_dir), by_path)
+        self.assertEqual(by_path[k(beam_dir)].source_type, SourceType.SYSTEM)
+
+        self.assertIn(k(raft_like), by_path)
+        self.assertNotIn(k(raft_like.parent), by_path)
+        self.assertEqual(by_path[k(raft_like)].root_label, "AppData/LocalLow/IndieOceanStudio")
+
+        self.assertIn(k(self.roots.documents / "CD Projekt Red" / "WitcherNext"), by_path)
+        self.assertIn(k(ue_dir), by_path)
+        self.assertIn(k(self.roots.saved_games / "NewSavedStudio" / "GameAlpha"), by_path)
+        self.assertNotIn(k(self.roots.saved_games / "NewSavedStudio"), by_path)
+
+        self.assertIn(k(self.roots.saved_games / "SingleSlotGame"), by_path)
+        self.assertNotIn(k(self.roots.saved_games / "SingleSlotGame" / "AutoSave-0"), by_path)
+
+        self.assertIn(k(self.roots.local_appdata / "ForzaHorizonNext"), by_path)
+        self.assertIn(k(self.roots.local_appdata / "RpgIndie"), by_path)
+
+        godot_p = self.roots.roaming_appdata / "Godot" / "app_userdata" / "PixelQuest"
+        renpy_p = self.roots.roaming_appdata / "RenPy" / "VNStory"
+        ryu_p = self.roots.roaming_appdata / "Ryujinx" / "bis" / "user" / "save" / "0000000000000001"
+        self.assertIn(k(godot_p), by_path)
+        self.assertEqual(extract_base_game_name(by_path[k(godot_p)]), "Pixel Quest")
+        self.assertIn(k(renpy_p), by_path)
+        self.assertEqual(extract_base_game_name(by_path[k(renpy_p)]), "VNStory")
+        self.assertNotIn(k(self.roots.roaming_appdata / "RenPy" / "launcher"), by_path)
+        self.assertIn(k(ryu_p), by_path)
+
+        # False-positive exclusions
+        self.assertNotIn(k(log_only_unity), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "GameWithSentryOnly"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "PresidentSimulator_SaveBackup_20261114_192603_256fa6c4"), by_path)
+        self.assertNotIn(k(self.roots.roaming_appdata / "chrome_profile"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "Cisco Packet Tracer"), by_path)
+
+    def test_restore_and_sync_pull_prune_stale_bedrock_and_sqlite_files(self) -> None:
+        world = (
+            self.roots.roaming_appdata
+            / "Minecraft Bedrock"
+            / "Users"
+            / "25354000"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "w_leveldb"
+        )
+        self._make_file(world / "levelname.txt", b"LevelDB World")
+        self._make_file(world / "level.dat", b"v1-dat")
+        self._make_file(world / "db" / "000010.ldb", b"sst-10")
+        self._make_file(world / "db" / "MANIFEST-000001", b"man-1")
+        self._make_file(world / "db" / "CURRENT", b"MANIFEST-000001\n")
+
+        sql_dir = self.roots.local_appdata / "SqliteSaveGame"
+        self._make_file(sql_dir / "campaign.db", b"sqlite-v1")
+
+        mix_dir = self.tmp / "MixedCustomDir"
+        self._make_file(mix_dir / "save.db", b"custom-v1")
+        self._make_file(mix_dir / "game.exe", b"mz-binary")
+
+        dest = self.tmp / "BackupPrune"
+        entries = [
+            SaveEntry(
+                entry_id=make_entry_id(world),
+                name="Minecraft Bedrock (Mondo: LevelDB World)",
+                source_path=str(world),
+                source_type=SourceType.OFFICIAL,
+                root_label="Mondo Bedrock: LevelDB World",
+                selected=True,
+            ),
+            SaveEntry(
+                entry_id=make_entry_id(sql_dir),
+                name="SqliteSaveGame (AppData/Local)",
+                source_path=str(sql_dir),
+                source_type=SourceType.SYSTEM,
+                root_label="AppData/Local",
+                selected=True,
+            ),
+            SaveEntry(
+                entry_id=make_entry_id(mix_dir),
+                name="MixedCustomDir (Personalizzato)",
+                source_path=str(mix_dir),
+                source_type=SourceType.CUSTOM,
+                root_label="Personalizzato",
+                selected=True,
+                is_custom=True,
+            ),
+        ]
+        rep = BackupEngine(dest).run_backup(entries)
+        self.assertEqual(rep.error_count, 0)
+
+        # Simulate newer conflicting local edits + extra LevelDB / WAL / stale files
+        self._make_file(world / "db" / "000099.ldb", b"orphan-sst")
+        self._make_file(world / "db" / "000099.log", b"orphan-log")
+        self._make_file(world / "db" / "MANIFEST-000099", b"man-99")
+        self._make_file(world / "extra_dir" / "old_chunk.bin", b"stale")
+        self._make_file(sql_dir / "campaign.db-wal", b"stale-wal")
+        self._make_file(sql_dir / "campaign.db-shm", b"stale-shm")
+        self._make_file(mix_dir / "save.db-wal", b"stale-custom-wal")
+
+        with mock.patch("game_save_backup.path_utils.encode_portable_path", side_effect=lambda p: p):
+            pull_res = sync_pull_entries_from_current(dest, entries, create_safety_backup=True)
+
+        self.assertEqual(len(pull_res), 3)
+        self.assertTrue(all(r.success for r in pull_res))
+
+        # Safety copy kept PC-local orphans; restored targets must NOT retain stale files
+        self.assertFalse((world / "db" / "000099.ldb").exists())
+        self.assertFalse((world / "db" / "000099.log").exists())
+        self.assertFalse((world / "db" / "MANIFEST-000099").exists())
+        self.assertFalse((world / "extra_dir").exists())
+        self.assertTrue((world / "db" / "000010.ldb").is_file())
+        self.assertFalse((sql_dir / "campaign.db-wal").exists())
+        self.assertFalse((sql_dir / "campaign.db-shm").exists())
+
+        # Guard for dirs containing .exe: preserves game.exe while still cleaning volatile -wal
+        self.assertTrue((mix_dir / "game.exe").is_file())
+        self.assertFalse((mix_dir / "save.db-wal").exists())
+
+        manifest = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        analyze_entries(entries[:2], heavy_warning_mb=500, current_manifest=manifest)
+        self.assertEqual(entries[0].sync_state, SyncState.IN_SYNC)
+        self.assertEqual(entries[1].sync_state, SyncState.IN_SYNC)
+
+    def test_large_unhashed_sync_state_and_fresh_pc_candidate_autoconfirm(self) -> None:
+        from game_save_backup.backup_engine import _determine_entry_sync_state
+
+        big_dir = self.tmp / "LargeSave"
+        big_file = big_dir / "big_world.bin"
+        big_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(big_file, "wb") as f:
+            f.seek(97 * 1024 * 1024 - 1)
+            f.write(b"\x00")
+        st = big_file.stat()
+        old_mt = st.st_mtime_ns
+        local_tuples = [("big_world.bin", st.st_size, old_mt, big_file)]
+        mitem = {
+            "latest_mtime_ns": old_mt - 10_000_000_000,
+            "files": [
+                {
+                    "rel_path": "big_world.bin",
+                    "size": st.st_size,
+                    "mtime_ns": old_mt - 10_000_000_000,
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        # >96 MB single file exceeds pre-flight hash budget, but 10s mtime jump must NOT report IN_SYNC!
+        self.assertEqual(
+            _determine_entry_sync_state(local_tuples, old_mt, mitem),
+            SyncState.LOCAL_NEWER,
+        )
+        mitem_newer = {
+            "latest_mtime_ns": old_mt + 10_000_000_000,
+            "files": [
+                {
+                    "rel_path": "big_world.bin",
+                    "size": st.st_size,
+                    "mtime_ns": old_mt + 10_000_000_000,
+                    "sha256": "0" * 64,
+                }
+            ],
+        }
+        self.assertEqual(
+            _determine_entry_sync_state(local_tuples, old_mt, mitem_newer),
+            SyncState.BACKUP_NEWER,
+        )
+
+        # Fresh PC onboarding without PC-1 config.json: already-backed-up candidate must auto-select
+        cand_dir = self.roots.roaming_appdata / "UnlistedSaveTool"
+        self._make_file(cand_dir / "slot1.sav", b"pc2-save")
+        no_steam = [self.tmp / "steam_empty2"]
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "fc_cache.json", steam_roots_override=no_steam))
+        discovered = disc.discover_all()
+        self.assertEqual(len(discovered), 1)
+        self.assertTrue(discovered[0].is_candidate)
+        self.assertFalse(discovered[0].selected)
+
+        fresh_cfg = BackupConfig(destination_dir=str(self.tmp / "Dest"))
+        remote_manifest = {
+            "version": 2,
+            "machine_id": "pc-1",
+            "timestamp": "2026-11-16 00:00:00",
+            "entries": [
+                {
+                    "entry_id": "pc1_cand_id",
+                    "name": discovered[0].name,
+                    "source_path": "%APPDATA%\\UnlistedSaveTool",
+                    "root_label": "AppData/Roaming",
+                    "source_type": "Candidato",
+                    "verified_count": 1,
+                    "uncompressed_bytes": 8,
+                    "compressed_bytes": 12,
+                }
+            ],
+        }
+        with mock.patch.dict(
+            os.environ,
+            {
+                "USERPROFILE": str(self.roots.user_profile),
+                "APPDATA": str(self.roots.roaming_appdata),
+                "LOCALAPPDATA": str(self.roots.local_appdata),
+            },
+        ):
+            merged = merge_entries(discovered, fresh_cfg, current_manifest=remote_manifest)
+        self.assertEqual(len(merged), 1)
+        self.assertTrue(merged[0].selected)
+        self.assertEqual(merged[0].status, EntryStatus.READY)
+        self.assertEqual(merged[0].entry_id, "pc1_cand_id")
+
+    def test_discovery_guards_known_studio_single_game_numeric_slots_and_launchers(self) -> None:
+        # 1. Third-party Minecraft launchers must NOT re-trigger heuristic duplicate container Candidates
+        self._make_file(
+            self.roots.roaming_appdata / "PrismLauncher" / "instances" / "ATM9" / ".minecraft" / "saves" / "Base" / "level.dat",
+            b"prism",
+        )
+        self._make_file(self.roots.roaming_appdata / "PrismLauncher" / "prismlauncher.cfg", b"cfg")
+        self._make_file(
+            self.roots.roaming_appdata / "ModrinthApp" / "profiles" / "Pack1" / "saves" / "Sky" / "level.dat",
+            b"modrinth",
+        )
+
+        # 2. Known studio folder containing single-game Unreal Saved\SaveGames must NOT split 'Saved' as game title
+        self._make_file(self.roots.local_appdata / "Squad" / "Saved" / "SaveGames" / "User.sav", b"sq")
+
+        # 3. Unknown games with numeric slot IDs ('0') or 'remote' subdir must NOT split slot dir as game title
+        self._make_file(self.roots.local_appdata / "ProfileGame" / "0" / "slot.sav", b"p0")
+        self._make_file(self.roots.local_appdata / "RemoteGame" / "remote" / "slot.sav", b"rem")
+
+        no_steam = [self.tmp / "steam_guard"]
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "gd_cache.json", steam_roots_override=no_steam))
+        entries = disc.discover_all()
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in entries}
+
+        def k(p: Path) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        self.assertIn(
+            k(self.roots.roaming_appdata / "PrismLauncher" / "instances" / "ATM9" / ".minecraft" / "saves" / "Base"),
+            by_path,
+        )
+        self.assertIn(
+            k(self.roots.roaming_appdata / "ModrinthApp" / "profiles" / "Pack1" / "saves" / "Sky"),
+            by_path,
+        )
+        self.assertNotIn(k(self.roots.roaming_appdata / "PrismLauncher" / "instances"), by_path)
+        self.assertNotIn(k(self.roots.roaming_appdata / "ModrinthApp" / "profiles"), by_path)
+
+        self.assertIn(k(self.roots.local_appdata / "Squad"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "Squad" / "Saved"), by_path)
+
+        self.assertIn(k(self.roots.local_appdata / "ProfileGame"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "ProfileGame" / "0"), by_path)
+        self.assertIn(k(self.roots.local_appdata / "RemoteGame"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "RemoteGame" / "remote"), by_path)
+
+    def test_ui_conflict_modal_sync_flow_and_2minecraft_clone_parity(self) -> None:
+        from game_save_backup.ui import GameSaveBackupApp
+
+        alt_world = (
+            self.roots.roaming_appdata
+            / "2Minecraft Bedrock"
+            / "Users"
+            / "99999999"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "w_alt"
+        )
+        self._make_file(alt_world / "levelname.txt", b"Mondo Dual")
+        self._make_file(alt_world / "db" / "CURRENT", b"cur")
+
+        dest = self.tmp / "DestUIFlow"
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / CURRENT_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (dest / CURRENT_DIR_NAME / "manifest.json").write_text(
+            json.dumps({"version": 2, "machine_id": "pc-b", "timestamp": "2026-11-16", "entries": []}),
+            encoding="utf-8",
+        )
+
+        e_conflict = SaveEntry(
+            entry_id=make_entry_id(alt_world),
+            name="Minecraft Bedrock (2Minecraft • Mondo: Mondo Dual)",
+            source_path=str(alt_world),
+            source_type=SourceType.OFFICIAL,
+            root_label="2Minecraft • Mondo Bedrock: Mondo Dual",
+            selected=False,
+            exists=True,
+            sync_state=SyncState.CONFLICT,
+            status=EntryStatus.READY,
+            backup_machine_id="pc-b",
+        )
+        e_pull = SaveEntry(
+            entry_id="pull1",
+            name="Game To Pull",
+            source_path=str(self.tmp / "PullGame"),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+            selected=True,
+            exists=True,
+            sync_state=SyncState.BACKUP_NEWER,
+            status=EntryStatus.READY,
+            backup_machine_id="pc-b",
+        )
+
+        dummy = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        dummy._is_busy = False
+        dummy.config = BackupConfig(destination_dir=str(dest))
+        dummy.entries = [e_conflict, e_pull]
+        dummy._entries_by_id = {e.entry_id: e for e in dummy.entries}
+        dummy._emit_log = lambda *_args, **_kw: None
+        dummy._render_rows = lambda **_kw: None
+        dummy._update_summary = lambda: None
+        dummy.show_page = lambda *_a: None
+
+        # 1. 'pull_only' must download BACKUP_NEWER entries directly WITHOUT prompting conflict modal
+        pulled_calls: list = []
+        backup_started = []
+        dummy._execute_multi_pc_sync = lambda pull_entries, run_backup_after=False: pulled_calls.append(
+            ([p.entry_id for p in pull_entries], run_backup_after)
+        )
+        dummy._start_backup_worker = lambda: backup_started.append(True)
+        dummy._show_in_app_modal = mock.Mock(side_effect=["pull_only"])
+        dummy._on_sync_pc_click()
+        self.assertEqual(dummy._show_in_app_modal.call_count, 1)
+        self.assertEqual(pulled_calls, [(["pull1"], False)])
+
+        # 2. Conflict modal 'push_overwrite' must select even an unchecked conflict entry
+        dummy._show_in_app_modal = mock.Mock(return_value="push_overwrite")
+        extra_p, cloned_mc, ok_res = dummy._resolve_conflicts_modal([e_conflict])
+        self.assertTrue(ok_res)
+        self.assertFalse(cloned_mc)
+        self.assertEqual(extra_p, [])
+        self.assertTrue(e_conflict.selected)
+        self.assertEqual(e_conflict.sync_state, SyncState.LOCAL_NEWER)
+
+        # 3. Conflict modal 'clone_mc_and_pull' preserves '2Minecraft • ' prefix on cloned world entry
+        e_conflict.sync_state = SyncState.CONFLICT
+        dummy._show_in_app_modal = mock.Mock(return_value="clone_mc_and_pull")
+        extra_p, cloned_mc, ok_res = dummy._resolve_conflicts_modal([e_conflict])
+        self.assertTrue(ok_res)
+        self.assertTrue(cloned_mc)
+        self.assertEqual(extra_p, [e_conflict])
+        self.assertEqual(len(dummy.entries), 3)
+        cloned_entry = dummy.entries[-1]
+        self.assertTrue(cloned_entry.root_label.startswith("2Minecraft • Mondo Bedrock:"))
+        self.assertIn("(2Minecraft • Mondo:", cloned_entry.name)
+        self.assertEqual(extract_base_game_name(cloned_entry), "Minecraft Bedrock")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,6 +4,32 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.6.0] - 2026-11-16
+
+### Aggiunto e Migliorato
+- **Scansione euristica potenziata e discovery ampliata**:
+  - Supporto completo per **`2Minecraft Bedrock`** (`Users\...\games\com.mojang\minecraftWorlds`), inclusi cloni di sicurezza e riconoscimento cross-PC tra mondi standard e secondari.
+  - Rilevamento dedicato per **Ryujinx**, **Godot** (`app_userdata`) e **Ren'Py**, più split intelligente per cartelle di studio (`LocalLow`, `Saved Games`) che evita di spezzare giochi singoli con sottocartelle `Saved`, `SaveGames` o slot numerici (`0`, `remote`).
+  - Esplorazione euristica profonda (profondità fino a 3 livelli, fino a 450 elementi per radice) con filtro anti-rumore per cache, Sentry/crash dump, log e launcher già gestiti (`citra-emu`, `azahar`, `prismlauncher`, `modrinthapp`).
+  - Auto-promozione da segnali forti (`steam_autocloud.vdf`, Steam64 ID, Unreal `Saved/SaveGames`, `ConnectedStorage`) e conferma automatica dei candidati già presenti in `Corrente/manifest.json` su un nuovo PC.
+- **Integrità Backup & Sync Multi-PC**:
+  - Pulizia automatica sicura (`_prune_orphaned_target_files`) dopo ripristino o sync pull verificato per rimuovere residui obsoleti LevelDB (`*.ldb`, `*.log`, `MANIFEST-*`, `CURRENT`), SQLite WAL/SHM/journal, lock e file orfani (preservando sempre eventuali `.exe`/`.dll`).
+  - Rilevamento bidirezionale dei conflitti Multi-PC (`⚠ Conflitto Multi-PC`), filtro **`Da sincronizzare`**, modal di risoluzione conflitti con scelta per voce (mantieni remoto, mantieni locale o clonazione automatica **`Tieni entrambi i mondi`** per mondi Minecraft Java/Bedrock/2Minecraft Bedrock).
+  - Rilevamento accurato `LOCAL_NEWER` / `BACKUP_NEWER` basato su timestamp anche per file di grandi dimensioni sopra il budget pre-flight di hashing.
+- **Bugfix & Test**:
+  - Corretti l'aggiornamento della mappa `_entries_by_id` dopo il backup, la registrazione baseline dopo `SYNC_PULL_DONE` per percorsi cross-PC, l'etichetta unificata per `launcher_saves`, l'invalidazione cache variabili ambiente `ProgramFiles` e i controlli nel modal conflitti.
+  - Suite di **26 unit/integration test** in `tests/test_backup_app.py` (compresi test dedicati a pruning Bedrock/SQLite, grandi file, euristica e parità clone/sync UI).
+
+---
+
+## [1.5.0] - 2026-11-16
+
+### Aggiunto
+- **Pacchetto standalone Windows (`--onedir`)**: distribuzione portatile con `GameSaveVault.exe` e `_internal\`, percorsi dati (`config.json`, cache AppID e icone) risolti dinamicamente rispetto alla directory dell'eseguibile o dei sorgenti.
+- **Gestione per singolo mondo Minecraft**: isolamento dei mondi **Minecraft Bedrock** (con mappatura XUID cross-PC e `Shared`), **Minecraft Java**, istanze launcher (`PrismLauncher`, `ModrinthApp`, `CurseForge`) e **Legacy UWP**, oltre alla migrazione automatica degli archivi legacy multi-mondo in backup per singolo mondo.
+
+---
+
 ## [1.4.0] - 2026-11-15
 
 ### Rendering Single-Surface (Zero Righe Nere allo Scrollbar Drag), Filtri Multi-Selezione, Pausa/Riprendi, ETA & Dialoghi In-App
