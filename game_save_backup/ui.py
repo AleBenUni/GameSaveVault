@@ -1716,7 +1716,16 @@ class GameSaveBackupApp(ctk.CTk):
                 ignored=False,
                 notes=self._add_notes_var.get().strip(),
             )
-            analyze_entries([new_entry], self.config.heavy_warning_mb)
+            cur_dir = Path(self.config.destination_dir) / "Corrente"
+            cur_manifest = load_manifest_if_exists(cur_dir)
+            analyze_entries(
+                [new_entry],
+                self.config.heavy_warning_mb,
+                current_manifest=cur_manifest,
+                game_library_roots=self.config.game_library_roots,
+                snapshot_dir=cur_dir,
+                sync_baselines=self.config.sync_baselines,
+            )
             self.entries.insert(0, new_entry)
             self._entries_by_id[eid] = new_entry
             self.config_store.save(self.config, self.entries)
@@ -2304,6 +2313,11 @@ class GameSaveBackupApp(ctk.CTk):
                 self._restore_selected_keys.discard(k)
 
     def _run_restore_in_app(self) -> None:
+        if self._is_busy or getattr(self, "_restore_running", False):
+            self._restore_status_lbl.configure(
+                text="Attendi la conclusione dell'operazione già in corso.", text_color="#FBBF24"
+            )
+            return
         snap = self._restore_snapshots_map.get(self._restore_snap_var.get())
         if snap is None:
             return
@@ -2338,6 +2352,8 @@ class GameSaveBackupApp(ctk.CTk):
             return
 
         self._restore_running = True
+        self._cancel_event.clear()
+        self._set_busy(True, "Ripristino e verifica SHA-256 in corso...")
         self._restore_start_ts = time.monotonic()
         self._restore_go_btn.configure(state="disabled")
         self._restore_prog_bar.set(0.0)
@@ -2350,17 +2366,23 @@ class GameSaveBackupApp(ctk.CTk):
         self._restore_status_lbl.configure(text="Ripristino e verifica SHA-256 in corso...", text_color="#60A5FA")
 
         def worker() -> None:
-            res = restore_snapshot_entries(
-                snap,
-                chosen,
-                custom_target_root=custom_root,
-                create_safety_backup=self._restore_safety_var.get(),
-                game_library_roots=self.config.game_library_roots,
-                on_progress=lambda f, txt: self._event_queue.put(("RESTORE_PROG", f, txt)),
-            )
-            self._event_queue.put(("RESTORE_DONE", res, custom_root is None))
+            try:
+                res = restore_snapshot_entries(
+                    snap,
+                    chosen,
+                    custom_target_root=custom_root,
+                    create_safety_backup=self._restore_safety_var.get(),
+                    game_library_roots=self.config.game_library_roots,
+                    cancel_event=self._cancel_event,
+                    on_progress=lambda f, txt: self._event_queue.put(("RESTORE_PROG", f, txt)),
+                )
+                self._event_queue.put(("RESTORE_DONE", res, custom_root is None))
+            except Exception as exc:
+                self._emit_log("ERROR", f"Errore imprevisto durante il ripristino: {exc}")
+                self._event_queue.put(("RESTORE_DONE", [], False))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._worker_thread = threading.Thread(target=worker, daemon=True)
+        self._worker_thread.start()
 
     # ------------------------------------------------------------------
     # Page 4: Cartelle Giochi (In-App Screen)
@@ -2989,7 +3011,6 @@ class GameSaveBackupApp(ctk.CTk):
 
         self.dest_title_lbl.configure(text="Destinazione:")
         self._preview_theme(self.config.theme_mode)
-        self.config_store.save(self.config, self.entries)
         cur_dir = Path(self.config.destination_dir) / "Corrente"
         cur_manifest = load_manifest_if_exists(cur_dir)
         analyze_entries(
@@ -3000,6 +3021,8 @@ class GameSaveBackupApp(ctk.CTk):
             snapshot_dir=cur_dir,
             sync_baselines=self.config.sync_baselines,
         )
+        self.config_store.save(self.config, self.entries)
+        self._render_rows(preserve_scroll=True)
         self._update_summary()
         self._refresh_sidebar_backup_status()
         self._settings_feedback_lbl.configure(text="Impostazioni salvate e applicate!", text_color="#4ADE80")
@@ -4888,7 +4911,7 @@ class GameSaveBackupApp(ctk.CTk):
         current_manifest = load_manifest_if_exists(Path(self.config.destination_dir) / "Corrente")
         self._entries_by_id = {e.entry_id: e for e in self.entries}
         results_by_id = {r.entry_id: r for r in report.results}
-        if current_manifest:
+        if current_manifest and report.rotated and not report.cancelled:
             by_id = {str(i.get("entry_id", "")): i for i in current_manifest.get("entries", [])}
             ts = str(current_manifest.get("timestamp", ""))
             cur_pc = str(current_manifest.get("machine_id", "") or get_machine_id())
@@ -4965,6 +4988,7 @@ class GameSaveBackupApp(ctk.CTk):
 
     def _handle_restore_done(self, res, orig_mode: bool) -> None:
         self._restore_running = False
+        self._set_busy(False, "Ripristino completato.")
         self._restore_go_btn.configure(state="normal")
         self._restore_prog_bar.set(1.0)
         self._restore_percent_lbl.configure(text="100%")
@@ -6225,6 +6249,7 @@ class GameSaveBackupApp(ctk.CTk):
         entry = self._entries_by_id.get(entry_id)
         if entry is None:
             return
+        keep_zip_hidden = False
         if entry.in_current_backup:
             choice = self._show_in_app_modal(
                 title="Rimuovi percorso personalizzato",
@@ -6240,16 +6265,23 @@ class GameSaveBackupApp(ctk.CTk):
                 accent_color="#EF4444",
                 icon_char="🗑",
             )
-            if choice == "cancel":
+            if choice in (None, "cancel"):
                 return
             if choice == "delete_zip":
                 ok, msg = remove_entry_from_current_backup(Path(self.config.destination_dir), entry_id)
                 if not ok:
                     self._show_result_banner(msg, border_color="#EF4444")
                     return
+            elif choice == "list_only":
+                keep_zip_hidden = True
         if self._open_info_entry_id == entry_id:
             self._open_info_entry_id = None
-        self._purge_config_entry_by_id_or_path(entry_id, entry.source_path)
+        if keep_zip_hidden:
+            entry.ignored = True
+            entry.selected = False
+            self.config.entries[entry.entry_id] = entry.to_config_dict()
+        else:
+            self._purge_config_entry_by_id_or_path(entry_id, entry.source_path)
         self.entries = [e for e in self.entries if e.entry_id != entry_id]
         self._entries_by_id.pop(entry_id, None)
         self.config_store.save(self.config, self.entries)
@@ -6461,6 +6493,7 @@ class GameSaveBackupApp(ctk.CTk):
                 name_val = f"{base_prefix} (Mondo: {wtitle})"
             clone_id = make_entry_id(clone_dir)
             if clone_id not in self._entries_by_id:
+                c_bytes, c_files, c_mt, _, _ = _inspect_local_dir(clone_dir)
                 clone_entry = SaveEntry(
                     entry_id=clone_id,
                     name=name_val,
@@ -6469,8 +6502,12 @@ class GameSaveBackupApp(ctk.CTk):
                     root_label=root_label_val,
                     selected=True,
                     exists=True,
+                    size_bytes=c_bytes,
+                    file_count=c_files,
+                    local_latest_mtime_ns=c_mt if c_mt > 0 else None,
                     sync_state=SyncState.LOCAL_ONLY,
                     status=EntryStatus.READY,
+                    status_detail=f"{c_files} file ({format_bytes(c_bytes)})",
                 )
                 self.entries.append(clone_entry)
                 self._entries_by_id[clone_id] = clone_entry
@@ -6892,7 +6929,8 @@ class GameSaveBackupApp(ctk.CTk):
                     text_color=("#475569", "#94A3B8"),
                 )
             else:
-                mode_short = "LZMA" if str(self.config.compression_mode).lower().startswith("max") else "ZIP"
+                mode_low = str(self.config.compression_mode).strip().lower()
+                mode_short = "LZMA" if (mode_low in ("lzma", "max") or mode_low.startswith("max")) else "ZIP"
                 self.eta_pill.configure(
                     text=f"⏱ Tempo stimato ({mode_short}): ~{self._format_duration_human(est_sec)}",
                     fg_color=("#DBEAFE", "#1E293B"),

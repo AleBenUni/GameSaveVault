@@ -28,7 +28,7 @@ from .minecraft_utils import (
     is_minecraft_world_parent,
 )
 from .models import EntryStatus, GameBackupResult, SaveEntry, SourceType, SyncState, VerifiedFileRecord
-from .path_utils import decode_portable_path
+from .path_utils import decode_portable_path, get_machine_id
 
 
 @dataclass
@@ -122,13 +122,13 @@ def _prune_orphaned_target_files(
                     elif de.is_file(follow_symlinks=False):
                         if de.name.startswith(".__gsv_tmp__"):
                             continue
-                        rel_norm = os.path.normcase(os.path.relpath(de.path, target_dir).replace("\\", "/"))
-                        if rel_norm in restored_rel_norm:
-                            continue
                         fname_low = de.name.lower()
                         ext_low = Path(fname_low).suffix
                         if ext_low in (".exe", ".dll", ".sys", ".msi"):
                             has_executables = True
+                        rel_norm = os.path.normcase(os.path.relpath(de.path, target_dir).replace("\\", "/"))
+                        if rel_norm in restored_rel_norm:
+                            continue
                         is_volatile_db = (
                             fname_low in ("current", "lock", "session.lock")
                             or fname_low.startswith("manifest-")
@@ -284,7 +284,12 @@ def restore_snapshot_entries(
                     safety_dir = safety_parent / f"{base_safety_name}_{suffix_idx}"
                     suffix_idx += 1
                 try:
-                    shutil.copytree(target_dir, safety_dir)
+                    shutil.copytree(
+                        target_dir,
+                        safety_dir,
+                        ignore=shutil.ignore_patterns(".__gsv_tmp__*"),
+                        ignore_dangling_symlinks=True,
+                    )
                     safety_path_str = str(safety_dir)
                 except OSError as exc:
                     results.append(

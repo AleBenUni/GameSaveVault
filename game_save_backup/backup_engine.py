@@ -110,6 +110,40 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _safe_is_dir(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _compute_local_files_signature(
+    local_files: List[Tuple[str, int, int, Path]],
+    cancel_event: Optional[threading.Event] = None,
+    max_bytes: int = 96 * 1024 * 1024,
+) -> Optional[str]:
+    """Compute SHA-256 manifest signature for local_files if within max_bytes budget."""
+    total_sz = sum(max(0, int(t[1])) for t in local_files)
+    if total_sz > max_bytes:
+        return None
+    rows: List[Tuple[str, int, str]] = []
+    for rel, sz, _mt, fpath in local_files:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        try:
+            digest = sha256_file(fpath)
+        except OSError:
+            return None
+        rows.append((str(rel), int(sz), digest))
+    rows.sort()
+    h = hashlib.sha256()
+    for rel, sz, sha in rows:
+        h.update(f"{rel}|{sz}|{sha}\n".encode("utf-8", errors="replace"))
+    return h.hexdigest()[:24]
+
+
 def _inspect_local_dir(
     path: Path, cancel_event: Optional[threading.Event] = None
 ) -> Tuple[int, int, int, List[Tuple[str, int, int, Path]], List[str]]:
@@ -335,6 +369,15 @@ def analyze_entries(
                             or fcount != int(base.get("local_file_count", -1))
                             or total_b != int(base.get("local_total_bytes", -1))
                         )
+                        if not local_changed:
+                            if not backup_changed:
+                                local_changed = True
+                            else:
+                                local_sig = _compute_local_files_signature(
+                                    file_tuples, cancel_event=cancel_event
+                                )
+                                if local_sig is not None and local_sig != base.get("backup_sig"):
+                                    local_changed = True
                         if backup_changed and local_changed:
                             entry.sync_state = SyncState.CONFLICT
                         elif backup_changed and not local_changed:
@@ -534,9 +577,19 @@ class BackupEngine:
         )
 
         self.destination_root.mkdir(parents=True, exist_ok=True)
-        # Clean leftover aborted staging folder if present
+        # If a previous rotation failed on the final rename (_InCorso -> Corrente) leaving Corrente absent
+        # while _InCorso has a valid manifest.json, recover _InCorso as Corrente before staging a new run!
         if self.staging_dir.exists():
-            self._rmtree_resilient(self.staging_dir)
+            if not self.current_dir.exists() and load_manifest_if_exists(self.staging_dir) is not None:
+                try:
+                    self._rename_resilient(self.staging_dir, self.current_dir)
+                except OSError:
+                    pass
+            if self.staging_dir.exists():
+                try:
+                    self._rmtree_resilient(self.staging_dir)
+                except OSError:
+                    pass
         self.staging_dir.mkdir(parents=True, exist_ok=True)
 
         prev_manifest = load_manifest_if_exists(self.current_dir)
@@ -567,12 +620,12 @@ class BackupEngine:
             # Reconcile cross-PC entry_id if Corrente came from another PC
             if e.entry_id not in prev_entries_by_id and e.source_path:
                 for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
-                    if ek in prev_key_to_id:
+                    if ek in prev_key_to_id and prev_key_to_id[ek] not in entry_by_id:
                         e.entry_id = prev_key_to_id[ek]
                         break
             entry_by_id[e.entry_id] = e
             if e.selected:
-                if e.source_path and Path(e.source_path).is_dir():
+                if e.source_path and _safe_is_dir(Path(e.source_path)):
                     selected_local.append(e)
                 elif e.entry_id not in prev_entries_by_id:
                     missing_unbacked.append(e)
@@ -689,7 +742,7 @@ class BackupEngine:
                 if entry_obj and on_entry_status:
                     if result.status == EntryStatus.ERROR:
                         on_entry_status(entry_obj, EntryStatus.ERROR, "; ".join(result.errors))
-                    elif not (entry_obj.source_path and Path(entry_obj.source_path).is_dir()):
+                    elif not (entry_obj.source_path and _safe_is_dir(Path(entry_obj.source_path))):
                         on_entry_status(
                             entry_obj,
                             EntryStatus.ARCHIVED_ONLY,
@@ -711,7 +764,10 @@ class BackupEngine:
 
         if report.cancelled:
             log("INFO", "Backup interrotto dall'utente: file temporanei rimossi, i backup già salvati sono rimasti intatti.")
-            self._rmtree_resilient(self.staging_dir)
+            try:
+                self._rmtree_resilient(self.staging_dir)
+            except OSError:
+                pass
             report.duration_seconds = time.monotonic() - start_time
             return report
 
@@ -725,7 +781,10 @@ class BackupEngine:
             msg = "Nessun backup valido prodotto in questa sessione: rotazione annullata per proteggere Corrente."
             log("ERROR", msg)
             report.global_errors.append(msg)
-            self._rmtree_resilient(self.staging_dir)
+            try:
+                self._rmtree_resilient(self.staging_dir)
+            except OSError:
+                pass
             report.duration_seconds = time.monotonic() - start_time
             return report
 
@@ -1333,6 +1392,7 @@ class BackupEngine:
 
     def _rotate_snapshots(self) -> Tuple[bool, str]:
         """Rotate Precedente_N <- ... <- Precedente_1 <- Corrente <- _InCorso safely."""
+        moved_current_to_prev1 = False
         try:
             # Remove oldest slot and any leftover higher-numbered slots if retention was reduced
             for idx in range(self.keep_previous_count, 11):
@@ -1348,9 +1408,15 @@ class BackupEngine:
 
             if self.current_dir.exists():
                 self._rename_resilient(self.current_dir, self.previous_dir(1))
+                moved_current_to_prev1 = True
             self._rename_resilient(self.staging_dir, self.current_dir)
             return True, ""
         except OSError as exc:
+            if moved_current_to_prev1 and not self.current_dir.exists() and self.previous_dir(1).exists():
+                try:
+                    self._rename_resilient(self.previous_dir(1), self.current_dir, retries=2)
+                except OSError:
+                    pass
             return (
                 False,
                 f"Errore durante la rotazione delle cartelle (possibile file bloccato da OneDrive o Esplora Risorse): {exc}. "
@@ -1386,7 +1452,7 @@ class BackupEngine:
 
 
 def remove_entry_from_current_backup(destination_root: Path | str, entry_id: str) -> Tuple[bool, str]:
-    """Remove a single entry and its archive from Corrente/manifest.json immediately."""
+    """Remove a single entry (or a virtual expanded legacy Minecraft world slice) from Corrente/manifest.json."""
     current_dir = Path(destination_root) / CURRENT_DIR_NAME
     manifest_path = current_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -1407,16 +1473,50 @@ def remove_entry_from_current_backup(destination_root: Path | str, entry_id: str
             kept.append(item)
 
     if removed_item is None:
-        return True, "Voce non presente in Corrente."
+        # Check if entry_id is a virtual per-world slice expanded from a legacy monolithic Minecraft archive
+        expanded, _ = expand_legacy_minecraft_manifest(manifest, snapshot_dir=current_dir)
+        virtual_child = None
+        if expanded and isinstance(expanded.get("entries"), list):
+            for vitem in expanded["entries"]:
+                if isinstance(vitem, dict) and str(vitem.get("entry_id", "")) == entry_id:
+                    virtual_child = vitem
+                    break
+        if virtual_child is not None and virtual_child.get("legacy_parent_entry_id") and virtual_child.get("zip_subpath"):
+            parent_id = str(virtual_child["legacy_parent_entry_id"])
+            sub_prefix = str(virtual_child["zip_subpath"]).strip("/").replace("\\", "/") + "/"
+            new_kept: List[dict] = []
+            for item in entries:
+                if str(item.get("entry_id", "")) != parent_id:
+                    new_kept.append(item)
+                    continue
+                orig_files = item.get("files") if isinstance(item.get("files"), list) else []
+                rem_files = [
+                    f for f in orig_files
+                    if not (isinstance(f, dict) and str(f.get("rel_path", "")).replace("\\", "/").startswith(sub_prefix))
+                ]
+                if rem_files:
+                    updated_parent = dict(item)
+                    updated_parent["files"] = rem_files
+                    updated_parent["file_count"] = len(rem_files)
+                    updated_parent["verified_count"] = len(rem_files)
+                    updated_parent["uncompressed_bytes"] = sum(int(f.get("size", 0) or 0) for f in rem_files)
+                    new_kept.append(updated_parent)
+                else:
+                    removed_item = item
+            kept = new_kept
+        else:
+            return True, "Voce non presente in Corrente."
 
-    zip_rel = str(removed_item.get("zip_rel_path", ""))
-    if zip_rel:
-        zip_path = current_dir / zip_rel
-        if zip_path.is_file():
-            try:
-                zip_path.unlink()
-            except OSError as exc:
-                return False, f"Impossibile eliminare archivio '{zip_path}': {exc}"
+    if removed_item is not None:
+        zip_rel = str(removed_item.get("zip_rel_path", ""))
+        still_used = any(str(i.get("zip_rel_path", "")) == zip_rel for i in kept)
+        if zip_rel and not still_used:
+            zip_path = current_dir / zip_rel
+            if zip_path.is_file():
+                try:
+                    zip_path.unlink()
+                except OSError as exc:
+                    return False, f"Impossibile eliminare archivio '{zip_path}': {exc}"
 
     manifest["entries"] = kept
     manifest["total_files_verified"] = sum(int(i.get("verified_count", 0)) for i in kept)

@@ -4,6 +4,26 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.6.1] - 2026-11-21
+
+### Bugfix & Hardening Logico
+- **Multi-Account Steam & Multi-XUID Minecraft Bedrock sullo stesso PC**:
+  - `canonical_portable_path` preserva ora l'`<account_id>` di Steam (`%STEAM_USERDATA%\<acc_id>\<appid>`) aggiungendo la chiave agnostica `steam_userdata::<appid>` come fallback cross-PC in `_cross_pc_match_keys`.
+  - `merge_entries` deduplica le cartelle locali scoperte sul PC corrente solo tramite percorso locale normalizzato (`normalize_path_key`), evitando che account Steam secondari o XUID Bedrock multipli sullo stesso PC vengano scartati.
+- **Rilevamento Conflitti Multi-PC & Resilienza Rotazione**:
+  - `analyze_entries` verifica anche l'impronta SHA-256 locale (`_compute_local_files_signature`) rispetto alla baseline quando un file non più recente viene modificato in-place a parità di dimensione, garantendo il rilevamento di `SyncState.CONFLICT`.
+  - `_rotate_snapshots` esegue il rollback automatico `Precedente_1 -> Corrente` se la rinomina finale `_InCorso -> Corrente` fallisce, e `run_backup` recupera automaticamente `_InCorso` se `Corrente` risulta assente con un manifest valido in `_InCorso`.
+  - `_handle_backup_done` aggiorna `SyncState.IN_SYNC` e `sync_baselines` solo se la rotazione (`report.rotated`) è andata a buon fine.
+- **Ripristino, Rimozione Voci e Portabilità Percorsi**:
+  - Corretto l'import di `get_machine_id` in `restore_engine.py` per `import_legacy_zip_subfolder_to_current`.
+  - In `_prune_orphaned_target_files`, il rilevamento di `.exe`/`.dll` (`has_executables`) avviene ora prima del filtro `restored_rel_norm`, preservando i file extra anche quando l'eseguibile faceva parte del backup stesso.
+  - `remove_entry_from_current_backup` supporta ora l'eliminazione di singoli mondi virtuali espansi da archivi legacy monolitici Minecraft.
+  - `_remove_custom_entry` con opzione `"Solo dalla lista (Mantieni ZIP)"` imposta `ignored=True` in configurazione evitando che la voce riappaia alla scansione successiva.
+  - `get_windows_roots` fornisce sempre un fallback assoluto per `%ONEDRIVE%` anche sui PC privi di OneDrive, e `_run_restore_in_app` sincronizza lo stato `_is_busy` evitando operazioni concorrenti tra ripristino e backup/scansione.
+  - Corretto il badge `Tempo stimato (LZMA)` in `_update_summary`, il popolamento dimensioni sui mondi Minecraft clonati e la suite di test (**29/29 test**).
+
+---
+
 ## [1.6.0] - 2026-11-16
 
 ### Aggiunto e Migliorato

@@ -1924,6 +1924,235 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertTrue(cloned_entry.root_label.startswith("2Minecraft • Mondo Bedrock:"))
         self.assertIn("(2Minecraft • Mondo:", cloned_entry.name)
         self.assertEqual(extract_base_game_name(cloned_entry), "Minecraft Bedrock")
+        self.assertIsNotNone(cloned_entry.size_bytes)
+        self.assertGreaterEqual(cloned_entry.file_count or 0, 2)
+
+    def test_multi_account_same_pc_and_onedrive_fallback_decode(self) -> None:
+        from game_save_backup import path_utils
+
+        # 1. Two Steam accounts & two Bedrock XUIDs on the SAME PC must both survive merge_entries and ConfigStore.save
+        steam_root = self.roots.program_files_x86 / "Steam"
+        acc1 = steam_root / "userdata" / "11111111" / "244210" / "remote"
+        acc2 = steam_root / "userdata" / "22222222" / "244210" / "remote"
+        self._make_file(acc1 / "save.dat", b"acc1")
+        self._make_file(acc2 / "save.dat", b"acc2")
+
+        br1 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "1111111111" / "games" / "com.mojang" / "minecraftpe"
+        br2 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "2222222222" / "games" / "com.mojang" / "minecraftpe"
+        self._make_file(br1 / "options.txt", b"opt1")
+        self._make_file(br2 / "options.txt", b"opt2")
+
+        sr = SteamResolver(self.data_dir / "multi_acc_cache.json", steam_roots_override=[steam_root])
+        disc = SaveDiscovery(self.roots, sr)
+        discovered = disc.discover_all(enable_heuristics=False)
+        cfg = BackupConfig(destination_dir=str(self.tmp / "DestMultiAcc"))
+        cstore = ConfigStore(self.data_dir / "multi_acc_cfg.json")
+
+        merged = merge_entries(discovered, cfg, current_manifest=None)
+        steam_merged = [e for e in merged if e.appid == "244210"]
+        br_merged = [e for e in merged if "minecraftpe" in e.name]
+        self.assertEqual(len(steam_merged), 2)
+        self.assertEqual(len(br_merged), 2)
+
+        cstore.save(cfg, merged)
+        reloaded = cstore.load()
+        for e in steam_merged + br_merged:
+            self.assertIn(e.entry_id, reloaded.entries)
+
+        # 2. Decoding %ONEDRIVE%\... when OneDrive is not installed must resolve to an absolute path
+        with mock.patch.dict(
+            os.environ,
+            {
+                "USERPROFILE": str(self.tmp / "NoOneDriveProfile"),
+                "OneDrive": "",
+                "OneDriveConsumer": "",
+                "OneDriveCommercial": "",
+            },
+            clear=False,
+        ):
+            path_utils._WIN_ROOTS_CACHE = None
+            dec = path_utils.decode_portable_path(r"%ONEDRIVE%\Data\GameSavesBackup")
+            self.assertTrue(Path(dec).is_absolute(), f"Expected absolute path, got {dec!r}")
+            self.assertNotIn("%ONEDRIVE%", dec.upper())
+        path_utils._WIN_ROOTS_CACHE = None
+
+    def test_inplace_file_conflict_detection_and_rotation_recovery(self) -> None:
+        # 1. Two-sided conflict must be detected even if a non-newest file changes in-place at the same byte size
+        gdir = self.tmp / "InplaceConflictGame"
+        f_cfg = gdir / "settings.cfg"
+        f_sav = gdir / "slot1.sav"
+        self._make_file(f_cfg, b"config-data")
+        self._make_file(f_sav, b"AAAA")
+        os.utime(f_cfg, ns=(200_000_000_000, 200_000_000_000))
+        os.utime(f_sav, ns=(100_000_000_000, 100_000_000_000))
+
+        dest = self.tmp / "DestInplace"
+        ge = SaveEntry(
+            entry_id=make_entry_id(gdir),
+            name="InplaceConflictGame",
+            source_path=str(gdir),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+        )
+        engine = BackupEngine(dest)
+        engine.run_backup([ge])
+        man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        baselines: dict = {}
+        analyze_entries([ge], 500, current_manifest=man, sync_baselines=baselines)
+        self.assertEqual(ge.sync_state, SyncState.IN_SYNC)
+
+        # Modify slot1.sav in-place (same size 4 bytes, mtime=150s < 200s of settings.cfg) while remote also changed
+        f_sav.write_bytes(b"BBBB")
+        os.utime(f_sav, ns=(150_000_000_000, 150_000_000_000))
+        man["entries"][0]["latest_mtime_ns"] = 300_000_000_000
+        man["entries"][0]["files"][1]["sha256"] = "remote_updated_hash"
+        man["entries"][0]["files"][1]["mtime_ns"] = 300_000_000_000
+
+        analyze_entries([ge], 500, current_manifest=man, sync_baselines=baselines)
+        self.assertEqual(ge.sync_state, SyncState.CONFLICT)
+
+        # 2. If a prior run left _InCorso with a valid manifest while Corrente was absent, run_backup recovers it
+        dest_rec = self.tmp / "DestRecoverStaging"
+        staging = dest_rec / "_InCorso"
+        staging.mkdir(parents=True)
+        archived_only_game = self.tmp / "OtherPCGame"
+        self._make_file(archived_only_game / "data.sav", b"other-pc")
+        e_other = SaveEntry(
+            entry_id="other_pc_id",
+            name="OtherPCGame",
+            source_path=str(archived_only_game),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+        )
+        BackupEngine(dest_rec).run_backup([e_other])
+        shutil.rmtree(archived_only_game)
+        # Simulate interrupted final rename where Corrente is still named _InCorso
+        if staging.exists():
+            shutil.rmtree(staging)
+        os.replace(dest_rec / CURRENT_DIR_NAME, staging)
+        self.assertFalse((dest_rec / CURRENT_DIR_NAME).exists())
+
+        rep_rec = BackupEngine(dest_rec).run_backup([ge])
+        self.assertEqual(rep_rec.error_count, 0)
+        man_rec = load_manifest_if_exists(dest_rec / CURRENT_DIR_NAME)
+        rec_ids = {item["entry_id"] for item in man_rec["entries"]}
+        self.assertIn("other_pc_id", rec_ids)
+        self.assertIn(ge.entry_id, rec_ids)
+
+    def test_legacy_import_and_delete_slice_plus_custom_remove_list_only(self) -> None:
+        from game_save_backup.restore_engine import (
+            _prune_orphaned_target_files,
+            import_legacy_zip_subfolder_to_current,
+        )
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # 1. import_legacy_zip_subfolder_to_current works even when Corrente/manifest.json doesn't exist yet
+        leg_zip = self.tmp / "legacy_flat.zip"
+        with zipfile.ZipFile(leg_zip, "w") as zf:
+            zf.writestr("WorldOne/level.dat", b"w1-bytes")
+            zf.writestr("WorldTwo/level.dat", b"w2-bytes")
+        dest_imp = self.tmp / "DestLegacyImp"
+        e_imp = SaveEntry(
+            entry_id="w1_imp_id",
+            name="Minecraft Java (Mondo: WorldOne)",
+            source_path=str(self.tmp / "WorldOne"),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Java: WorldOne",
+        )
+        imp_res = import_legacy_zip_subfolder_to_current(dest_imp, leg_zip, "WorldOne", e_imp)
+        self.assertIsNotNone(imp_res)
+        self.assertTrue((dest_imp / CURRENT_DIR_NAME / "manifest.json").is_file())
+
+        # 2. remove_entry_from_current_backup deletes a single virtual world slice from a legacy monolithic Minecraft entry
+        dest_leg = self.tmp / "DestLegacySliceDel"
+        (dest_leg / CURRENT_DIR_NAME / "Ufficiale").mkdir(parents=True)
+        shutil.copy2(leg_zip, dest_leg / CURRENT_DIR_NAME / "Ufficiale" / "mc_all.zip")
+        leg_man = {
+            "version": 2,
+            "timestamp": "2026-11-16 12:00:00",
+            "machine_id": "pc1",
+            "entries": [
+                {
+                    "entry_id": "mono_mc_id",
+                    "name": "Minecraft Java (Mondi)",
+                    "source_path": r"%APPDATA%\.minecraft\saves",
+                    "root_label": "AppData/Roaming",
+                    "source_type": "Ufficiale",
+                    "zip_rel_path": "Ufficiale/mc_all.zip",
+                    "status": "Verificato OK",
+                    "file_count": 2,
+                    "verified_count": 2,
+                    "uncompressed_bytes": 16,
+                    "compressed_bytes": 16,
+                    "files": [
+                        {"rel_path": "WorldOne/level.dat", "size": 8, "mtime_ns": 100, "sha256": "h1"},
+                        {"rel_path": "WorldTwo/level.dat", "size": 8, "mtime_ns": 100, "sha256": "h2"},
+                    ],
+                }
+            ],
+        }
+        (dest_leg / CURRENT_DIR_NAME / "manifest.json").write_text(json.dumps(leg_man), encoding="utf-8")
+        cfg_leg = BackupConfig(destination_dir=str(dest_leg))
+        merged_before = merge_entries([], cfg_leg, leg_man, snapshot_dir=dest_leg / CURRENT_DIR_NAME)
+        self.assertEqual(len(merged_before), 2)
+        w1_entry = [e for e in merged_before if "WorldOne" in e.name][0]
+        ok_rm, _ = remove_entry_from_current_backup(dest_leg, w1_entry.entry_id)
+        self.assertTrue(ok_rm)
+        self.assertTrue((dest_leg / CURRENT_DIR_NAME / "Ufficiale" / "mc_all.zip").is_file())
+        merged_after = merge_entries(
+            [], cfg_leg, load_manifest_if_exists(dest_leg / CURRENT_DIR_NAME), snapshot_dir=dest_leg / CURRENT_DIR_NAME
+        )
+        self.assertEqual(len(merged_after), 1)
+        self.assertIn("WorldTwo", merged_after[0].name)
+
+        # 3. _remove_custom_entry with 'list_only' keeps entry hidden on subsequent scans
+        custom_dir = self.tmp / "CustomListOnly"
+        self._make_file(custom_dir / "save.dat", b"cust")
+        ce = SaveEntry(
+            entry_id=make_entry_id(custom_dir),
+            name="My Custom Entry",
+            source_path=str(custom_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+            is_custom=True,
+            in_current_backup=True,
+        )
+        dest_cust = self.tmp / "DestCustListOnly"
+        BackupEngine(dest_cust).run_backup([ce])
+        dummy = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        dummy._is_busy = False
+        dummy._open_info_entry_id = None
+        dummy.config = BackupConfig(destination_dir=str(dest_cust))
+        dummy.config_store = ConfigStore(self.data_dir / "cust_list_only.json")
+        dummy.entries = [ce]
+        dummy._entries_by_id = {ce.entry_id: ce}
+        dummy._render_rows = lambda **_kw: None
+        dummy._update_summary = lambda: None
+        dummy._show_in_app_modal = mock.Mock(return_value="list_only")
+        dummy._remove_custom_entry(ce.entry_id)
+        self.assertEqual(len(dummy.entries), 0)
+        rem_merged = merge_entries(
+            [],
+            dummy.config,
+            load_manifest_if_exists(dest_cust / CURRENT_DIR_NAME),
+            snapshot_dir=dest_cust / CURRENT_DIR_NAME,
+        )
+        self.assertEqual(len(rem_merged), 0)
+
+        # 4. _prune_orphaned_target_files preserves non-volatile extra files when .exe was part of the backup
+        mix_exe_dir = self.tmp / "MixExeInBackup"
+        self._make_file(mix_exe_dir / "game.exe", b"mz")
+        self._make_file(mix_exe_dir / "save.db", b"db")
+        self._make_file(mix_exe_dir / "save.db-wal", b"wal")
+        self._make_file(mix_exe_dir / "local_mod.pak", b"pak")
+        _prune_orphaned_target_files(
+            mix_exe_dir,
+            {os.path.normcase("game.exe"), os.path.normcase("save.db")},
+            allow_full_prune=True,
+        )
+        self.assertTrue((mix_exe_dir / "local_mod.pak").is_file())
+        self.assertFalse((mix_exe_dir / "save.db-wal").exists())
 
 
 if __name__ == "__main__":

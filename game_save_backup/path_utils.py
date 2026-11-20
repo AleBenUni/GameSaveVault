@@ -136,8 +136,7 @@ def get_windows_roots() -> dict[str, Path]:
         "PROGRAMFILES": pf,
     }
     od = detect_onedrive_root()
-    if od is not None:
-        roots["ONEDRIVE"] = od
+    roots["ONEDRIVE"] = od if od is not None else (user_profile / "OneDrive")
     _WIN_ROOTS_CACHE = (env_sig, now, roots)
     return roots
 
@@ -202,16 +201,36 @@ def canonical_portable_path(raw_path: str) -> str:
     encoded = encode_portable_path(s)
     norm_enc = encoded.replace("/", "\\")
 
-    # Normalize Steam userdata paths across drives/installs: ...\Steam\userdata\<acc_id>\<appid>(\...)?
+    # Normalize Steam userdata paths across drives/installs while preserving account_id:
+    # ...\Steam\userdata\<acc_id>\<appid>(\...)? -> %STEAM_USERDATA%\<acc_id>\<appid>(\...)?
     m_steam = re.search(r"(?:^|\\)steam\\userdata\\(\d+)\\(\d+)(?:\\(.*))?$", norm_enc, flags=re.IGNORECASE)
     if m_steam:
+        acc_id = m_steam.group(1)
         appid = m_steam.group(2)
         rest = m_steam.group(3)
         if rest:
-            return f"%STEAM_USERDATA%\\{appid}\\{rest}"
-        return f"%STEAM_USERDATA%\\{appid}"
+            return f"%STEAM_USERDATA%\\{acc_id}\\{appid}\\{rest}"
+        return f"%STEAM_USERDATA%\\{acc_id}\\{appid}"
 
     return norm_enc
+
+
+def extract_steam_account_agnostic_key(raw_path: str) -> Optional[str]:
+    """Return secondary cross-PC Steam userdata key independent of Steam account_id."""
+    if not raw_path:
+        return None
+    norm = os.path.normcase(os.path.normpath(raw_path.replace("/", "\\")))
+    m_tok = re.match(r"^%steam_userdata%\\(?:(\d+)\\)?(\d+)(?:\\(.*))?$", norm, flags=re.IGNORECASE)
+    if m_tok:
+        appid = m_tok.group(2)
+        rest = m_tok.group(3)
+        return f"steam_userdata::{appid}::{rest}" if rest else f"steam_userdata::{appid}"
+    m_raw = re.search(r"(?:^|\\)steam\\userdata\\(\d+)\\(\d+)(?:\\(.*))?$", norm, flags=re.IGNORECASE)
+    if m_raw:
+        appid = m_raw.group(2)
+        rest = m_raw.group(3)
+        return f"steam_userdata::{appid}::{rest}" if rest else f"steam_userdata::{appid}"
+    return None
 
 
 def canonical_portable_key(raw_path: str) -> str:
@@ -651,8 +670,13 @@ def remap_foreign_user_path(path_str: str, roots: Optional[dict[str, Path]] = No
     foreign_user = m.group(1).lower()
     subpath = m.group(2)
     current_user = roots["USERPROFILE"].name.lower()
-    if foreign_user in ("public", "default", "all users") or foreign_user == current_user:
+    if foreign_user in ("public", "default", "all users"):
         return None
+    if foreign_user == current_user:
+        up_norm = os.path.normcase(os.path.normpath(str(roots["USERPROFILE"])))
+        p_norm = os.path.normcase(os.path.normpath(path_str))
+        if p_norm == up_norm or p_norm.startswith(up_norm + os.sep):
+            return None
 
     sub_lower = subpath.lower()
     mappings: Tuple[Tuple[str, str], ...] = (

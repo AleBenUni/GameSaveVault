@@ -21,6 +21,7 @@ from .path_utils import (
     encode_portable_path,
     extract_bedrock_xuid_agnostic_key,
     extract_game_dir_relative_tail,
+    extract_steam_account_agnostic_key,
     get_machine_id,
 )
 from .steam_resolver import SteamResolver
@@ -98,6 +99,7 @@ class ConfigStore:
 
     def save(self, config: BackupConfig, entries: Optional[List[SaveEntry]] = None) -> None:
         if entries is not None:
+            active_ids = {e.entry_id for e in entries}
             for e in entries:
                 prev_saved = config.entries.get(e.entry_id)
                 new_dict = e.to_config_dict()
@@ -113,6 +115,7 @@ class ConfigStore:
                         old_id
                         for old_id, old_d in config.entries.items()
                         if old_id != e.entry_id
+                        and old_id not in active_ids
                         and isinstance(old_d, dict)
                         and canonical_portable_key(str(old_d.get("source_path", ""))) == canon_k
                     ]
@@ -234,6 +237,10 @@ def _cross_pc_match_keys(raw_or_decoded_path: str, game_library_roots: Optional[
         if k and k not in keys:
             keys.append(k)
     for p in (raw_or_decoded_path, decoded):
+        sk = extract_steam_account_agnostic_key(p)
+        if sk and sk not in keys:
+            keys.append(sk)
+    for p in (raw_or_decoded_path, decoded):
         tail = extract_game_dir_relative_tail(p, game_library_roots=game_library_roots)
         if tail:
             tk = "gamedir_tail::" + os.path.normcase(os.path.normpath(tail))
@@ -258,6 +265,7 @@ def merge_entries(
     """
     merged_by_id: Dict[str, SaveEntry] = {}
     seen_keys: Dict[str, str] = {}
+    seen_local_paths: set[str] = set()
     lib_roots = config.game_library_roots if config else None
 
     expanded_manifest, legacy_superseded_ids = expand_legacy_minecraft_manifest(
@@ -286,9 +294,10 @@ def merge_entries(
 
     # 1. Start with disk-discovered entries, reconciling cross-PC entry_ids with manifest/config
     for entry in discovered:
-        entry_keys = _cross_pc_match_keys(entry.source_path, lib_roots)
-        if any(k in seen_keys for k in entry_keys):
+        local_norm = normalize_path_key(entry.source_path) if entry.source_path else ""
+        if local_norm and local_norm in seen_local_paths:
             continue
+        entry_keys = _cross_pc_match_keys(entry.source_path, lib_roots)
 
         # If this local path matches a manifest entry or config entry created on another PC,
         # adopt that entry_id so Corrente archives and selection state stay unified across PCs!
@@ -307,7 +316,7 @@ def merge_entries(
         if not saved:
             for ek in entry_keys:
                 alt_cid = config_key_to_id.get(ek)
-                if alt_cid and alt_cid in config.entries:
+                if alt_cid and alt_cid in config.entries and alt_cid not in merged_by_id:
                     saved = config.entries[alt_cid]
                     break
 
@@ -332,10 +341,9 @@ def merge_entries(
         if mitem is None:
             for ek in entry_keys:
                 alt_mid = manifest_key_to_id.get(ek)
-                if alt_mid and alt_mid in manifest_by_id:
+                if alt_mid and alt_mid in manifest_by_id and alt_mid not in merged_by_id:
                     mitem = manifest_by_id[alt_mid]
-                    if alt_mid not in merged_by_id:
-                        entry.entry_id = alt_mid
+                    entry.entry_id = alt_mid
                     break
 
         # On a PC without PC-1's config.json, auto-confirm heuristic candidates already in Corrente
@@ -345,8 +353,10 @@ def merge_entries(
 
         _attach_manifest_metadata(entry, mitem, manifest_ts, manifest_machine)
         merged_by_id[entry.entry_id] = entry
+        if local_norm:
+            seen_local_paths.add(local_norm)
         for ek in entry_keys:
-            seen_keys[ek] = entry.entry_id
+            seen_keys.setdefault(ek, entry.entry_id)
 
     # 2. Bring in custom entries (and previously selected entries whose folder disappeared)
     for eid, saved in config.entries.items():
