@@ -118,7 +118,7 @@ _TRAILING_TAG_RE = re.compile(
     r"Goldberg[^)]*|SmartSteamEmu[^)]*|EMPRESS[^)]*|"
     r"FLT[^)]*|SKIDROW[^)]*|CPY[^)]*|OnlineFix[^)]*|CreamAPI[^)]*|"
     r"RUNE[^)]*|CODEX[^)]*|ALI213[^)]*|3DMGAME[^)]*|SteamEmu[^)]*|VACE[^)]*|"
-    r"Cartella Gioco[^)]*|Xbox/Store|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"
+    r"Cartella Gioco[^)]*|Xbox/Store|Ubisoft Connect|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"
     r"Yuzu[^)]*|Citra[^)]*|Ryujinx[^)]*|Godot|Ren'Py|Vecchi Backup[^)]*|"
     r"[^)]*portatile|Saves|SaveGames|SaveData|Save|Profile|OfflineStorage|userdata|GhostLap"
     r")\)\s*$",

@@ -211,15 +211,16 @@ class SteamResolver:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            entry = payload.get(appid)
-            if isinstance(entry, dict) and entry.get("success") and isinstance(entry.get("data"), dict):
-                name = str(entry["data"].get("name", "")).strip()
-                if name:
-                    with self._lock:
-                        self._cache[appid] = name
-                    self.save_cache()
-                    return name
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            if isinstance(payload, dict):
+                entry = payload.get(appid)
+                if isinstance(entry, dict) and entry.get("success") and isinstance(entry.get("data"), dict):
+                    name = str(entry["data"].get("name", "")).strip()
+                    if name:
+                        with self._lock:
+                            self._cache[appid] = name
+                        self.save_cache()
+                        return name
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
             pass
 
         with self._lock:

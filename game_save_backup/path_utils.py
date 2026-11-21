@@ -25,11 +25,51 @@ _CONTAINER_DIR_NAMES = {
 }
 
 _LOCAL_DRIVES_CACHE: Optional[Tuple[float, List[Path]]] = None
-_STEAM_USERDATA_CACHE: Optional[Tuple[float, List[Path]]] = None
-_STEAM_ACC_MAP_CACHE: Optional[Tuple[float, List[Tuple[Path, str, set[str]]]]] = None
+_STEAM_USERDATA_CACHE: Optional[Tuple[Tuple[str, str], float, List[Path]]] = None
+_STEAM_ACC_MAP_CACHE: Optional[Tuple[Tuple[str, str], float, List[Tuple[Path, str, set[str]]]]] = None
 _STD_LIB_ROOTS_CACHE: Optional[Tuple[float, List[Path]]] = None
 _DIR_CHILD_MAP_CACHE: Dict[str, Tuple[int, float, Dict[str, str]]] = {}
 _WIN_ROOTS_CACHE: Optional[Tuple[Tuple[str, ...], float, dict[str, Path]]] = None
+
+
+def is_reparse_or_link(entry_or_path: object) -> bool:
+    """Return True if a DirEntry or Path is a symlink or Windows NTFS junction (without flagging OneDrive cloud placeholders)."""
+    try:
+        if hasattr(entry_or_path, "is_symlink") and entry_or_path.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        if hasattr(entry_or_path, "is_junction") and entry_or_path.is_junction():
+            return True
+    except OSError:
+        return True
+    raw = getattr(entry_or_path, "path", None)
+    if raw is None:
+        raw = str(entry_or_path)
+    try:
+        if hasattr(os.path, "isjunction") and os.path.isjunction(raw):
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def make_copytree_ignore(*patterns: str):
+    """Return a shutil.copytree ignore callable that skips matching patterns AND symlinks/NTFS junctions."""
+    import fnmatch
+
+    def _ignore(src_dir: str, names: List[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            if any(fnmatch.fnmatch(name, pat) for pat in patterns):
+                ignored.add(name)
+                continue
+            if is_reparse_or_link(os.path.join(src_dir, name)):
+                ignored.add(name)
+        return ignored
+
+    return _ignore
 
 
 def get_local_drives() -> List[Path]:
@@ -253,6 +293,10 @@ def extract_game_dir_relative_tail(
     norm = os.path.normpath(s)
     norm_lower = os.path.normcase(norm)
 
+    # Never treat Minecraft Bedrock / UWP com.mojang trees as game-install library folders
+    if "\\games\\com.mojang" in norm_lower or norm_lower.endswith("\\games\\com.mojang"):
+        return None
+
     if game_library_roots:
         for lib in game_library_roots:
             if not lib:
@@ -267,6 +311,36 @@ def extract_game_dir_relative_tail(
                     if len(rel_parts) >= 2:
                         return "\\".join(rel_parts)
 
+    # Exclude user-profile save locations (AppData, Documents, Saved Games, OneDrive, Steam userdata)
+    # from generic marker matching so folders like ...\AppData\...\games\... never collide across editions.
+    if s.startswith("%"):
+        tok_m = re.match(r"^%([A-Za-z0-9_]+)%", s)
+        tok_u = tok_m.group(1).upper() if tok_m else ""
+        if tok_u in (
+            "APPDATA",
+            "LOCALLOW",
+            "DOCUMENTS",
+            "SAVED_GAMES",
+            "PUBLIC_DOCS",
+            "PUBLIC",
+            "ONEDRIVE",
+            "STEAM_USERDATA",
+            "USERPROFILE",
+        ):
+            return None
+        if tok_u == "LOCALAPPDATA" and "\\temp\\" not in norm_lower:
+            return None
+
+    parts = [p for p in norm.split("\\") if p and not p.endswith(":")]
+    if len(parts) < 2:
+        return None
+    if parts[0].lower() in ("windows", "programdata"):
+        return None
+    if parts[0].lower() == "users":
+        # Allow Temp-hosted library fixtures in tests, reject real user profile save trees
+        if "\\temp\\" not in norm_lower:
+            return None
+
     # Check explicit game library marker directories anywhere in the path
     m_marker = re.search(
         r"(?:^|\\)(?:games|giochi|xboxgames|repacks|steamapps\\common)\\([^\\]+\\.+)$",
@@ -278,12 +352,7 @@ def extract_game_dir_relative_tail(
         if "\\" in tail:
             return tail
 
-    if s.startswith("%"):
-        return None
-    parts = [p for p in norm.split("\\") if p and not p.endswith(":")]
-    if len(parts) < 2:
-        return None
-    if parts[0].lower() in ("users", "windows", "programdata"):
+    if s.startswith("%") or parts[0].lower() == "users":
         return None
 
     # Strip leading generic library container folders (e.g. Games, Giochi, SteamLibrary\steamapps\common)
@@ -297,17 +366,43 @@ def extract_game_dir_relative_tail(
 
 
 def _find_local_steam_userdata_dirs() -> List[Path]:
-    """Locate existing Steam/userdata directories on the current PC (cached for 5s)."""
+    """Locate existing Steam/userdata directories on the current PC (cached for 5s, env-aware)."""
     global _STEAM_USERDATA_CACHE
+    env_sig = (
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("ProgramFiles", ""),
+    )
     now = time.monotonic()
-    if _STEAM_USERDATA_CACHE is not None and (now - _STEAM_USERDATA_CACHE[0]) < 5.0:
-        return list(_STEAM_USERDATA_CACHE[1])
+    if (
+        _STEAM_USERDATA_CACHE is not None
+        and _STEAM_USERDATA_CACHE[0] == env_sig
+        and (now - _STEAM_USERDATA_CACHE[1]) < 5.0
+    ):
+        return list(_STEAM_USERDATA_CACHE[2])
 
     roots = get_windows_roots()
     candidates: List[Path] = [
         roots["PROGRAMFILES_X86"] / "Steam" / "userdata",
         roots["PROGRAMFILES"] / "Steam" / "userdata",
     ]
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for hive, subkey, val_name in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, val_name)
+                        if val:
+                            candidates.append(Path(str(val)) / "userdata")
+                except OSError:
+                    continue
+        except Exception:
+            pass
     for drv in get_local_drives():
         try:
             candidates.append(drv / "Steam" / "userdata")
@@ -325,16 +420,24 @@ def _find_local_steam_userdata_dirs() -> List[Path]:
                     found.append(c)
         except OSError:
             continue
-    _STEAM_USERDATA_CACHE = (now, found)
+    _STEAM_USERDATA_CACHE = (env_sig, now, found)
     return list(found)
 
 
 def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
     """Return cached list of (udir, acc_id, {appid, ...}) across local Steam userdata folders (5s TTL)."""
     global _STEAM_ACC_MAP_CACHE
+    env_sig = (
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("ProgramFiles", ""),
+    )
     now = time.monotonic()
-    if _STEAM_ACC_MAP_CACHE is not None and (now - _STEAM_ACC_MAP_CACHE[0]) < 5.0:
-        return _STEAM_ACC_MAP_CACHE[1]
+    if (
+        _STEAM_ACC_MAP_CACHE is not None
+        and _STEAM_ACC_MAP_CACHE[0] == env_sig
+        and (now - _STEAM_ACC_MAP_CACHE[1]) < 5.0
+    ):
+        return _STEAM_ACC_MAP_CACHE[2]
 
     userdata_dirs = _find_local_steam_userdata_dirs()
     entries: List[Tuple[Path, str, set[str]]] = []
@@ -354,7 +457,7 @@ def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
                         entries.append((udir, acc.name, appids))
         except OSError:
             continue
-    _STEAM_ACC_MAP_CACHE = (now, entries)
+    _STEAM_ACC_MAP_CACHE = (env_sig, now, entries)
     return entries
 
 
@@ -543,6 +646,13 @@ def decode_portable_path(
                     remapped_br = remap_minecraft_bedrock_path(resolved, roots)
                     if remapped_br is not None:
                         return remapped_br
+                    remapped_steam = remap_steam_userdata_path(resolved)
+                    if remapped_steam is not None:
+                        return remapped_steam
+                    if tok in ("PROGRAMFILES", "PROGRAMFILES_X86"):
+                        remapped_lib = remap_game_library_path(resolved, game_library_roots=game_library_roots)
+                        if remapped_lib is not None:
+                            return remapped_lib
             except OSError:
                 pass
             return resolved

@@ -4,6 +4,39 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.7.0] - 2026-11-21
+
+### Fix Critici, Sicurezza FS Windows & Hardening Completo (23 bug risolti)
+- **Sync Pull UI & Ciclo Eventi (`ui.py`)**:
+  - Importato `_cross_pc_match_keys` in `ui.py` risolvendo il `NameError` su `SYNC_PULL_DONE` che bloccava `_poll_events` e lasciava `_is_busy = True`.
+  - Avvolto `_poll_events` in `try ... except ... finally` così il timer `after(55, _poll_events)` non si arresta mai in caso di eccezioni impreviste.
+  - Corretto `SYNC_PULL_DONE` su risultati vuoti (`not results_list`): non avvia mai `run_backup_after` e riporta un errore esplicito; ripristinato lo stato `busy` se l'utente declina il backup su spazio disco ridotto.
+  - In `Sincronizza PC ⇄`, *"Estrai 'Solo in backup'"* (`pull_archived`) estrae ora esclusivamente le voci `backup_only`; nella risoluzione conflitti Minecraft (`clone_mc_and_pull`), i mondi la cui duplicazione fallisce vengono esclusi dallo scaricamento per impedire sovrascritture.
+  - Allineati i livelli di log (`WARN`/`WARNING`/`ERROR`) per il conteggio e il filtro *"Solo Avvisi/Errori"*, gestiti gli errori fatali di ripristino in `_handle_restore_done` (stato rosso) e aggiunta la conferma di chiusura finestra anche durante un ripristino attivo.
+- **Portabilità Multi-PC, Multi-Account & Minecraft Bedrock (`path_utils.py`, `config_store.py`, `backup_engine.py`, `grouping.py`)**:
+  - `extract_game_dir_relative_tail` scarta ora `\games\com.mojang`, i percorsi tokenizzati utente (`%APPDATA%`, `%LOCALAPPDATA%`, `%DOCUMENTS%`, ecc.) e `C:\Users\...` prima del match generico `\games\`, eliminando le collisioni tra `Minecraft Bedrock`, `2Minecraft Bedrock`, `Shared` e `Legacy UWP`.
+  - Supporto completo del registro di Windows per rilevare Steam e rimappatura automatica su `decode_portable_path` anche per `%PROGRAMFILES_X86%\Steam\userdata\<acc>\<appid>` e librerie giochi spostate.
+  - Pre-riserva degli `entry_id` esatti in `merge_entries` e `run_backup` prima del matching fuzzy cross-PC, evitando che account Steam secondari o XUID Bedrock multipli sullo stesso PC possano rubarsi l'ID o sovrascriversi a vicenda.
+  - Normalizzato il suffisso `(Ubisoft Connect)` in `grouping.py`.
+- **Protezione Giunzioni NTFS Windows & Target Ripristino (`path_utils.py`, `restore_engine.py`, `backup_engine.py`, `discovery.py`, `minecraft_utils.py`)**:
+  - Introdotti `is_reparse_or_link` (riconosce symlink e giunzioni NTFS `mklink /J` senza falsi positivi sui segnaposto cloud OneDrive Files On-Demand) e `make_copytree_ignore` in tutti i walker di scansione, backup, pruning e clonazione, prevenendo cancellazioni fuori scope e loop ricorsivi.
+  - Validazione rigorosa `_is_valid_original_restore_target` in `restore_snapshot_entries`: rigetta `source_path` vuoti, relativi, radici disco (`C:\`) e cartelle di sistema Windows prima di estrarre o eseguire il pruning.
+  - Gestito `OSError` su `safety_parent.mkdir`, disabilitato il full pruning su archivi parziali con `warnings`, isolati gli override di destinazione per singola voce in `sync_pull_entries_from_current`, e derivato `mtime_ns` reale da `ZipInfo.date_time` con pulizia `*.tmp.zip` garantita in `import_legacy_zip_subfolder_to_current`.
+- **Integrità Backup, Rotazione Atomica & Rimozione Cross-PC (`backup_engine.py`, `config_store.py`)**:
+  - Se la creazione ZIP, la rinomina o la verifica SHA-256 di un gioco fallisce durante il backup, l'eventuale archivio precedente valido in `Corrente` viene preservato e ri-verificato anziché scomparire.
+  - Rotazione `_rotate_snapshots` non distruttiva con parcheggio temporaneo di `Precedente_N` e rollback in ordine inverso su `OSError`; recupero automatico `_InCorso -> Corrente` anche in `load_manifest_if_exists`.
+  - `remove_entry_from_current_backup` supporta il matching fallback cross-PC tramite `source_path` e rimuove il contenitore legacy Minecraft quando restano solo file non-mondo (es. `desktop.ini`); `save_custom` adotta l'`entry_id` cross-PC da `Corrente/manifest.json`.
+  - `analyze_entries` interrompe subito su `cancel_event` senza produrre falsi `SyncState.IN_SYNC` né inquinare `sync_baselines`, e aggiorna/ripulisce sempre i metadati `in_current_backup`.
+- **Discovery INI/Goldberg & Euristica (`discovery.py`)**:
+  - `_sanitize_ini_save_target` rigetta radici disco, antenati della cartella di gioco, cartelle di sistema e radici condivise multi-gioco (es. `%APPDATA%`, `Public\Documents\Steam\CODEX` senza AppID).
+  - Scansione a due passaggi sulle cartelle gioco (configurazioni esplicite INI/Goldberg prima delle sottocartelle portatili generiche), controllo sovrapposizione antenato/discendente `_overlaps_seen_path` e skip case-insensitive di `my games` / launcher noti nell'euristica.
+- **Concorrenza, Thread-Safety & Parsing Difensivo (`config_store.py`, `icon_manager.py`, `models.py`, `steam_resolver.py`, `app.py`)**:
+  - Scritture atomiche thread-safe (`_CONFIG_IO_LOCK` + file temporaneo univoco + retry `os.replace`) in `ConfigStore`; snapshot immutabili nei worker di scansione/backup/ripristino con salvataggio su main thread; guardie `_is_busy` sui controlli UI e invalidazione differita della cache `PhotoImage`/`CTkImage` su main thread in `IconManager`.
+  - Parsing difensivo contro valori `null`/malformati in `models.py`, `config_store.py`, `steam_resolver.py`, `backup_engine.py`, `restore_engine.py`; join del thread di installazione dipendenze in `app.py` se lo splash viene chiuso durante l'avvio.
+  - Suite di test estesa a **37/37 test** automatici (inclusi test reali su giunzioni NTFS `mklink /J`, `_poll_events`, multi-edizione Bedrock, multi-account, rotazione con rollback e concorrenza).
+
+---
+
 ## [1.6.1] - 2026-11-21
 
 ### Bugfix & Hardening Logico

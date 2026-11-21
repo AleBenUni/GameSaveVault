@@ -2154,6 +2154,837 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertTrue((mix_exe_dir / "local_mod.pak").is_file())
         self.assertFalse((mix_exe_dir / "save.db-wal").exists())
 
+    def test_c1_a6_b1_poll_events_sync_pull_done_empty_results_and_resilience(self) -> None:
+        import queue as _q
+        import threading as _th
+        from game_save_backup.restore_engine import RestoreItemResult
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # Create a real backup so Corrente/manifest.json has an entry
+        src_dir = self.tmp / "SyncGame"
+        self._make_file(src_dir / "slot1.sav", b"sync-v1")
+        dest = self.tmp / "SyncDest"
+        entry = SaveEntry(
+            entry_id=make_entry_id(src_dir),
+            name="SyncGame",
+            source_path=str(src_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+            is_custom=True,
+        )
+        BackupEngine(dest).run_backup([entry])
+
+        def _make_dummy_app() -> GameSaveBackupApp:
+            d = GameSaveBackupApp.__new__(GameSaveBackupApp)
+            d._event_queue = _q.Queue()
+            d._cancel_event = _th.Event()
+            d._pause_event = _th.Event()
+            d._is_busy = True
+            d._is_sync_running = True
+            d._is_backup_running = False
+            d._restore_running = False
+            d._is_paused = False
+            d._run_start_ts = 0.0
+            d._smoothed_rem_sec = None
+            d._last_progress_frac = 0.0
+            d._paused_total_sec = 0.0
+            d._run_estimated_total_sec = 1.0
+            d._entries_by_id = {entry.entry_id: entry}
+            d.entries = [entry]
+            d.config = BackupConfig(destination_dir=str(dest))
+            d.config_store = ConfigStore(self.data_dir / "c1_cfg.json")
+            d.progress_bar = mock.Mock()
+            d.percent_label = mock.Mock()
+            d.progress_label = mock.Mock()
+            d.eta_pill = mock.Mock()
+            d._restore_backup_button = mock.Mock()
+            d._set_busy = mock.Mock(side_effect=lambda busy, *_a, **_k: setattr(d, "_is_busy", busy))
+            d._show_result_banner = mock.Mock()
+            d._emit_log = mock.Mock()
+            d._append_log_entry = mock.Mock()
+            d._update_summary = mock.Mock()
+            d._start_backup_worker = mock.Mock()
+            d.start_scan = mock.Mock()
+            d.winfo_exists = mock.Mock(return_value=True)
+            d.after = mock.Mock()
+            return d
+
+        # [C1] SYNC_PULL_DONE must call _record_sync_baselines_from_manifest without NameError
+        app = _make_dummy_app()
+        ok_res = RestoreItemResult(
+            entry_id=entry.entry_id,
+            name=entry.name,
+            target_path=str(src_dir),
+            success=True,
+            verified_files=1,
+        )
+        app._event_queue.put(("SYNC_PULL_DONE", [ok_res], False))
+        app._poll_events()
+        self.assertIn(entry.entry_id, app.config.sync_baselines)
+        self.assertFalse(app._is_busy)
+        app.after.assert_called_once()
+        app.start_scan.assert_called_once()
+
+        # [A6] SYNC_PULL_DONE with empty results_list must NOT trigger run_backup_after
+        app2 = _make_dummy_app()
+        app2._event_queue.put(("SYNC_PULL_DONE", [], True))
+        app2._poll_events()
+        app2._start_backup_worker.assert_not_called()
+        self.assertFalse(app2._is_busy)
+        app2._restore_backup_button.assert_called_once()
+        app2.after.assert_called_once()
+
+        # [A6] sync_pull_entries_from_current returns explicit error results instead of silent []
+        missing_dest = self.tmp / "NoManifestDest"
+        missing_res = sync_pull_entries_from_current(missing_dest, [entry])
+        self.assertEqual(len(missing_res), 1)
+        self.assertFalse(missing_res[0].success)
+        unknown_entry = SaveEntry(
+            entry_id="nonexistent_id_999",
+            name="UnknownGame",
+            source_path=str(self.tmp / "UnknownGame"),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+        )
+        not_found_res = sync_pull_entries_from_current(dest, [unknown_entry])
+        self.assertEqual(len(not_found_res), 1)
+        self.assertFalse(not_found_res[0].success)
+
+        # [B1] _poll_events must survive an internal handler exception and still reschedule itself
+        app3 = _make_dummy_app()
+        app3._handle_backup_done = mock.Mock(side_effect=RuntimeError("boom"))
+        app3._event_queue.put(("BACKUP_DONE", object()))
+        app3._poll_events()
+        app3.after.assert_called_once()
+        self.assertFalse(app3._is_busy)
+        app3._restore_backup_button.assert_called()
+
+        # [A6] _start_backup_worker low-space decline restores busy state when already busy (e.g. post-sync)
+        app4 = _make_dummy_app()
+        app4._is_busy = True
+        app4.result_banner = mock.Mock()
+        app4._ask_in_app_confirm = mock.Mock(return_value=False)
+        entry.size_bytes = 500 * 1024 * 1024
+        entry.exists = True
+        with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1024)):
+            GameSaveBackupApp._start_backup_worker(app4)
+        self.assertFalse(app4._is_busy)
+        app4._restore_backup_button.assert_called_once()
+
+    def test_c2_bedrock_multi_edition_no_gamedir_tail_collision(self) -> None:
+        from game_save_backup.path_utils import extract_game_dir_relative_tail
+
+        p_std = r"C:\Users\Alice\AppData\Roaming\Minecraft Bedrock\Users\11111\games\com.mojang\minecraftWorlds\w1"
+        p_2mc = r"C:\Users\Alice\AppData\Roaming\2Minecraft Bedrock\Users\11111\games\com.mojang\minecraftWorlds\w1"
+        p_shared = r"C:\Users\Alice\AppData\Roaming\Minecraft Bedrock\Users\Shared\games\com.mojang\resource_packs"
+        p_uwp = r"C:\Users\Alice\AppData\Local\Packages\Microsoft.MinecraftUWP_8wekyb3d8bbwe\LocalState\games\com.mojang\minecraftWorlds\w1"
+        p_tok_user = r"%APPDATA%\FooApp\games\MyMod\save"
+        p_real_game = r"D:\Games\SomeCoolRPG\SaveData"
+
+        for p in (p_std, p_2mc, p_shared, p_uwp, p_tok_user):
+            self.assertIsNone(extract_game_dir_relative_tail(p), f"Should reject user/Bedrock path: {p}")
+        self.assertEqual(extract_game_dir_relative_tail(p_real_game), r"SomeCoolRPG\SaveData")
+
+        # Merging 2Minecraft Bedrock manifest entry with local Minecraft Bedrock entry must produce 2 distinct entries
+        local_rp = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "99999" / "games" / "com.mojang" / "resource_packs"
+        self._make_file(local_rp / "pack.json", b"{}")
+        local_entry = SaveEntry(
+            entry_id=make_entry_id(local_rp),
+            name="Minecraft Bedrock (Dati Bedrock: resource_packs)",
+            source_path=str(local_rp),
+            source_type=SourceType.OFFICIAL,
+            root_label="Dati Bedrock: resource_packs",
+            selected=True,
+        )
+        manifest = {
+            "version": 3,
+            "timestamp": "2026-11-20 12:00:00",
+            "machine_id": "OTHER-PC",
+            "entries": [
+                {
+                    "entry_id": "id_2mc_rp",
+                    "name": "2Minecraft Bedrock (2Minecraft • Dati Bedrock: resource_packs)",
+                    "source_path": r"%APPDATA%\2Minecraft Bedrock\Users\99999\games\com.mojang\resource_packs",
+                    "root_label": "2Minecraft • Dati Bedrock: resource_packs",
+                    "source_type": "Ufficiale",
+                    "zip_rel_path": "Ufficiale/2mc_rp.zip",
+                    "status": "Verificato OK",
+                    "file_count": 1,
+                    "verified_count": 1,
+                    "uncompressed_bytes": 10,
+                    "compressed_bytes": 10,
+                    "files": [{"rel_path": "pack.json", "size": 10, "mtime_ns": 100, "sha256": "abc"}],
+                }
+            ],
+        }
+        merged = merge_entries([local_entry], BackupConfig(destination_dir=str(self.tmp / "C2Dest")), manifest)
+        self.assertEqual(len(merged), 2)
+        ids = {e.entry_id for e in merged}
+        self.assertIn("id_2mc_rp", ids)
+        self.assertIn(local_entry.entry_id, ids)
+
+    def test_c3_c4_windows_ntfs_junctions_and_invalid_restore_targets(self) -> None:
+        import subprocess
+        from game_save_backup.backup_engine import _inspect_local_dir
+        from game_save_backup.path_utils import is_reparse_or_link
+        from game_save_backup.restore_engine import SnapshotInfo, _prune_orphaned_target_files
+
+        # [C3] Create real Windows NTFS junctions (external target + cyclic self-parent)
+        ext_dir = self.tmp / "ExternalProtected"
+        ext_secret = self._make_file(ext_dir / "external_secret.txt", b"DO_NOT_DELETE")
+        save_dir = self.tmp / "JunctionSaveGame"
+        self._make_file(save_dir / "real_save.sav", b"real-save-bytes")
+        junc_ext = save_dir / "linked_mods"
+        junc_cyc = save_dir / "cyclic_loop"
+
+        try:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_ext), str(ext_dir)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_cyc), str(save_dir)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue(is_reparse_or_link(junc_ext))
+            self.assertTrue(is_reparse_or_link(junc_cyc))
+
+            # _inspect_local_dir must not recurse into cyclic junction or count external file
+            tot_b, fcnt, _, files, _ = _inspect_local_dir(save_dir)
+            self.assertEqual(fcnt, 1)
+            self.assertEqual([f[0] for f in files], ["real_save.sav"])
+
+            # BackupEngine must back up only real_save.sav without looping or reading external_secret.txt
+            dest = self.tmp / "JuncDest"
+            e = SaveEntry(
+                entry_id=make_entry_id(save_dir),
+                name="JunctionGame",
+                source_path=str(save_dir),
+                source_type=SourceType.CUSTOM,
+                root_label="Personalizzato",
+                selected=True,
+            )
+            rep = BackupEngine(dest).run_backup([e])
+            self.assertEqual(rep.error_count, 0)
+            self.assertEqual(rep.total_files_verified, 1)
+
+            # _prune_orphaned_target_files must NEVER delete files inside external junction target
+            _prune_orphaned_target_files(save_dir, {os.path.normcase("real_save.sav")}, allow_full_prune=True)
+            self.assertTrue(ext_secret.is_file())
+            self.assertEqual(ext_secret.read_bytes(), b"DO_NOT_DELETE")
+
+            # clone_local_minecraft_world_for_conflict must ignore junctions
+            cloned_dir = clone_local_minecraft_world_for_conflict(save_dir, "PC1")
+            self.assertTrue((cloned_dir / "real_save.sav").is_file())
+            self.assertFalse((cloned_dir / "linked_mods").exists())
+            self.assertFalse((cloned_dir / "cyclic_loop").exists())
+        finally:
+            for jp in (junc_ext, junc_cyc):
+                if jp.exists() or os.path.lexists(str(jp)):
+                    try:
+                        os.rmdir(str(jp))
+                    except OSError:
+                        pass
+
+        # [C4] restore_snapshot_entries must reject empty / relative / drive-root / Windows-system source_path
+        snap_dir = self.tmp / "BadTargetSnap"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        z_rel = "Ufficiale/bad.zip"
+        z_path = snap_dir / z_rel
+        z_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"evil-content"
+        with zipfile.ZipFile(z_path, "w") as zf:
+            zf.writestr("save.dat", payload)
+        h = sha256_file(self._make_file(self.tmp / "_tmp_h", payload))
+        bad_paths = ["", "relative/dir", "C:\\", os.environ.get("SystemRoot", r"C:\Windows")]
+        for idx, bad_p in enumerate(bad_paths):
+            item = {
+                "entry_id": f"bad_{idx}",
+                "name": f"BadTarget_{idx}",
+                "source_path": bad_p,
+                "zip_rel_path": z_rel,
+                "files": [{"rel_path": "save.dat", "size": len(payload), "mtime_ns": 100, "sha256": h}],
+            }
+            snap = SnapshotInfo(
+                slot_name="Corrente",
+                slot_dir=snap_dir,
+                timestamp="2026-11-21 10:00:00",
+                compression_mode="max",
+                entries=[item],
+                total_compressed_bytes=0,
+                total_uncompressed_bytes=len(payload),
+            )
+            res = restore_snapshot_entries(snap, [item], custom_target_root=None, create_safety_backup=False)
+            self.assertEqual(len(res), 1)
+            self.assertFalse(res[0].success, f"Must reject dangerous restore target: {bad_p!r}")
+
+    def test_a1_a2_steam_programfiles_remap_and_multi_account_id_reservation(self) -> None:
+        from game_save_backup import path_utils as pu
+
+        # [A1] %PROGRAMFILES_X86%\Steam\userdata\<acc1>\<appid> remaps to <acc2> on PC 2
+        pf86_pc1 = self.tmp / "PF86_PC1"
+        pf86_pc2 = self.tmp / "PF86_PC2"
+        src_pc1 = pf86_pc1 / "Steam" / "userdata" / "111111" / "620" / "remote"
+        self._make_file(src_pc1 / "save.sav", b"portal")
+        (pf86_pc2 / "Steam" / "userdata" / "222222" / "620" / "remote").mkdir(parents=True, exist_ok=True)
+
+        fake_roots_pc1 = {
+            "PROGRAMFILES_X86": pf86_pc1,
+            "PROGRAMFILES": self.tmp / "PF_PC1",
+            "LOCALAPPDATA": self.tmp / "OtherLA_PC1",
+            "USERPROFILE": self.tmp / "OtherUP_PC1",
+        }
+        with mock.patch.object(pu, "get_windows_roots", return_value=fake_roots_pc1):
+            with mock.patch.dict(os.environ, {"ProgramFiles(x86)": str(pf86_pc1), "ProgramFiles": str(self.tmp / "PF_PC1")}):
+                pu._STEAM_USERDATA_CACHE = None
+                pu._STEAM_ACC_MAP_CACHE = None
+                enc = encode_portable_path(str(src_pc1))
+        self.assertTrue(enc.upper().startswith("%PROGRAMFILES_X86%") or enc.upper().startswith("%STEAM_USERDATA%"))
+
+        fake_roots_pc2 = {
+            "PROGRAMFILES_X86": pf86_pc2,
+            "PROGRAMFILES": self.tmp / "PF_PC2",
+            "LOCALAPPDATA": self.tmp / "OtherLA_PC2",
+            "USERPROFILE": self.tmp / "OtherUP_PC2",
+        }
+        with mock.patch.object(pu, "get_windows_roots", return_value=fake_roots_pc2):
+            with mock.patch.dict(os.environ, {"ProgramFiles(x86)": str(pf86_pc2), "ProgramFiles": str(self.tmp / "PF_PC2")}):
+                pu._STEAM_USERDATA_CACHE = None
+                pu._STEAM_ACC_MAP_CACHE = None
+                dec = decode_portable_path(enc)
+                dec_explicit = decode_portable_path(r"%PROGRAMFILES_X86%\Steam\userdata\111111\620\remote")
+        self.assertIn("222222", dec)
+        self.assertIn("222222", dec_explicit)
+        self.assertTrue(dec.lower().endswith(os.path.normpath(r"620\remote").lower()))
+
+        # [A2] Two local Steam accounts for same AppID when acc2 is already in manifest:
+        # acc1 (first in list) must NOT steal acc2's manifest entry_id
+        ud = self.steam_dir / "userdata"
+        acc1_dir = ud / "10001" / "620" / "remote"
+        acc2_dir = ud / "20002" / "620" / "remote"
+        self._make_file(acc1_dir / "a1.sav", b"acc1-data")
+        self._make_file(acc2_dir / "a2.sav", b"acc2-data")
+
+        e1 = SaveEntry(
+            entry_id=make_entry_id(acc1_dir),
+            name="Portal 2 (Steam 10001)",
+            source_path=str(acc1_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Steam Cloud",
+            appid="620",
+            selected=True,
+        )
+        e2 = SaveEntry(
+            entry_id=make_entry_id(acc2_dir),
+            name="Portal 2 (Steam 20002)",
+            source_path=str(acc2_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Steam Cloud",
+            appid="620",
+            selected=True,
+        )
+        dest = self.tmp / "MultiAccDest"
+        BackupEngine(dest).run_backup([e2])
+        cur_man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        merged = merge_entries([e1, e2], BackupConfig(destination_dir=str(dest)), cur_man)
+        self.assertEqual(len(merged), 2)
+        by_src = {os.path.normcase(e.source_path): e for e in merged}
+        self.assertEqual(by_src[os.path.normcase(str(acc2_dir))].entry_id, e2.entry_id)
+        self.assertNotEqual(by_src[os.path.normcase(str(acc1_dir))].entry_id, e2.entry_id)
+
+        # Running backup with [e1, e2] must back up both accounts cleanly without clobbering e2
+        rep2 = BackupEngine(dest).run_backup(merged)
+        self.assertEqual(rep2.error_count, 0)
+        cur_man2 = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertEqual(len(cur_man2["entries"]), 2)
+
+        # [A2] Same exact-first reservation for two local Minecraft Bedrock XUIDs
+        xuid1 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "1111111111" / "games" / "com.mojang" / "resource_packs"
+        xuid2 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "2222222222" / "games" / "com.mojang" / "resource_packs"
+        self._make_file(xuid1 / "p1.json", b"1")
+        self._make_file(xuid2 / "p2.json", b"2")
+        bx1 = SaveEntry(entry_id=make_entry_id(xuid1), name="MC X1", source_path=str(xuid1), source_type=SourceType.OFFICIAL, root_label="Dati", selected=True)
+        bx2 = SaveEntry(entry_id=make_entry_id(xuid2), name="MC X2", source_path=str(xuid2), source_type=SourceType.OFFICIAL, root_label="Dati", selected=True)
+        b_dest = self.tmp / "MultiXuidDest"
+        BackupEngine(b_dest).run_backup([bx2])
+        b_man = load_manifest_if_exists(b_dest / CURRENT_DIR_NAME)
+        b_merged = merge_entries([bx1, bx2], BackupConfig(destination_dir=str(b_dest)), b_man)
+        self.assertEqual(len(b_merged), 2)
+        b_by_src = {os.path.normcase(e.source_path): e for e in b_merged}
+        self.assertEqual(b_by_src[os.path.normcase(str(xuid2))].entry_id, bx2.entry_id)
+        self.assertNotEqual(b_by_src[os.path.normcase(str(xuid1))].entry_id, bx2.entry_id)
+
+    def test_a3_a4_ini_goldberg_guards_cross_probe_and_heuristic_overlaps(self) -> None:
+        resolver = SteamResolver(self.data_dir / "a3_cache.json", steam_roots_override=[self.steam_dir])
+        disc = SaveDiscovery(self.roots, resolver)
+
+        # [A3] Shared root SavePath=%APPDATA% or SavePath=%PUBLIC%\Documents\Steam\CODEX without valid AppID must be rejected
+        lib = self.tmp / "GameLibA3"
+        g_bad_appdata = lib / "BadAppDataIniGame"
+        g_bad_appdata.mkdir(parents=True)
+        (g_bad_appdata / "steam_emu.ini").write_text("[Settings]\nSavePath=%APPDATA%\n", encoding="utf-8")
+
+        g_codex_shared = lib / "CodexNoAppIdGame"
+        g_codex_shared.mkdir(parents=True)
+        codex_root = self.roots.public_documents / "Steam" / "CODEX"
+        self._make_file(codex_root / "999999" / "other.sav", b"other")
+        (g_codex_shared / "steam_emu.ini").write_text(
+            f"[Settings]\nSavePath={codex_root}\n", encoding="utf-8"
+        )
+
+        # [A4] Cross-probe overlap: game has root Saves/ and Binaries/Win64/steam_settings/local_save.txt -> ../../Saves/GoldbergSlot
+        g_cross = lib / "CrossProbeGame"
+        gs_target = g_cross / "Saves" / "GoldbergSlot"
+        self._make_file(gs_target / "gs.sav", b"goldberg")
+        gs_dir = g_cross / "Binaries" / "Win64" / "steam_settings"
+        gs_dir.mkdir(parents=True)
+        (gs_dir / "local_save.txt").write_text("../../Saves/GoldbergSlot", encoding="utf-8")
+
+        # [A4] INI pointing into Documents\StudioOverlap\Saves prevents heuristic from also picking Documents\StudioOverlap
+        g_doc_overlap = lib / "OverlapDocGame"
+        g_doc_overlap.mkdir(parents=True)
+        doc_parent = self.roots.documents / "OverlapStudioGame"
+        doc_child = doc_parent / "SaveGames"
+        self._make_file(doc_child / "slot0.sav", b"overlap-save")
+        (g_doc_overlap / "steam_emu.ini").write_text(
+            f"[Settings]\nSavePath={doc_child}\n", encoding="utf-8"
+        )
+
+        # [A4] Lowercase 'my games' in Documents must be skipped by heuristic discovery
+        self._make_file(self.roots.documents / "my games" / "SomeLowercaseGame" / "save1.sav", b"mg")
+
+        found = disc.discover_all([str(lib)], enable_heuristics=True)
+        found_paths = {os.path.normcase(os.path.normpath(e.source_path)) for e in found}
+
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(self.roots.roaming_appdata))), found_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(codex_root))), found_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(self.roots.documents / "my games"))), found_paths)
+        # Cross-probe: GoldbergSlot (pass 1) found, parent root Saves (pass 2) NOT duplicated
+        self.assertIn(os.path.normcase(os.path.normpath(str(gs_target))), found_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(g_cross / "Saves"))), found_paths)
+        # INI child found, heuristic parent NOT duplicated
+        self.assertIn(os.path.normcase(os.path.normpath(str(doc_child))), found_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(doc_parent))), found_paths)
+
+    def test_a5_m1_m2_backup_preservation_atomic_rotation_and_cross_pc_delete(self) -> None:
+        from game_save_backup.backup_engine import STAGING_DIR_NAME
+
+        g1 = self.tmp / "PreserveGame1"
+        g2 = self.tmp / "PreserveGame2"
+        self._make_file(g1 / "s1.sav", b"v1-good-save")
+        self._make_file(g2 / "s2.sav", b"v1-game2")
+        e1 = SaveEntry(
+            entry_id=make_entry_id(g1),
+            name="PreserveGame1",
+            source_path=str(g1),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        e2 = SaveEntry(
+            entry_id=make_entry_id(g2),
+            name="PreserveGame2",
+            source_path=str(g2),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        dest = self.tmp / "A5Dest"
+        rep1 = BackupEngine(dest).run_backup([e1, e2])
+        self.assertEqual(rep1.error_count, 0)
+
+        # [A5] Modify g1 and force ZIP verification error ONLY on the newly created ZIP for g1 during backup 2:
+        # previous valid archive of g1 MUST be preserved in Corrente!
+        self._make_file(g1 / "s1.sav", b"v2-modified-save")
+        orig_verify = verify_zip_against_records
+        g1_failed_once = {"done": False}
+
+        def _fail_g1_verify(zip_path, records, *args, **kwargs):
+            if "PreserveGame1" in str(zip_path) and not g1_failed_once["done"]:
+                g1_failed_once["done"] = True
+                return False, 0, ["Simulated SHA-256 mismatch"]
+            return orig_verify(zip_path, records, *args, **kwargs)
+
+        with mock.patch("game_save_backup.backup_engine.verify_zip_against_records", side_effect=_fail_g1_verify):
+            rep2 = BackupEngine(dest).run_backup([e1, e2])
+        self.assertEqual(rep2.error_count, 1)
+        man2 = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertEqual(len(man2["entries"]), 2)
+        g1_item = [it for it in man2["entries"] if it["entry_id"] == e1.entry_id][0]
+        self.assertTrue((dest / CURRENT_DIR_NAME / g1_item["zip_rel_path"]).is_file())
+
+        # [A5] Partial archive with warnings must NOT full-prune extra local files during restore
+        g1_item["warnings"] = ["File bloccato saltato: locked.sav"]
+        self._make_file(g1 / "locked.sav", b"still-here")
+        from game_save_backup.restore_engine import SnapshotInfo
+
+        snap_warn = SnapshotInfo(
+            slot_name="Corrente",
+            slot_dir=dest / CURRENT_DIR_NAME,
+            timestamp=man2["timestamp"],
+            compression_mode="max",
+            entries=[g1_item],
+            total_compressed_bytes=0,
+            total_uncompressed_bytes=0,
+        )
+        r_warn = restore_snapshot_entries(snap_warn, [g1_item], create_safety_backup=False)
+        self.assertTrue(r_warn[0].success)
+        self.assertTrue((g1 / "locked.sav").is_file())
+
+        # [M2] Atomic _rotate_snapshots rollback on OSError must keep Precedente_1 and Corrente intact
+        eng = BackupEngine(dest)
+        self._make_file(dest / PREV_1_DIR_NAME / "marker_p1.txt", b"p1")
+        self._make_file(dest / PREV_2_DIR_NAME / "marker_p2.txt", b"p2")
+        in_prog = dest / STAGING_DIR_NAME
+        self._make_file(in_prog / "manifest.json", b'{"entries":[]}')
+        orig_rename = eng._rename_resilient
+
+        def _fail_second_move(src: Path, dst: Path, *args, **kwargs) -> None:
+            if src.name == PREV_1_DIR_NAME and dst.name == PREV_2_DIR_NAME:
+                raise OSError("Simulated lock on Precedente_1")
+            orig_rename(src, dst, *args, **kwargs)
+
+        with mock.patch.object(eng, "_rename_resilient", side_effect=_fail_second_move):
+            rot_err = eng._rotate_snapshots()
+        self.assertIsNotNone(rot_err)
+        self.assertTrue((dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+        self.assertTrue((dest / PREV_1_DIR_NAME / "marker_p1.txt").is_file())
+        self.assertTrue((dest / PREV_2_DIR_NAME / "marker_p2.txt").is_file())
+
+        # [M2] load_manifest_if_exists auto-recovers _InCorso -> Corrente when Corrente is absent
+        rec_dest = self.tmp / "RecoverDest"
+        self._make_file(rec_dest / STAGING_DIR_NAME / "manifest.json", json.dumps(man2).encode("utf-8"))
+        recovered = load_manifest_if_exists(rec_dest / CURRENT_DIR_NAME)
+        self.assertIsNotNone(recovered)
+        self.assertTrue((rec_dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+
+        # [M1] Cross-PC delete by source_path even when entry_id differs
+        ok_del, _ = remove_entry_from_current_backup(dest, "different_pc_id", source_path=str(g2))
+        self.assertTrue(ok_del)
+        man_after_del = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertEqual([it["entry_id"] for it in man_after_del["entries"]], [e1.entry_id])
+
+        # [M1] Legacy Minecraft parent with only desktop.ini remaining is deleted along with ZIP
+        leg_dest = self.tmp / "LegDeskDest"
+        leg_zip = leg_dest / CURRENT_DIR_NAME / "Ufficiale" / "mc_desk.zip"
+        leg_zip.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(leg_zip, "w") as zf:
+            zf.writestr("WorldOnly/level.dat", b"lvl")
+            zf.writestr("desktop.ini", b"[.ShellClassInfo]")
+        leg_man = {
+            "version": 3,
+            "timestamp": "2026-11-21 10:00:00",
+            "machine_id": "OLD-PC",
+            "entries": [
+                {
+                    "entry_id": "leg_parent_desk",
+                    "name": "Minecraft Java",
+                    "source_path": r"%APPDATA%\.minecraft\saves",
+                    "root_label": "Minecraft Java",
+                    "source_type": "Ufficiale",
+                    "zip_rel_path": "Ufficiale/mc_desk.zip",
+                    "status": "Verificato OK",
+                    "file_count": 2,
+                    "verified_count": 2,
+                    "uncompressed_bytes": 16,
+                    "compressed_bytes": 16,
+                    "files": [
+                        {"rel_path": "WorldOnly/level.dat", "size": 3, "mtime_ns": 100, "sha256": "h1"},
+                        {"rel_path": "desktop.ini", "size": 16, "mtime_ns": 100, "sha256": "h2"},
+                    ],
+                }
+            ],
+        }
+        (leg_dest / CURRENT_DIR_NAME / "manifest.json").write_text(json.dumps(leg_man), encoding="utf-8")
+        merged_leg = merge_entries([], BackupConfig(destination_dir=str(leg_dest)), leg_man, snapshot_dir=leg_dest / CURRENT_DIR_NAME)
+        self.assertEqual(len(merged_leg), 1)
+        ok_leg, _ = remove_entry_from_current_backup(leg_dest, merged_leg[0].entry_id)
+        self.assertTrue(ok_leg)
+        self.assertFalse(leg_zip.exists())
+        self.assertEqual(load_manifest_if_exists(leg_dest / CURRENT_DIR_NAME)["entries"], [])
+
+    def test_a7_m6_cancel_sync_state_and_analyze_metadata_refresh(self) -> None:
+        import threading as _th
+
+        src = self.tmp / "CancelMetaGame"
+        self._make_file(src / "save.bin", b"data-initial")
+        dest = self.tmp / "CancelMetaDest"
+        e = SaveEntry(
+            entry_id=make_entry_id(src),
+            name="CancelMetaGame",
+            source_path=str(src),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        BackupEngine(dest).run_backup([e])
+        man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+
+        # [A7] Cancelled analyze_entries must NOT set IN_SYNC or poison sync_baselines
+        cancel_ev = _th.Event()
+        cancel_ev.set()
+        e.sync_state = SyncState.UNKNOWN
+        baselines: dict = {}
+        analyze_entries(
+            [e],
+            heavy_warning_mb=500,
+            cancel_event=cancel_ev,
+            current_manifest=man,
+            snapshot_dir=dest / CURRENT_DIR_NAME,
+            sync_baselines=baselines,
+        )
+        self.assertEqual(e.sync_state, SyncState.UNKNOWN)
+        self.assertEqual(baselines, {})
+
+        # [M6] Uncancelled analyze_entries refreshes backup metadata and clears in_current_backup when removed
+        e.in_current_backup = False
+        e.backup_file_count = None
+        analyze_entries([e], heavy_warning_mb=500, current_manifest=man, snapshot_dir=dest / CURRENT_DIR_NAME)
+        self.assertTrue(e.in_current_backup)
+        self.assertEqual(e.backup_file_count, 1)
+
+        empty_man = dict(man, entries=[])
+        analyze_entries([e], heavy_warning_mb=500, current_manifest=empty_man, snapshot_dir=dest / CURRENT_DIR_NAME)
+        self.assertFalse(e.in_current_backup)
+
+    def test_m3_m4_m5_a8_b2_b3_b5_defensive_parsing_ui_sync_and_concurrency(self) -> None:
+        import threading as _th
+        from game_save_backup.restore_engine import import_legacy_zip_subfolder_to_current
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # [M3] Defensive parsing on null/malformed JSON payloads
+        resolver = SteamResolver(self.data_dir / "m3_cache.json", steam_roots_override=[self.steam_dir])
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value.read.return_value = b"null"
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp):
+            self.assertIsNone(resolver.resolve_online("123456"))
+
+        cfg_path = self.data_dir / "m3_null_cfg.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "heavy_warning_mb": None,
+                    "keep_previous_count": "bad",
+                    "entries": ["not-a-dict"],
+                    "sync_baselines": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        loaded_cfg = ConfigStore(cfg_path).load()
+        self.assertEqual(loaded_cfg.heavy_warning_mb, 500)
+        self.assertEqual(loaded_cfg.keep_previous_count, 2)
+        self.assertEqual(loaded_cfg.entries, {})
+        self.assertEqual(loaded_cfg.sync_baselines, {})
+
+        fallback_entry = SaveEntry.from_config_dict({})
+        self.assertEqual(fallback_entry.entry_id, "")
+        fallback_rec = VerifiedFileRecord.from_dict({"size": None, "mtime_ns": "x"})
+        self.assertEqual(fallback_rec.size, 0)
+
+        # [B5] Ubisoft Connect trailing tag normalization
+        ubisoft_entry = SaveEntry(
+            entry_id="ubi1",
+            name="Assassin's Creed Odyssey (Ubisoft Connect)",
+            source_path=str(self.tmp / "Ubi"),
+            source_type=SourceType.OFFICIAL,
+            root_label="Ubisoft",
+        )
+        self.assertEqual(extract_base_game_name(ubisoft_entry), "Assassin's Creed Odyssey")
+
+        # [A8] Concurrent ConfigStore.save threads produce valid JSON with zero exceptions
+        conc_store = ConfigStore(self.data_dir / "concurrent_cfg.json")
+        conc_cfg = BackupConfig(destination_dir=str(self.tmp / "ConcDest"))
+        save_errs: list[Exception] = []
+
+        def _saver(i: int) -> None:
+            try:
+                for _ in range(5):
+                    conc_store.save(conc_cfg)
+            except Exception as exc:
+                save_errs.append(exc)
+
+        threads = [_th.Thread(target=_saver, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(save_errs, [])
+        self.assertIsInstance(json.loads((self.data_dir / "concurrent_cfg.json").read_text(encoding="utf-8")), dict)
+
+        # [A8] IconManager deferred Tk cache invalidation
+        im = IconManager(self.data_dir / "icons_a8", resolver)
+        im._tk_cache["test_d"] = object()
+        im._invalidate_keys("test", None)
+        self.assertIn("test_d", im._tk_cache)
+        im.flush_pending_invalidations()
+        self.assertNotIn("test_d", im._tk_cache)
+
+        # [B2] _append_log_entry counts WARN, WARNING, and ERROR
+        d_log = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        d_log._log_history = []
+        d_log._problem_count = 0
+        d_log.log_title_label = mock.Mock()
+        d_log._update_log_toggle_button = mock.Mock()
+        d_log.log_filter_var = mock.Mock(get=mock.Mock(return_value="Solo Avvisi/Errori"))
+        d_log.log_textbox = mock.Mock()
+        d_log._append_log_entry("10:00:00", "WARN", "w1")
+        d_log._append_log_entry("10:00:01", "WARNING", "w2")
+        d_log._append_log_entry("10:00:02", "ERROR", "e1")
+        d_log._append_log_entry("10:00:03", "INFO", "i1")
+        self.assertEqual(d_log._problem_count, 3)
+
+        # [M4] pull_archived pulls ONLY backup_only (not to_pull)
+        d_sync = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        d_sync._is_busy = False
+        sync_dest = self.tmp / "PullArchDest"
+        self._make_file(sync_dest / CURRENT_DIR_NAME / "manifest.json", b'{"entries":[],"timestamp":"2026","machine_id":"P2"}')
+        d_sync.config = BackupConfig(destination_dir=str(sync_dest))
+        e_pull = SaveEntry(entry_id="e_pull", name="PullMe", source_path=str(self.tmp / "P1"), source_type=SourceType.CUSTOM, root_label="R", sync_state=SyncState.BACKUP_NEWER)
+        e_arch = SaveEntry(entry_id="e_arch", name="ArchOnly", source_path=str(self.tmp / "A1"), source_type=SourceType.CUSTOM, root_label="R", status=EntryStatus.ARCHIVED_ONLY)
+        d_sync.entries = [e_pull, e_arch]
+        d_sync._show_in_app_modal = mock.Mock(return_value="pull_archived")
+        d_sync._execute_multi_pc_sync = mock.Mock()
+        d_sync._on_sync_pc_click()
+        d_sync._execute_multi_pc_sync.assert_called_once()
+        passed_pulls = d_sync._execute_multi_pc_sync.call_args.kwargs["pull_entries"]
+        self.assertEqual([e.entry_id for e in passed_pulls], ["e_arch"])
+
+        # [M4] _resolve_conflicts_modal excludes failed-clone Minecraft worlds from pull
+        mc_w = self.roots.roaming_appdata / ".minecraft" / "saves" / "FailCloneWorld"
+        self._make_file(mc_w / "level.dat", b"lvl")
+        mc_entry = SaveEntry(
+            entry_id=make_entry_id(mc_w),
+            name="Minecraft Java (Mondo: FailCloneWorld)",
+            source_path=str(mc_w),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Java: FailCloneWorld",
+            sync_state=SyncState.CONFLICT,
+        )
+        d_conf = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        d_conf.entries = [mc_entry]
+        d_conf._entries_by_id = {mc_entry.entry_id: mc_entry}
+        d_conf._show_in_app_modal = mock.Mock(return_value="clone_mc_and_pull")
+        d_conf._render_rows = mock.Mock()
+        d_conf._update_summary = mock.Mock()
+        d_conf._show_result_banner = mock.Mock()
+        d_conf._emit_log = mock.Mock()
+        with mock.patch("game_save_backup.ui.clone_local_minecraft_world_for_conflict", side_effect=OSError("disk full")):
+            pulls, run_bk, cont = d_conf._resolve_conflicts_modal([mc_entry])
+        self.assertEqual(pulls, [])
+        self.assertFalse(run_bk)
+        self.assertFalse(cont)
+
+        # [M5] _handle_restore_done with fatal_error shows error state (never green 0 OK, 0 errori)
+        d_rest = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        d_rest._restore_running = True
+        d_rest._restore_start_ts = time.monotonic() - 1.0
+        d_rest._set_busy = mock.Mock()
+        d_rest._restore_go_btn = mock.Mock()
+        d_rest._restore_prog_bar = mock.Mock()
+        d_rest._restore_percent_lbl = mock.Mock()
+        d_rest._restore_eta_pill = mock.Mock()
+        d_rest._restore_status_lbl = mock.Mock()
+        d_rest._restore_report_box = mock.Mock()
+        d_rest._emit_log = mock.Mock()
+        d_rest.after = mock.Mock()
+        d_rest._handle_restore_done([], True, fatal_error="Disk full")
+        self.assertFalse(d_rest._restore_running)
+        d_rest._restore_status_lbl.configure.assert_called()
+        st_kwargs = d_rest._restore_status_lbl.configure.call_args.kwargs
+        self.assertIn("Disk full", st_kwargs["text"])
+        self.assertEqual(st_kwargs["text_color"], "#EF4444")
+
+        # [B3] import_legacy_zip_subfolder_to_current sets real mtime_ns and leaves no *.tmp.zip
+        imp_dest = self.tmp / "ImpLegDest"
+        src_leg_zip = self.tmp / "old_world_pack.zip"
+        with zipfile.ZipFile(src_leg_zip, "w") as zf:
+            zi = zipfile.ZipInfo("WorldA/level.dat", date_time=(2025, 6, 15, 14, 30, 0))
+            zf.writestr(zi, b"world-a-bytes")
+        imp_entry = SaveEntry(
+            entry_id="imp_world_a",
+            name="Minecraft Java (Mondo: WorldA)",
+            source_path=r"%APPDATA%\.minecraft\saves\WorldA",
+            root_label="Mondo Java: WorldA",
+            source_type=SourceType.OFFICIAL,
+        )
+        imp_res = import_legacy_zip_subfolder_to_current(
+            imp_dest,
+            src_leg_zip,
+            zip_prefix="WorldA/",
+            entry=imp_entry,
+        )
+        self.assertIsNotNone(imp_res)
+        self.assertEqual(imp_res.status, EntryStatus.PRESERVED)
+        self.assertGreater(imp_res.files[0].mtime_ns, 0)
+        imp_man = load_manifest_if_exists(imp_dest / CURRENT_DIR_NAME)
+        if imp_man:
+            self.assertGreater(imp_man["entries"][0]["files"][0]["mtime_ns"], 0)
+        self.assertEqual(list((imp_dest / CURRENT_DIR_NAME).rglob("*.tmp.zip")), [])
+
+        # [B3] sync_pull_entries_from_current keeps per-entry target overrides separate when matching same mitem
+        dual_src = self.tmp / "DualOrig"
+        self._make_file(dual_src / "slot.sav", b"dual-payload")
+        dual_dest = self.tmp / "DualDest"
+        e_dual = SaveEntry(
+            entry_id=make_entry_id(dual_src),
+            name="DualGame",
+            source_path=str(dual_src),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        BackupEngine(dual_dest).run_backup([e_dual])
+        t1 = self.tmp / "DualTargetA"
+        t2 = self.tmp / "DualTargetB"
+        pull_a = SaveEntry(entry_id=e_dual.entry_id, name="DualA", source_path=str(t1), source_type=SourceType.CUSTOM, root_label="R")
+        pull_b = SaveEntry(entry_id=e_dual.entry_id, name="DualB", source_path=str(t2), source_type=SourceType.CUSTOM, root_label="R")
+        dual_res = sync_pull_entries_from_current(dual_dest, [pull_a, pull_b], create_safety_backup=False)
+        self.assertEqual(len(dual_res), 2)
+        self.assertTrue(all(r.success for r in dual_res))
+        self.assertTrue((t1 / "slot.sav").is_file())
+        self.assertTrue((t2 / "slot.sav").is_file())
+
+        # [M5] safety_parent.mkdir raising OSError on Minecraft world returns RestoreItemResult(success=False) cleanly
+        from game_save_backup.restore_engine import SnapshotInfo
+
+        mc_m5_dir = self.roots.roaming_appdata / ".minecraft" / "saves" / "M5World"
+        self._make_file(mc_m5_dir / "level.dat", b"m5-world")
+        mc_m5_dest = self.tmp / "M5McDest"
+        e_m5 = SaveEntry(
+            entry_id=make_entry_id(mc_m5_dir),
+            name="Minecraft Java (Mondo: M5World)",
+            source_path=str(mc_m5_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Java: M5World",
+            selected=True,
+        )
+        BackupEngine(mc_m5_dest).run_backup([e_m5])
+        m5_man = load_manifest_if_exists(mc_m5_dest / CURRENT_DIR_NAME)
+        snap_m5 = SnapshotInfo(
+            slot_name="Corrente",
+            slot_dir=mc_m5_dest / CURRENT_DIR_NAME,
+            timestamp=m5_man["timestamp"],
+            compression_mode="max",
+            entries=m5_man["entries"],
+            total_compressed_bytes=0,
+            total_uncompressed_bytes=0,
+        )
+        orig_mkdir = Path.mkdir
+
+        def _fail_safety_mkdir(self_p: Path, *args, **kwargs):
+            if ".pre_restore_saves" in str(self_p):
+                raise OSError("Simulated safety dir permission error")
+            return orig_mkdir(self_p, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", _fail_safety_mkdir):
+            m5_res = restore_snapshot_entries(snap_m5, m5_man["entries"], create_safety_backup=True)
+        self.assertEqual(len(m5_res), 1)
+        self.assertFalse(m5_res[0].success)
+
 
 if __name__ == "__main__":
     unittest.main()

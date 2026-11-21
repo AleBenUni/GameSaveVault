@@ -25,6 +25,7 @@ from .backup_engine import (
 )
 from .config_store import (
     ConfigStore,
+    _cross_pc_match_keys,
     build_sync_baseline_entry,
     default_destination_dir,
     load_manifest_if_exists,
@@ -59,7 +60,13 @@ from .models import (
     SourceType,
     SyncState,
 )
-from .path_utils import canonical_portable_key, decode_portable_path, detect_onedrive_root, get_machine_id
+from .path_utils import (
+    canonical_portable_key,
+    decode_portable_path,
+    detect_onedrive_root,
+    get_machine_id,
+    is_reparse_or_link,
+)
 from .restore_engine import (
     SnapshotInfo,
     list_available_snapshots,
@@ -1705,6 +1712,21 @@ class GameSaveBackupApp(ctk.CTk):
                 return
 
             eid = make_entry_id(Path(raw_path))
+            cur_dir = Path(self.config.destination_dir) / "Corrente"
+            cur_manifest = load_manifest_if_exists(cur_dir)
+            if cur_manifest and isinstance(cur_manifest.get("entries"), list):
+                raw_keys = set(_cross_pc_match_keys(raw_path, self.config.game_library_roots))
+                for mitem in cur_manifest["entries"]:
+                    if not isinstance(mitem, dict) or not mitem.get("entry_id"):
+                        continue
+                    mid = str(mitem["entry_id"])
+                    if mid in self._entries_by_id:
+                        continue
+                    mkeys = set(_cross_pc_match_keys(str(mitem.get("source_path") or ""), self.config.game_library_roots))
+                    if raw_keys & mkeys:
+                        eid = mid
+                        break
+
             new_entry = SaveEntry(
                 entry_id=eid,
                 name=name,
@@ -1716,8 +1738,6 @@ class GameSaveBackupApp(ctk.CTk):
                 ignored=False,
                 notes=self._add_notes_var.get().strip(),
             )
-            cur_dir = Path(self.config.destination_dir) / "Corrente"
-            cur_manifest = load_manifest_if_exists(cur_dir)
             analyze_entries(
                 [new_entry],
                 self.config.heavy_warning_mb,
@@ -1902,6 +1922,8 @@ class GameSaveBackupApp(ctk.CTk):
             try:
                 with os.scandir(cur) as it:
                     for de in it:
+                        if is_reparse_or_link(de):
+                            continue
                         if de.is_file(follow_symlinks=False):
                             return True
                         if de.is_dir(follow_symlinks=False):
@@ -2365,21 +2387,24 @@ class GameSaveBackupApp(ctk.CTk):
         )
         self._restore_status_lbl.configure(text="Ripristino e verifica SHA-256 in corso...", text_color="#60A5FA")
 
+        create_safety = bool(self._restore_safety_var.get())
+        lib_roots_snapshot = list(self.config.game_library_roots)
+
         def worker() -> None:
             try:
                 res = restore_snapshot_entries(
                     snap,
                     chosen,
                     custom_target_root=custom_root,
-                    create_safety_backup=self._restore_safety_var.get(),
-                    game_library_roots=self.config.game_library_roots,
+                    create_safety_backup=create_safety,
+                    game_library_roots=lib_roots_snapshot,
                     cancel_event=self._cancel_event,
                     on_progress=lambda f, txt: self._event_queue.put(("RESTORE_PROG", f, txt)),
                 )
-                self._event_queue.put(("RESTORE_DONE", res, custom_root is None))
+                self._event_queue.put(("RESTORE_DONE", res, custom_root is None, None))
             except Exception as exc:
                 self._emit_log("ERROR", f"Errore imprevisto durante il ripristino: {exc}")
-                self._event_queue.put(("RESTORE_DONE", [], False))
+                self._event_queue.put(("RESTORE_DONE", [], False, str(exc)))
 
         self._worker_thread = threading.Thread(target=worker, daemon=True)
         self._worker_thread.start()
@@ -2415,6 +2440,8 @@ class GameSaveBackupApp(ctk.CTk):
         footer.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
 
         def add_lib() -> None:
+            if self._is_busy:
+                return
             chosen = filedialog.askdirectory(title="Seleziona cartella libreria giochi")
             if not chosen:
                 return
@@ -2426,6 +2453,8 @@ class GameSaveBackupApp(ctk.CTk):
                 self._refresh_libraries_list()
 
         def autodetect_libs() -> None:
+            if self._is_busy:
+                return
             detected = suggest_default_game_roots(self.steam_resolver)
             keys = {normalize_path_key(x) for x in self.config.game_library_roots}
             added = 0
@@ -2507,6 +2536,8 @@ class GameSaveBackupApp(ctk.CTk):
             ).grid(row=0, column=2, padx=10, pady=8)
 
     def _remove_library_root(self, idx: int) -> None:
+        if self._is_busy:
+            return
         if 0 <= idx < len(self.config.game_library_roots):
             self.config.game_library_roots.pop(idx)
             self.config_store.save(self.config)
@@ -2984,6 +3015,12 @@ class GameSaveBackupApp(ctk.CTk):
             self._render_rows(preserve_scroll=True)
 
     def _apply_settings(self) -> None:
+        if self._is_busy:
+            self._settings_feedback_lbl.configure(
+                text="Attendi la conclusione dell'operazione in corso prima di salvare le impostazioni.",
+                text_color="#FB923C",
+            )
+            return
         try:
             heavy_mb = max(10, int(self._set_heavy_var.get().strip()))
         except ValueError:
@@ -3049,6 +3086,12 @@ class GameSaveBackupApp(ctk.CTk):
         self._settings_feedback_lbl.configure(text=f"Configurazione esportata in {dest}", text_color="#4ADE80")
 
     def _import_config(self) -> None:
+        if self._is_busy:
+            self._settings_feedback_lbl.configure(
+                text="Attendi la fine dell'operazione in corso prima di importare la configurazione.",
+                text_color="#FB923C",
+            )
+            return
         src = filedialog.askopenfilename(title="Importa configurazione", filetypes=[("JSON", "*.json")])
         if not src:
             return
@@ -3064,6 +3107,8 @@ class GameSaveBackupApp(ctk.CTk):
             self._settings_feedback_lbl.configure(text=f"Errore importazione: {exc}", text_color="#F87171")
 
     def _unignore_single(self, eid: str) -> None:
+        if self._is_busy:
+            return
         if eid in self.config.entries:
             self.config.entries[eid]["ignored"] = False
             in_mem = self._entries_by_id.get(eid)
@@ -3078,6 +3123,8 @@ class GameSaveBackupApp(ctk.CTk):
                 self.start_scan()
 
     def _unignore_all(self) -> None:
+        if self._is_busy:
+            return
         restored_cnt = 0
         for eid, d in self.config.entries.items():
             if d.get("ignored"):
@@ -3109,20 +3156,44 @@ class GameSaveBackupApp(ctk.CTk):
         self.percent_label.configure(text="...")
         self._cancel_event.clear()
 
+        scan_dest_dir = self.config.destination_dir
+        scan_libs = list(self.config.game_library_roots)
+        scan_heur = bool(self.config.enable_heuristics)
+        scan_heavy_mb = int(self.config.heavy_warning_mb)
+        scan_online_appid = bool(self.config.online_appid_lookup)
+        scan_dl_icons = bool(self.config.download_icons)
+        scan_baselines_copy = {k: dict(v) for k, v in (self.config.sync_baselines or {}).items() if isinstance(v, dict)}
+        scan_cfg_snapshot = BackupConfig(
+            destination_dir=scan_dest_dir,
+            heavy_warning_mb=scan_heavy_mb,
+            compression_mode=self.config.compression_mode,
+            keep_previous_count=self.config.keep_previous_count,
+            online_appid_lookup=scan_online_appid,
+            enable_heuristics=scan_heur,
+            group_entries=self.config.group_entries,
+            download_icons=scan_dl_icons,
+            theme_mode=self.config.theme_mode,
+            game_library_roots=scan_libs,
+            entries={k: dict(v) for k, v in (self.config.entries or {}).items() if isinstance(v, dict)},
+            machine_overrides=dict(self.config.machine_overrides or {}),
+            sync_baselines=scan_baselines_copy,
+        )
+
         def worker() -> None:
             try:
                 self._emit_log("INFO", "Avvio ricerca automatica salvataggi...")
-                self.steam_resolver = SteamResolver(self.data_dir / "appid_cache.json")
-                self.icon_manager.steam_resolver = self.steam_resolver
-                self.icon_manager.game_library_roots = list(self.config.game_library_roots)
-                discovery = SaveDiscovery(self.roots, self.steam_resolver)
+                resolver = SteamResolver(self.data_dir / "appid_cache.json")
+                self.steam_resolver = resolver
+                self.icon_manager.steam_resolver = resolver
+                self.icon_manager.game_library_roots = list(scan_libs)
+                discovery = SaveDiscovery(self.roots, resolver)
                 discovered = discovery.discover_all(
-                    self.config.game_library_roots,
-                    enable_heuristics=self.config.enable_heuristics,
+                    scan_libs,
+                    enable_heuristics=scan_heur,
                 )
-                cur_dir = Path(self.config.destination_dir) / "Corrente"
+                cur_dir = Path(scan_dest_dir) / "Corrente"
                 current_manifest = load_manifest_if_exists(cur_dir)
-                merged = merge_entries(discovered, self.config, current_manifest, snapshot_dir=cur_dir)
+                merged = merge_entries(discovered, scan_cfg_snapshot, current_manifest, snapshot_dir=cur_dir)
 
                 self._event_queue.put(("SCAN_MERGED", merged))
 
@@ -3132,17 +3203,17 @@ class GameSaveBackupApp(ctk.CTk):
 
                 analyze_entries(
                     merged,
-                    self.config.heavy_warning_mb,
+                    scan_heavy_mb,
                     progress_cb=on_size_prog,
                     cancel_event=self._cancel_event,
                     current_manifest=current_manifest,
-                    game_library_roots=self.config.game_library_roots,
+                    game_library_roots=scan_libs,
                     snapshot_dir=cur_dir,
-                    sync_baselines=self.config.sync_baselines,
+                    sync_baselines=scan_baselines_copy,
                 )
 
                 # Resolve unknown Steam AppIDs online
-                if self.config.online_appid_lookup and not self._cancel_event.is_set():
+                if scan_online_appid and not self._cancel_event.is_set():
                     unresolved = [
                         e for e in merged
                         if e.appid and e.name.startswith(f"AppID {e.appid}") and not self._cancel_event.is_set()
@@ -3150,7 +3221,7 @@ class GameSaveBackupApp(ctk.CTk):
                     for entry in unresolved:
                         if self._cancel_event.is_set():
                             break
-                        resolved = self.steam_resolver.resolve_online(entry.appid or "")
+                        resolved = resolver.resolve_online(entry.appid or "")
                         if resolved:
                             if "(" in entry.name:
                                 suffix = entry.name[entry.name.find("("):]
@@ -3160,7 +3231,7 @@ class GameSaveBackupApp(ctk.CTk):
                             self._event_queue.put(("ENTRY_UPDATED", entry))
 
                 # Fetch missing game icons (both Steam and non-Steam/local/Wikipedia) into local cache
-                if self.config.download_icons and not self._cancel_event.is_set():
+                if scan_dl_icons and not self._cancel_event.is_set():
                     scan_groups = group_save_entries(merged, enabled=True)
                     for g in scan_groups:
                         if self._cancel_event.is_set():
@@ -3168,8 +3239,7 @@ class GameSaveBackupApp(ctk.CTk):
                         if self.icon_manager.fetch_game_icon_online(g.display_name, g.primary_appid):
                             self._event_queue.put(("ICON_UPDATED", g.primary_appid or g.display_name))
 
-                self.config_store.save(self.config, merged)
-                self._event_queue.put(("SCAN_DONE", merged))
+                self._event_queue.put(("SCAN_DONE", merged, scan_baselines_copy))
             except Exception as exc:
                 self._emit_log("ERROR", f"Errore durante la scansione: {exc}")
                 self._event_queue.put(("TASK_ERROR", str(exc)))
@@ -4062,6 +4132,9 @@ class GameSaveBackupApp(ctk.CTk):
                 icon_char="⚠",
             )
             if not ok:
+                if self._is_busy:
+                    self._restore_backup_button()
+                    self._set_busy(False, "Backup non avviato (spazio disco ridotto).")
                 return
 
         self.result_banner.grid_remove()
@@ -4109,17 +4182,22 @@ class GameSaveBackupApp(ctk.CTk):
         )
 
         entries_snapshot = list(self.entries)
+        backup_comp_mode = self.config.compression_mode
+        backup_dest_dir = self.config.destination_dir
+        backup_lib_roots = list(self.config.game_library_roots)
 
         def worker() -> None:
             try:
-                self._emit_log("INFO", f"Avvio backup compresso ({self.config.compression_mode}) in: {self.config.destination_dir}")
+                self._emit_log("INFO", f"Avvio backup compresso ({backup_comp_mode}) in: {backup_dest_dir}")
                 report = engine.run_backup(
                     entries_snapshot,
-                    game_library_roots=self.config.game_library_roots,
+                    game_library_roots=backup_lib_roots,
                     cancel_event=self._cancel_event,
                     pause_event=self._pause_event,
                     on_log=self._emit_log,
-                    on_entry_status=lambda e, st, det: self._event_queue.put(("ENTRY_STATUS", e.entry_id, st, det)),
+                    on_entry_status=lambda e, st, det: self._event_queue.put(
+                        ("ENTRY_STATUS", e.entry_id, e.source_path, st, det)
+                    ),
                     on_progress=lambda frac, txt: self._event_queue.put(("PROGRESS", frac, txt)),
                 )
                 self._event_queue.put(("BACKUP_DONE", report))
@@ -4675,225 +4753,291 @@ class GameSaveBackupApp(ctk.CTk):
         latest_progress: Optional[tuple[float, str]] = None
         processed = 0
         try:
-            while processed < 30:
-                ev = self._event_queue.get_nowait()
-                processed += 1
-                kind = ev[0]
-                if kind == "LOG":
-                    _, ts, level, msg = ev
-                    self._append_log_entry(ts, level, msg)
-                elif kind == "PROGRESS":
-                    _, frac, text = ev
-                    latest_progress = (frac, text)
-                elif kind == "SCAN_MERGED":
-                    _, merged = ev
-                    self.entries = merged
-                    self._entries_by_id = {e.entry_id: e for e in self.entries}
-                    self._render_rows()
-                    needs_summary_update = True
-                elif kind == "ENTRY_UPDATED":
-                    _, entry = ev
-                    self._update_entry_and_group_in_place(entry)
-                    needs_summary_update = True
-                elif kind == "ICON_UPDATED":
-                    _, appid = ev
-                    self._refresh_icons_for_appid(appid)
-                elif kind == "ENTRY_STATUS":
-                    _, eid, status, detail = ev
-                    entry = self._entries_by_id.get(eid)
-                    if entry is not None:
-                        entry.status = status
-                        entry.status_detail = detail
+            try:
+                while processed < 30:
+                    ev = self._event_queue.get_nowait()
+                    processed += 1
+                    kind = ev[0]
+                    if kind == "LOG":
+                        _, ts, level, msg = ev
+                        self._append_log_entry(ts, level, msg)
+                    elif kind == "PROGRESS":
+                        _, frac, text = ev
+                        latest_progress = (frac, text)
+                    elif kind == "SCAN_MERGED":
+                        _, merged = ev
+                        self.entries = merged
+                        self._entries_by_id = {e.entry_id: e for e in self.entries}
+                        self._render_rows()
+                        needs_summary_update = True
+                    elif kind == "ENTRY_UPDATED":
+                        _, entry = ev
                         self._update_entry_and_group_in_place(entry)
-                elif kind == "SCAN_DONE":
-                    _, merged = ev
-                    self.entries = merged
-                    self._entries_by_id = {e.entry_id: e for e in self.entries}
-                    self._render_rows()
-                    needs_summary_update = True
-                    self._refresh_sidebar_backup_status()
-                    conflicts = [e for e in self.entries if e.sync_state == SyncState.CONFLICT]
-                    to_pull = [e for e in self.entries if e.sync_state == SyncState.BACKUP_NEWER]
-                    if conflicts:
-                        self._set_busy(
-                            False,
-                            f"Scansione completata — {len(conflicts)} conflitti Multi-PC e {len(to_pull)} da scaricare.",
-                        )
-                        self._show_result_banner(
-                            f"⚠ Rilevati {len(conflicts)} salvataggi modificati su entrambi i PC (+ {len(to_pull)} più recenti nel backup). Premi 'Sincronizza PC' per scegliere senza perdere dati.",
-                            border_color="#F59E0B",
-                        )
-                    elif to_pull:
-                        self._set_busy(
-                            False,
-                            f"Scansione completata — {len(to_pull)} salvataggi più recenti disponibili da altro PC (premi 'Sincronizza PC ⇄').",
-                        )
-                        self._show_result_banner(
-                            f"⇄ Rilevati {len(to_pull)} salvataggi più recenti nel backup (da altro PC). Premi 'Sincronizza PC ⇄' per scaricarli su questo PC.",
-                            border_color="#818CF8",
-                        )
-                    else:
-                        self._set_busy(False, "Scansione completata — pronto per il backup.")
-                    latest_progress = None
-                    self.progress_bar.set(1.0)
-                    self.percent_label.configure(text="100%")
-                    self._emit_log("INFO", f"Scansione completata: {len(self.entries)} percorsi rilevati.")
-
-                elif kind == "SYNC_PULL_DONE":
-                    _, results_list, run_backup_after = ev
-                    latest_progress = None
-                    was_cancelled = any(getattr(r, "cancelled", False) for r in results_list) or self._cancel_event.is_set()
-                    self._is_sync_running = False
-                    self._is_paused = False
-                    self._pause_event.clear()
-                    self._run_start_ts = 0.0
-                    self._smoothed_rem_sec = None
-
-                    ok_items = [r for r in results_list if r.success]
-                    fail_items = [r for r in results_list if not r.success and not getattr(r, "cancelled", False)]
-                    total_files = sum(r.verified_files for r in ok_items)
-
-                    if was_cancelled:
-                        self._restore_backup_button()
-                        self._set_busy(
-                            False,
-                            f"Sincronizzazione interrotta — {len(ok_items)} giochi estratti e verificati.",
-                        )
-                        self.eta_pill.configure(
-                            text="⏹ Sincronizzazione interrotta",
-                            fg_color=("#FEF3C7", "#451A03"),
-                            text_color=("#B45309", "#FCD34D"),
-                        )
-                        self._emit_log(
-                            "WARN",
-                            f"Sincronizzazione PC interrotta dall'utente ({len(ok_items)} giochi già completati e verificati).",
-                        )
-                        self._show_result_banner(
-                            f"⏹ Sincronizzazione interrotta dall'utente ({len(ok_items)} salvataggi già estratti e verificati).",
-                            border_color="#F59E0B",
-                        )
-                        self.start_scan()
-                    elif not fail_items:
-                        self._emit_log(
-                            "INFO",
-                            f"Sincronizzazione PC completata: {len(ok_items)} giochi scaricati su questo PC ({total_files} file).",
-                        )
-                        pulled_ids = {r.entry_id for r in ok_items}
-                        pulled_targets = {
-                            os.path.normcase(os.path.normpath(r.target_path))
-                            for r in ok_items
-                            if r.target_path
-                        }
-                        self._record_sync_baselines_from_manifest(
-                            pulled_ids,
-                            inspect_disk=True,
-                            pulled_targets=pulled_targets,
-                        )
-                        if run_backup_after:
-                            # Aggiorna stato locale dei giochi appena scaricati prima di eseguire il backup
-                            for e in self.entries:
-                                e_norm = (
-                                    os.path.normcase(os.path.normpath(e.source_path))
-                                    if e.source_path
-                                    else ""
-                                )
-                                if e.entry_id in pulled_ids or (e_norm and e_norm in pulled_targets):
-                                    e.sync_state = SyncState.IN_SYNC
-                            self._start_backup_worker()
+                        needs_summary_update = True
+                    elif kind == "ICON_UPDATED":
+                        _, appid = ev
+                        self._refresh_icons_for_appid(appid)
+                    elif kind == "ENTRY_STATUS":
+                        if len(ev) >= 5:
+                            _, eid, src_path, status, detail = ev[:5]
                         else:
-                            self._restore_backup_button()
-                            self._set_busy(False, "Sincronizzazione da backup completata.")
-                            self.progress_bar.set(1.0)
-                            self.percent_label.configure(text="100%")
+                            _, eid, status, detail = ev
+                            src_path = ""
+                        entry = self._entries_by_id.get(eid)
+                        if entry is None and src_path:
+                            norm_src = normalize_path_key(src_path)
+                            for cand in self.entries:
+                                if cand.source_path and normalize_path_key(cand.source_path) == norm_src:
+                                    entry = cand
+                                    self._entries_by_id[cand.entry_id] = cand
+                                    self._entries_by_id[eid] = cand
+                                    break
+                        if entry is not None:
+                            entry.status = status
+                            entry.status_detail = detail
+                            self._update_entry_and_group_in_place(entry)
+                    elif kind == "SCAN_DONE":
+                        if len(ev) >= 3:
+                            _, merged, scan_baselines = ev[:3]
+                            if isinstance(scan_baselines, dict):
+                                self.config.sync_baselines.update(scan_baselines)
+                        else:
+                            _, merged = ev
+                        self.entries = merged
+                        self._entries_by_id = {e.entry_id: e for e in self.entries}
+                        try:
+                            self.config_store.save(self.config, self.entries)
+                        except Exception:
+                            pass
+                        self._render_rows()
+                        needs_summary_update = True
+                        self._refresh_sidebar_backup_status()
+                        conflicts = [e for e in self.entries if e.sync_state == SyncState.CONFLICT]
+                        to_pull = [e for e in self.entries if e.sync_state == SyncState.BACKUP_NEWER]
+                        if conflicts:
+                            self._set_busy(
+                                False,
+                                f"Scansione completata — {len(conflicts)} conflitti Multi-PC e {len(to_pull)} da scaricare.",
+                            )
                             self._show_result_banner(
-                                f"✓ Sincronizzazione completata: {len(ok_items)} salvataggi aggiornati su questo PC ({total_files} file verificati).",
-                                border_color="#22C55E",
+                                f"⚠ Rilevati {len(conflicts)} salvataggi modificati su entrambi i PC (+ {len(to_pull)} più recenti nel backup). Premi 'Sincronizza PC' per scegliere senza perdere dati.",
+                                border_color="#F59E0B",
+                            )
+                        elif to_pull:
+                            self._set_busy(
+                                False,
+                                f"Scansione completata — {len(to_pull)} salvataggi più recenti disponibili da altro PC (premi 'Sincronizza PC ⇄').",
+                            )
+                            self._show_result_banner(
+                                f"⇄ Rilevati {len(to_pull)} salvataggi più recenti nel backup (da altro PC). Premi 'Sincronizza PC ⇄' per scaricarli su questo PC.",
+                                border_color="#818CF8",
+                            )
+                        else:
+                            self._set_busy(False, "Scansione completata — pronto per il backup.")
+                        latest_progress = None
+                        self.progress_bar.set(1.0)
+                        self.percent_label.configure(text="100%")
+                        self._emit_log("INFO", f"Scansione completata: {len(self.entries)} percorsi rilevati.")
+
+                    elif kind == "SYNC_PULL_DONE":
+                        _, results_list, run_backup_after = ev
+                        latest_progress = None
+                        was_cancelled = any(getattr(r, "cancelled", False) for r in results_list) or self._cancel_event.is_set()
+                        self._is_sync_running = False
+                        self._is_paused = False
+                        self._pause_event.clear()
+                        self._run_start_ts = 0.0
+                        self._smoothed_rem_sec = None
+
+                        ok_items = [r for r in results_list if r.success]
+                        fail_items = [r for r in results_list if not r.success and not getattr(r, "cancelled", False)]
+                        total_files = sum(r.verified_files for r in ok_items)
+
+                        if was_cancelled:
+                            self._restore_backup_button()
+                            self._set_busy(
+                                False,
+                                f"Sincronizzazione interrotta — {len(ok_items)} giochi estratti e verificati.",
+                            )
+                            self.eta_pill.configure(
+                                text="⏹ Sincronizzazione interrotta",
+                                fg_color=("#FEF3C7", "#451A03"),
+                                text_color=("#B45309", "#FCD34D"),
+                            )
+                            self._emit_log(
+                                "WARNING",
+                                f"Sincronizzazione PC interrotta dall'utente ({len(ok_items)} giochi già completati e verificati).",
+                            )
+                            self._show_result_banner(
+                                f"⏹ Sincronizzazione interrotta dall'utente ({len(ok_items)} salvataggi già estratti e verificati).",
+                                border_color="#F59E0B",
                             )
                             self.start_scan()
-                    else:
+                        elif ok_items and not fail_items:
+                            self._emit_log(
+                                "INFO",
+                                f"Sincronizzazione PC completata: {len(ok_items)} giochi scaricati su questo PC ({total_files} file).",
+                            )
+                            pulled_ids = {r.entry_id for r in ok_items}
+                            pulled_targets = {
+                                os.path.normcase(os.path.normpath(r.target_path))
+                                for r in ok_items
+                                if r.target_path
+                            }
+                            self._record_sync_baselines_from_manifest(
+                                pulled_ids,
+                                inspect_disk=True,
+                                pulled_targets=pulled_targets,
+                            )
+                            if run_backup_after:
+                                # Aggiorna stato locale dei giochi appena scaricati prima di eseguire il backup
+                                for e in self.entries:
+                                    e_norm = (
+                                        os.path.normcase(os.path.normpath(e.source_path))
+                                        if e.source_path
+                                        else ""
+                                    )
+                                    if e.entry_id in pulled_ids or (e_norm and e_norm in pulled_targets):
+                                        e.sync_state = SyncState.IN_SYNC
+                                self._start_backup_worker()
+                            else:
+                                self._restore_backup_button()
+                                self._set_busy(False, "Sincronizzazione da backup completata.")
+                                self.progress_bar.set(1.0)
+                                self.percent_label.configure(text="100%")
+                                self._show_result_banner(
+                                    f"✓ Sincronizzazione completata: {len(ok_items)} salvataggi aggiornati su questo PC ({total_files} file verificati).",
+                                    border_color="#22C55E",
+                                )
+                                self.start_scan()
+                        elif not results_list:
+                            self._restore_backup_button()
+                            self._set_busy(False, "Sincronizzazione fallita: nessuna voce trovata nel backup Corrente.")
+                            self._emit_log(
+                                "ERROR",
+                                "Sincronizzazione PC fallita: nessuna voce corrisponde nel manifest di Corrente.",
+                            )
+                            self._show_result_banner(
+                                "Sincronizzazione fallita: nessuna voce trovata nel backup Corrente (backup successivo annullato per sicurezza).",
+                                border_color="#EF4444",
+                            )
+                            self.start_scan()
+                        else:
+                            self._restore_backup_button()
+                            self._set_busy(False, "Sincronizzazione completata con alcuni errori.")
+                            err_preview = "; ".join(fail_items[0].errors[:2]) if fail_items[0].errors else "errore"
+                            self._emit_log(
+                                "ERROR",
+                                f"Sincronizzazione PC parziale: {len(ok_items)} OK, {len(fail_items)} errori ({err_preview}).",
+                            )
+                            self._show_result_banner(
+                                f"Sincronizzazione parziale: {len(ok_items)} OK, {len(fail_items)} errori ({err_preview})",
+                                border_color="#EF4444",
+                            )
+                            self.start_scan()
+                    elif kind == "BACKUP_DONE":
+                        _, report = ev
+                        latest_progress = None
+                        self._handle_backup_done(report)
+                    elif kind == "RESTORE_PROG":
+                        _, frac, txt = ev
+                        frac_clamped = max(0.0, min(1.0, float(frac)))
+                        self._restore_prog_bar.set(frac_clamped)
+                        self._restore_status_lbl.configure(text=txt)
+                        self._restore_percent_lbl.configure(text=f"{int(round(frac_clamped * 100))}%")
+                        if self._restore_start_ts > 0:
+                            el_str = self._format_duration_human(max(0.1, time.monotonic() - self._restore_start_ts))
+                            self._restore_eta_pill.configure(
+                                text=f"⏱ Trascorso: {el_str}",
+                                fg_color=("#DBEAFE", "#1E3A8A"),
+                                text_color=("#1D4ED8", "#93C5FD"),
+                            )
+                    elif kind == "RESTORE_DONE":
+                        if len(ev) >= 4:
+                            _, res, orig_mode, fatal_err = ev[:4]
+                        else:
+                            _, res, orig_mode = ev
+                            fatal_err = None
+                        self._handle_restore_done(res, orig_mode, fatal_error=fatal_err)
+                    elif kind == "TASK_ERROR":
+                        _, err = ev
+                        self._is_backup_running = False
+                        self._is_sync_running = False
+                        self._is_paused = False
+                        self._pause_event.clear()
+                        self._run_start_ts = 0.0
+                        self._smoothed_rem_sec = None
+                        self._set_busy(False, f"Errore: {err}")
                         self._restore_backup_button()
-                        self._set_busy(False, "Sincronizzazione completata con alcuni errori.")
-                        err_preview = "; ".join(fail_items[0].errors[:2]) if fail_items[0].errors else "errore"
-                        self._show_result_banner(
-                            f"Sincronizzazione parziale: {len(ok_items)} OK, {len(fail_items)} errori ({err_preview})",
-                            border_color="#EF4444",
-                        )
-                        self.start_scan()
-                elif kind == "BACKUP_DONE":
-                    _, report = ev
-                    latest_progress = None
-                    self._handle_backup_done(report)
-                elif kind == "RESTORE_PROG":
-                    _, frac, txt = ev
-                    frac_clamped = max(0.0, min(1.0, float(frac)))
-                    self._restore_prog_bar.set(frac_clamped)
-                    self._restore_status_lbl.configure(text=txt)
-                    self._restore_percent_lbl.configure(text=f"{int(round(frac_clamped * 100))}%")
-                    if self._restore_start_ts > 0:
-                        el_str = self._format_duration_human(max(0.1, time.monotonic() - self._restore_start_ts))
-                        self._restore_eta_pill.configure(
-                            text=f"⏱ Trascorso: {el_str}",
-                            fg_color=("#DBEAFE", "#1E3A8A"),
-                            text_color=("#1D4ED8", "#93C5FD"),
-                        )
-                elif kind == "RESTORE_DONE":
-                    _, res, orig_mode = ev
-                    self._handle_restore_done(res, orig_mode)
-                elif kind == "TASK_ERROR":
-                    _, err = ev
+                        self._show_result_banner(f"Errore: {err}", border_color="#EF4444")
+            except queue.Empty:
+                pass
+
+            if latest_progress is not None:
+                frac, text = latest_progress
+                frac_clamped = max(0.0, min(1.0, float(frac)))
+                self._last_progress_frac = frac_clamped
+                self.progress_bar.set(frac_clamped)
+                if not self._is_paused:
+                    self.progress_label.configure(text=text)
+                pct_int = int(round(frac_clamped * 100))
+                self.percent_label.configure(text=f"{pct_int}%")
+
+                if (self._is_backup_running or self._is_sync_running) and self._run_start_ts > 0 and not self._is_paused:
+                    active_elapsed = max(0.05, (time.monotonic() - self._run_start_ts) - self._paused_total_sec)
+                    elapsed_str = self._format_duration_human(active_elapsed)
+                    if frac_clamped >= 0.992:
+                        rem_str = "pochi istanti"
+                    else:
+                        prior_rem = max(0.5, self._run_estimated_total_sec * (1.0 - frac_clamped))
+                        if frac_clamped >= 0.04 and active_elapsed >= 0.5:
+                            dyn_rem = active_elapsed * ((1.0 - frac_clamped) / max(0.03, frac_clamped))
+                            # Blend prior model and observed work-weighted rate smoothly as frac grows
+                            w_dyn = min(0.92, (frac_clamped ** 0.75) * 1.15)
+                            raw_rem = (w_dyn * dyn_rem) + ((1.0 - w_dyn) * prior_rem)
+                        else:
+                            raw_rem = prior_rem
+
+                        if self._smoothed_rem_sec is None:
+                            self._smoothed_rem_sec = raw_rem
+                        else:
+                            # Exponential moving average prevents sudden upward/downward spikes
+                            self._smoothed_rem_sec = (0.28 * raw_rem) + (0.72 * self._smoothed_rem_sec)
+                        rem_str = f"~{self._format_duration_human(max(1.0, self._smoothed_rem_sec))}"
+                    self.eta_pill.configure(
+                        text=f"⏱ Trascorso: {elapsed_str} • Rimanente: {rem_str}",
+                        fg_color=("#DBEAFE", "#1E3A8A"),
+                        text_color=("#1D4ED8", "#93C5FD"),
+                    )
+
+            if needs_summary_update:
+                self._update_summary()
+        except Exception as exc:
+            try:
+                self._append_log_entry(
+                    time.strftime("%H:%M:%S"),
+                    "ERROR",
+                    f"Errore interno UI durante elaborazione eventi: {exc}",
+                )
+            except Exception:
+                pass
+            if self._is_busy:
+                try:
                     self._is_backup_running = False
                     self._is_sync_running = False
+                    self._restore_running = False
                     self._is_paused = False
                     self._pause_event.clear()
-                    self._run_start_ts = 0.0
-                    self._smoothed_rem_sec = None
-                    self._set_busy(False, f"Errore: {err}")
                     self._restore_backup_button()
-                    self._show_result_banner(f"Errore: {err}", border_color="#EF4444")
-        except queue.Empty:
-            pass
-
-        if latest_progress is not None:
-            frac, text = latest_progress
-            frac_clamped = max(0.0, min(1.0, float(frac)))
-            self._last_progress_frac = frac_clamped
-            self.progress_bar.set(frac_clamped)
-            if not self._is_paused:
-                self.progress_label.configure(text=text)
-            pct_int = int(round(frac_clamped * 100))
-            self.percent_label.configure(text=f"{pct_int}%")
-
-            if (self._is_backup_running or self._is_sync_running) and self._run_start_ts > 0 and not self._is_paused:
-                active_elapsed = max(0.05, (time.monotonic() - self._run_start_ts) - self._paused_total_sec)
-                elapsed_str = self._format_duration_human(active_elapsed)
-                if frac_clamped >= 0.992:
-                    rem_str = "pochi istanti"
-                else:
-                    prior_rem = max(0.5, self._run_estimated_total_sec * (1.0 - frac_clamped))
-                    if frac_clamped >= 0.04 and active_elapsed >= 0.5:
-                        dyn_rem = active_elapsed * ((1.0 - frac_clamped) / max(0.03, frac_clamped))
-                        # Blend prior model and observed work-weighted rate smoothly as frac grows
-                        w_dyn = min(0.92, (frac_clamped ** 0.75) * 1.15)
-                        raw_rem = (w_dyn * dyn_rem) + ((1.0 - w_dyn) * prior_rem)
-                    else:
-                        raw_rem = prior_rem
-
-                    if self._smoothed_rem_sec is None:
-                        self._smoothed_rem_sec = raw_rem
-                    else:
-                        # Exponential moving average prevents sudden upward/downward spikes
-                        self._smoothed_rem_sec = (0.28 * raw_rem) + (0.72 * self._smoothed_rem_sec)
-                    rem_str = f"~{self._format_duration_human(max(1.0, self._smoothed_rem_sec))}"
-                self.eta_pill.configure(
-                    text=f"⏱ Trascorso: {elapsed_str} • Rimanente: {rem_str}",
-                    fg_color=("#DBEAFE", "#1E3A8A"),
-                    text_color=("#1D4ED8", "#93C5FD"),
-                )
-
-        if needs_summary_update:
-            self._update_summary()
-
-        self.after(55, self._poll_events)
+                    self._set_busy(False, f"Errore interno UI: {exc}")
+                except Exception:
+                    pass
+        finally:
+            try:
+                if self.winfo_exists():
+                    self.after(55, self._poll_events)
+            except Exception:
+                pass
 
     def _handle_backup_done(self, report: BackupRunReport) -> None:
         self._is_backup_running = False
@@ -4986,16 +5130,38 @@ class GameSaveBackupApp(ctk.CTk):
         else:
             self._show_result_banner(banner_txt, border_color="#16A34A")
 
-    def _handle_restore_done(self, res, orig_mode: bool) -> None:
+    def _handle_restore_done(self, res, orig_mode: bool, fatal_error: Optional[str] = None) -> None:
         self._restore_running = False
-        self._set_busy(False, "Ripristino completato.")
         self._restore_go_btn.configure(state="normal")
-        self._restore_prog_bar.set(1.0)
-        self._restore_percent_lbl.configure(text="100%")
         dur_sec = max(0.1, time.monotonic() - self._restore_start_ts) if self._restore_start_ts > 0 else 0.1
         self._restore_start_ts = 0.0
         ok_n = sum(1 for r in res if r.success)
         err_n = len(res) - ok_n
+
+        if fatal_error or (not res):
+            err_msg = fatal_error or "Nessuna voce elaborata durante il ripristino."
+            self._set_busy(False, f"Errore durante il ripristino: {err_msg}")
+            self._restore_prog_bar.set(0.0)
+            self._restore_percent_lbl.configure(text="Errore")
+            self._restore_eta_pill.configure(
+                text=f"⚠ Errore dopo {self._format_duration_human(dur_sec)}",
+                fg_color=("#FEE2E2", "#450A0A"),
+                text_color=("#DC2626", "#FCA5A5"),
+            )
+            self._restore_status_lbl.configure(
+                text=f"Ripristino fallito: {err_msg}",
+                text_color="#EF4444",
+            )
+            self._restore_report_box.configure(state="normal")
+            self._restore_report_box.delete("1.0", "end")
+            self._restore_report_box.insert("end", f"[ERRORE] {err_msg}\n")
+            self._restore_report_box.configure(state="disabled")
+            self._emit_log("ERROR", f"[Ripristino] {err_msg}")
+            return
+
+        self._set_busy(False, "Ripristino completato.")
+        self._restore_prog_bar.set(1.0)
+        self._restore_percent_lbl.configure(text="100%")
         self._restore_eta_pill.configure(
             text=f"{'✓' if err_n == 0 else '⚠'} Completato in {self._format_duration_human(dur_sec)}",
             fg_color=("#DCFCE7", "#064E3B") if err_n == 0 else ("#FEF3C7", "#422006"),
@@ -6053,6 +6219,8 @@ class GameSaveBackupApp(ctk.CTk):
         self._render_rows(preserve_scroll=True)
 
     def _on_toggle_group_click(self, group: GameGroup) -> None:
+        if self._is_busy:
+            return
         non_arch = [e for e in group.entries if e.status != EntryStatus.ARCHIVED_ONLY]
         if not non_arch:
             return
@@ -6146,6 +6314,7 @@ class GameSaveBackupApp(ctk.CTk):
                 self._table_canvas.itemconfigure(gw.cb_id, image=cb_photo)
 
     def _refresh_icons_for_appid(self, key_or_appid: str) -> None:
+        self.icon_manager.flush_pending_invalidations()
         is_dark = self._is_dark_mode()
         for eid, rw in self._row_widgets.items():
             e = self._entries_by_id.get(eid)
@@ -6163,6 +6332,8 @@ class GameSaveBackupApp(ctk.CTk):
                 self._table_canvas.itemconfigure(gw.icon_id, image=ic_photo)
 
     def _on_toggle_entry_click(self, entry_id: str) -> None:
+        if self._is_busy:
+            return
         entry = self._entries_by_id.get(entry_id)
         if entry is None or entry.status == EntryStatus.ARCHIVED_ONLY:
             return
@@ -6268,7 +6439,12 @@ class GameSaveBackupApp(ctk.CTk):
             if choice in (None, "cancel"):
                 return
             if choice == "delete_zip":
-                ok, msg = remove_entry_from_current_backup(Path(self.config.destination_dir), entry_id)
+                ok, msg = remove_entry_from_current_backup(
+                    Path(self.config.destination_dir),
+                    entry_id,
+                    source_path=entry.source_path,
+                    game_library_roots=self.config.game_library_roots,
+                )
                 if not ok:
                     self._show_result_banner(msg, border_color="#EF4444")
                     return
@@ -6306,7 +6482,12 @@ class GameSaveBackupApp(ctk.CTk):
             icon_char="🗑",
         ):
             return
-        ok, msg = remove_entry_from_current_backup(Path(self.config.destination_dir), entry_id)
+        ok, msg = remove_entry_from_current_backup(
+            Path(self.config.destination_dir),
+            entry_id,
+            source_path=entry.source_path,
+            game_library_roots=self.config.game_library_roots,
+        )
         if not ok:
             self._show_result_banner(msg, border_color="#EF4444")
             return
@@ -6458,9 +6639,12 @@ class GameSaveBackupApp(ctk.CTk):
         if changed:
             self.config_store.save(self.config, self.entries)
 
-    def _clone_conflicted_minecraft_worlds(self, entries_to_clone: List[SaveEntry]) -> int:
+    def _clone_conflicted_minecraft_worlds(
+        self, entries_to_clone: List[SaveEntry]
+    ) -> Tuple[int, Set[str]]:
         pc_id = get_machine_id()
         cloned_count = 0
+        failed_ids: Set[str] = set()
         for e in entries_to_clone:
             if not e.source_path or not is_minecraft_world_path(e.source_path):
                 continue
@@ -6470,7 +6654,8 @@ class GameSaveBackupApp(ctk.CTk):
             try:
                 clone_dir = clone_local_minecraft_world_for_conflict(src_dir, pc_id)
             except OSError as exc:
-                self._emit_log("WARN", f"[{e.name}] Impossibile duplicare mondo locale: {exc}")
+                failed_ids.add(e.entry_id)
+                self._emit_log("WARNING", f"[{e.name}] Impossibile duplicare mondo locale: {exc}")
                 continue
 
             is_bedrock = "minecraftworlds" in str(src_dir.parent).lower()
@@ -6516,7 +6701,7 @@ class GameSaveBackupApp(ctk.CTk):
                 "INFO",
                 f"[{e.name}] Mondo locale duplicato in '{clone_dir.name}' prima dello scaricamento.",
             )
-        return cloned_count
+        return cloned_count, failed_ids
 
     def _resolve_conflicts_modal(
         self, conflicts: List[SaveEntry]
@@ -6573,10 +6758,18 @@ class GameSaveBackupApp(ctk.CTk):
         if choice in (None, "cancel"):
             return [], False, False
         if choice == "clone_mc_and_pull":
-            cloned = self._clone_conflicted_minecraft_worlds(conflicts)
+            cloned, failed_clone_ids = self._clone_conflicted_minecraft_worlds(conflicts)
             self._render_rows(preserve_scroll=True)
             self._update_summary()
-            return list(conflicts), cloned > 0, True
+            safe_pulls = [c for c in conflicts if c.entry_id not in failed_clone_ids]
+            if failed_clone_ids:
+                self._show_result_banner(
+                    f"⚠ Duplicazione fallita per {len(failed_clone_ids)} mondi Minecraft: esclusi dallo scaricamento per evitare sovrascritture.",
+                    border_color="#EF4444",
+                )
+            if not safe_pulls:
+                return [], False, False
+            return safe_pulls, cloned > 0, True
         if choice == "pull_overwrite":
             return list(conflicts), False, True
         if choice == "push_overwrite":
@@ -6742,7 +6935,7 @@ class GameSaveBackupApp(ctk.CTk):
         elif choice == "push_only":
             self._start_backup_worker()
         elif choice == "pull_archived":
-            self._execute_multi_pc_sync(pull_entries=to_pull + backup_only, run_backup_after=False)
+            self._execute_multi_pc_sync(pull_entries=list(backup_only), run_backup_after=False)
 
     def _execute_multi_pc_sync(
         self,
@@ -6973,11 +7166,11 @@ class GameSaveBackupApp(ctk.CTk):
 
     def _append_log_entry(self, ts: str, level: str, message: str) -> None:
         self._log_history.append((ts, level, message))
-        if level in ("WARNING", "ERROR"):
+        if level in ("WARN", "WARNING", "ERROR"):
             self._problem_count += 1
         self.log_title_label.configure(text=f"Log & Problemi ({self._problem_count} avvisi/errori)")
         self._update_log_toggle_button()
-        if self.log_filter_var.get() == "Solo Avvisi/Errori" and level not in ("WARNING", "ERROR"):
+        if self.log_filter_var.get() == "Solo Avvisi/Errori" and level not in ("WARN", "WARNING", "ERROR"):
             return
         self.log_textbox.configure(state="normal")
         self.log_textbox.insert("end", f"[{ts}] [{level}] {message}\n")
@@ -6989,7 +7182,7 @@ class GameSaveBackupApp(ctk.CTk):
         self.log_textbox.configure(state="normal")
         self.log_textbox.delete("1.0", "end")
         for ts, level, msg in self._log_history:
-            if only_probs and level not in ("WARNING", "ERROR"):
+            if only_probs and level not in ("WARN", "WARNING", "ERROR"):
                 continue
             self.log_textbox.insert("end", f"[{ts}] [{level}] {msg}\n")
         self.log_textbox.see("end")
@@ -7068,6 +7261,22 @@ class GameSaveBackupApp(ctk.CTk):
         ):
             self._on_cancel_backup_click()
             if not self._cancel_event.is_set():
+                return
+        elif (
+            getattr(self, "_restore_running", False)
+            and not self._cancel_event.is_set()
+            and self._modal_auto_response is None
+        ):
+            if not self._ask_in_app_confirm(
+                "Ripristino in corso",
+                "È in corso un ripristino salvataggi.\n\n"
+                "Chiudere ora interromperà l'estrazione (i file già verificati resteranno al loro posto).\n"
+                "Vuoi davvero chiudere l'applicazione?",
+                confirm_text="Interrompi e chiudi",
+                cancel_text="Continua ripristino",
+                danger=True,
+                icon_char="⚠",
+            ):
                 return
 
         self._cancel_event.set()

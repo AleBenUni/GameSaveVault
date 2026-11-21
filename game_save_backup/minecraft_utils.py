@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from .path_utils import decode_portable_path, encode_portable_path, stable_entry_id
+from .path_utils import decode_portable_path, encode_portable_path, make_copytree_ignore, stable_entry_id
 
 
 _TEMP_SAVE_BACKUP_RE = re.compile(r"[_-]savebackup[_-]\d{8}[_-]\d{6}", flags=re.IGNORECASE)
@@ -363,7 +363,8 @@ def clone_local_minecraft_world_for_conflict(world_dir: Path, machine_id: str) -
     shutil.copytree(
         world_dir,
         candidate,
-        ignore=shutil.ignore_patterns(".__gsv_tmp__*", "*.pre_restore_*"),
+        ignore=make_copytree_ignore(".__gsv_tmp__*", "*.pre_restore_*"),
+        ignore_dangling_symlinks=True,
     )
 
     lvl_file = candidate / "levelname.txt"

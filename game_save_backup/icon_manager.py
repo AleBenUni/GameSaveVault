@@ -399,6 +399,21 @@ class IconManager:
         self._card_cache: Dict[Tuple[int, int, str, str, Tuple[int, int, int], int, Optional[str]], ImageTk.PhotoImage] = {}
         self._logo_cache: Dict[Tuple[int, Optional[Tuple[int, int, int]]], ImageTk.PhotoImage] = {}
         self._attempted_downloads: Set[str] = set()
+        self._pending_invalidations: Set[Tuple[str, Optional[str]]] = set()
+
+    def flush_pending_invalidations(self) -> None:
+        """Drop invalidated PhotoImage/CTkImage cache entries safely on the Tk main thread."""
+        with self._lock:
+            if not self._pending_invalidations:
+                return
+            pending = list(self._pending_invalidations)
+            self._pending_invalidations.clear()
+            for norm_title, appid in pending:
+                for suffix in ("_d", "_l"):
+                    self._tk_cache.pop(f"{norm_title}{suffix}", None)
+                    if appid:
+                        self._tk_cache.pop(f"{appid}{suffix}", None)
+            self._ctk_cache.clear()
 
     def clear_cache(self) -> int:
         removed = 0
@@ -557,6 +572,7 @@ class IconManager:
         is_dark: bool = True,
     ) -> ImageTk.PhotoImage:
         """Return a fast native ImageTk.PhotoImage (opaque RGB, zero scroll artifacts)."""
+        self.flush_pending_invalidations()
         norm_title = _norm_icon_key(display_name)
         mode_tag = "d" if is_dark else "l"
         fast_key = f"{appid or norm_title}_{mode_tag}"
@@ -572,6 +588,7 @@ class IconManager:
 
     def get_icon(self, display_name: str, source_type: SourceType, appid: Optional[str]) -> ctk.CTkImage:
         """Return a CTkImage (kept for compatibility)."""
+        self.flush_pending_invalidations()
         cache_key, pil_img = self._resolve_pil_icon(display_name, source_type, appid, is_dark=True)
         with self._lock:
             if cache_key in self._ctk_cache:
@@ -697,12 +714,9 @@ class IconManager:
             return False
 
     def _invalidate_keys(self, norm_title: str, appid: Optional[str]) -> None:
+        # Defer destroying Tk PhotoImage references to the main thread via flush_pending_invalidations()
         with self._lock:
-            for suffix in ("_d", "_l"):
-                self._tk_cache.pop(f"{norm_title}{suffix}", None)
-                if appid:
-                    self._tk_cache.pop(f"{appid}{suffix}", None)
-            self._ctk_cache.clear()
+            self._pending_invalidations.add((norm_title, appid))
 
     def _find_local_steam_art(self, appid: str) -> Optional[Path]:
         for steam_root in self.steam_resolver.steam_roots:

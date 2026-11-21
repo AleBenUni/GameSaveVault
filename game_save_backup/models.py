@@ -103,19 +103,22 @@ class SaveEntry:
         except ValueError:
             source_type = SourceType.CUSTOM
         is_candidate = bool(data.get("is_candidate", False))
-        decoded_path = decode_portable_path(str(data["source_path"]))
+        raw_src = str(data.get("source_path") or "")
+        decoded_path = decode_portable_path(raw_src) if raw_src else ""
+        eid = str(data.get("entry_id") or "")
+        name = str(data.get("name") or eid or "Salvataggio")
         return cls(
-            entry_id=str(data["entry_id"]),
-            name=str(data["name"]),
+            entry_id=eid,
+            name=name,
             source_path=decoded_path,
             source_type=source_type,
-            root_label=str(data.get("root_label", "Personalizzato")),
+            root_label=str(data.get("root_label") or "Personalizzato"),
             selected=bool(data.get("selected", not is_candidate)),
             is_custom=bool(data.get("is_custom", False)),
             is_candidate=is_candidate,
             ignored=bool(data.get("ignored", False)),
-            appid=data.get("appid"),
-            notes=str(data.get("notes", "")),
+            appid=str(data["appid"]) if data.get("appid") else None,
+            notes=str(data.get("notes") or ""),
             status=EntryStatus.CANDIDATE if is_candidate else EntryStatus.READY,
         )
 
@@ -169,11 +172,20 @@ class VerifiedFileRecord:
 
     @classmethod
     def from_dict(cls, data: dict) -> "VerifiedFileRecord":
+        if not isinstance(data, dict):
+            return cls(rel_path="", size=0, mtime_ns=0, sha256="")
+
+        def _as_int(v: object) -> int:
+            try:
+                return int(v) if v is not None else 0
+            except (TypeError, ValueError):
+                return 0
+
         return cls(
-            rel_path=str(data["rel_path"]),
-            size=int(data["size"]),
-            mtime_ns=int(data.get("mtime_ns", 0)),
-            sha256=str(data["sha256"]),
+            rel_path=str(data.get("rel_path") or ""),
+            size=_as_int(data.get("size")),
+            mtime_ns=_as_int(data.get("mtime_ns")),
+            sha256=str(data.get("sha256") or ""),
         )
 
 

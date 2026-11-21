@@ -22,7 +22,7 @@ from .minecraft_utils import (
     read_bedrock_world_name,
 )
 from .models import EntryStatus, SaveEntry, SourceType
-from .path_utils import get_local_drives, stable_entry_id
+from .path_utils import get_local_drives, is_reparse_or_link, stable_entry_id
 from .steam_resolver import SteamResolver
 
 
@@ -697,6 +697,17 @@ class SaveDiscovery:
         self._seen_paths: Set[str] = set()
         self._entries: List[SaveEntry] = []
 
+    def _overlaps_seen_path(self, path_or_str: Path | str) -> bool:
+        """Return True if path equals, contains, or is inside any already-registered save entry path."""
+        key = normalize_path_key(path_or_str)
+        if key in self._seen_paths:
+            return True
+        key_pref = key + os.sep
+        for seen in self._seen_paths:
+            if seen.startswith(key_pref) or key.startswith(seen + os.sep):
+                return True
+        return False
+
     def discover_all(
         self,
         game_library_roots: Optional[List[str]] = None,
@@ -908,7 +919,7 @@ class SaveDiscovery:
             try:
                 with os.scandir(cur) as it:
                     for item in it:
-                        if item.is_symlink():
+                        if is_reparse_or_link(item):
                             continue
                         if item.is_file(follow_symlinks=False):
                             return True
@@ -1400,7 +1411,7 @@ class SaveDiscovery:
             return
 
         for item in entries:
-            if item.is_symlink():
+            if is_reparse_or_link(item):
                 continue
             if item.is_dir(follow_symlinks=False):
                 has_subdirs = True
@@ -1530,23 +1541,40 @@ class SaveDiscovery:
         except OSError:
             return
 
+        # Phase A & B: collect explicit INI / Goldberg save paths across ALL probe_dirs first
+        # so Phase C (generic Saves/Profile folders) never adds an overlapping parent or child across probe_dirs.
+        found_explicit_paths: List[Path] = []
         for probe_dir in dirs_to_probe:
             try:
-                self._probe_install_subdir(probe_dir, game_dir, pretty_game_name, appid_hint)
+                self._probe_install_explicit_configs(
+                    probe_dir, game_dir, pretty_game_name, appid_hint, found_explicit_paths
+                )
             except OSError:
                 continue
 
-    def _probe_install_subdir(
-        self, probe_dir: Path, game_dir: Path, game_name: str, appid_hint: Optional[str]
-    ) -> None:
-        found_explicit_paths: List[Path] = []
+        # Phase C: known portable save folders inside probe_dirs (skipping ancestors/descendants of explicit paths)
+        for probe_dir in dirs_to_probe:
+            try:
+                self._probe_install_portable_subdirs(
+                    probe_dir, game_dir, pretty_game_name, appid_hint, found_explicit_paths
+                )
+            except OSError:
+                continue
 
+    def _probe_install_explicit_configs(
+        self,
+        probe_dir: Path,
+        game_dir: Path,
+        game_name: str,
+        appid_hint: Optional[str],
+        found_explicit_paths: List[Path],
+    ) -> None:
         # A. Goldberg local_save.txt / configs.user.ini
         steam_settings = probe_dir / "steam_settings"
         if _safe_is_dir(steam_settings):
             local_save_txt = steam_settings / "local_save.txt"
             if _safe_is_file(local_save_txt):
-                target = self._resolve_goldberg_local_save(local_save_txt, probe_dir, game_dir)
+                target = self._resolve_goldberg_local_save(local_save_txt, probe_dir, game_dir, appid_hint)
                 if target is not None:
                     found_explicit_paths.append(target.resolve())
                     self._add_entry(
@@ -1559,7 +1587,9 @@ class SaveDiscovery:
                     )
             configs_user_ini = steam_settings / "configs.user.ini"
             if _safe_is_file(configs_user_ini):
-                target = self._extract_ini_save_path(configs_user_ini, ("local_save_path",), probe_dir, game_dir)
+                target = self._extract_ini_save_path(
+                    configs_user_ini, ("local_save_path",), probe_dir, game_dir, appid_hint
+                )
                 if target is not None:
                     found_explicit_paths.append(target.resolve())
                     self._add_entry(
@@ -1584,7 +1614,7 @@ class SaveDiscovery:
         for ini_name, emu_tag, keys in ini_specs:
             ini_file = probe_dir / ini_name
             if _safe_is_file(ini_file):
-                target = self._extract_ini_save_path(ini_file, keys, probe_dir, game_dir)
+                target = self._extract_ini_save_path(ini_file, keys, probe_dir, game_dir, appid_hint)
                 if target is not None:
                     found_explicit_paths.append(target.resolve())
                     self._add_entry(
@@ -1596,7 +1626,15 @@ class SaveDiscovery:
                         notes=f"Rilevato tramite {ini_name}",
                     )
 
-        # C. Known portable save folders inside probe_dir (skip if ancestor/child of explicit INI path)
+    def _probe_install_portable_subdirs(
+        self,
+        probe_dir: Path,
+        game_dir: Path,
+        game_name: str,
+        appid_hint: Optional[str],
+        found_explicit_paths: List[Path],
+    ) -> None:
+        # C. Known portable save folders inside probe_dir (skip if ancestor/child of explicit INI path or seen path)
         for sub_name in PORTABLE_SAVE_DIR_NAMES:
             candidate = probe_dir / sub_name
             if not _safe_is_dir(candidate):
@@ -1606,6 +1644,8 @@ class SaveDiscovery:
                 cand_res == exp or cand_res in exp.parents or exp in cand_res.parents
                 for exp in found_explicit_paths
             ):
+                continue
+            if self._overlaps_seen_path(candidate):
                 continue
             if self._looks_like_portable_save_dir(candidate):
                 self._add_entry(
@@ -1629,29 +1669,111 @@ class SaveDiscovery:
             pass
         return None
 
-    @staticmethod
-    def _resolve_goldberg_local_save(txt_path: Path, probe_dir: Path, game_dir: Path) -> Optional[Path]:
+    def _sanitize_ini_save_target(
+        self,
+        target: Path,
+        probe_dir: Path,
+        game_dir: Path,
+        appid_hint: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Reject drive roots, game_dir ancestors, Windows profile roots, and shared multi-game emulator roots."""
+        try:
+            res = target.resolve()
+            gd_res = game_dir.resolve()
+            pd_res = probe_dir.resolve()
+        except OSError:
+            return None
+
+        if not res.is_dir() or res.parent == res:
+            return None
+        if res == gd_res or res in gd_res.parents or res == pd_res or res in pd_res.parents:
+            return None
+
+        res_norm = normalize_path_key(res)
+        forbidden_exact: Set[str] = set()
+        for base_p in (
+            self.roots.user_profile,
+            self.roots.documents,
+            self.roots.documents / "My Games",
+            self.roots.local_appdata,
+            self.roots.local_appdata / "My Games",
+            self.roots.locallow_appdata,
+            self.roots.roaming_appdata,
+            self.roots.roaming_appdata / "Steam",
+            self.roots.saved_games,
+            self.roots.public_documents,
+            self.roots.public_documents / "Steam",
+            self.roots.program_files_x86,
+            self.roots.program_files,
+        ):
+            try:
+                forbidden_exact.add(normalize_path_key(base_p.resolve()))
+            except OSError:
+                forbidden_exact.add(normalize_path_key(base_p))
+        for env_k in ("WINDIR", "SystemRoot", "ProgramData", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC"):
+            ev = os.environ.get(env_k, "").strip()
+            if ev:
+                try:
+                    forbidden_exact.add(normalize_path_key(Path(ev).resolve()))
+                except OSError:
+                    forbidden_exact.add(normalize_path_key(ev))
+
+        if res_norm in forbidden_exact:
+            return None
+
+        # Shared multi-game emulator containers (already scanned per-AppID by dedicated emulator scanners)
+        shared_emu_roots: Set[str] = set()
+        for emu_name in ROAMING_EMU_APPID_ROOTS:
+            shared_emu_roots.add(normalize_path_key(self.roots.roaming_appdata / emu_name))
+        for sub_emu in ROAMING_STEAM_SUBEMU_ROOTS:
+            shared_emu_roots.add(normalize_path_key(self.roots.roaming_appdata / "Steam" / sub_emu))
+            shared_emu_roots.add(normalize_path_key(self.roots.public_documents / "Steam" / sub_emu))
+        for pub_emu in ("EMPRESS", "OnlineFix", "uPlay", "Socialclub", "Goldberg SteamEmu Saves"):
+            shared_emu_roots.add(normalize_path_key(self.roots.public_documents / pub_emu))
+        for doc_emu in ("CPY_SAVES", "SKIDROW", "FLT", "Steam", "Goldberg SteamEmu Saves"):
+            shared_emu_roots.add(normalize_path_key(self.roots.documents / doc_emu))
+
+        pub_steam_norm = normalize_path_key(self.roots.public_documents / "Steam")
+        is_shared_emu = (
+            res_norm in shared_emu_roots
+            or normalize_path_key(res.parent) == pub_steam_norm
+        )
+        if is_shared_emu:
+            if appid_hint and appid_hint.isdigit():
+                sub = res / appid_hint
+                if _safe_is_dir(sub):
+                    return sub
+            return None
+
+        return res
+
+    def _resolve_goldberg_local_save(
+        self,
+        txt_path: Path,
+        probe_dir: Path,
+        game_dir: Path,
+        appid_hint: Optional[str] = None,
+    ) -> Optional[Path]:
         try:
             raw = txt_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
         except (OSError, IndexError):
             return None
         if not raw:
             fallback = probe_dir / "Goldberg SteamEmu Saves"
-            return fallback if fallback.is_dir() else None
+            return self._sanitize_ini_save_target(fallback, probe_dir, game_dir, appid_hint) if fallback.is_dir() else None
         raw = os.path.expandvars(raw)
         p = Path(raw)
         if not p.is_absolute():
             p = (probe_dir / p).resolve()
-        try:
-            if p.resolve() == game_dir.resolve() or p.resolve() == probe_dir.resolve():
-                return None
-        except OSError:
-            return None
-        return p if p.is_dir() else None
+        return self._sanitize_ini_save_target(p, probe_dir, game_dir, appid_hint)
 
-    @staticmethod
     def _extract_ini_save_path(
-        ini_path: Path, keys: Tuple[str, ...], probe_dir: Path, game_dir: Path
+        self,
+        ini_path: Path,
+        keys: Tuple[str, ...],
+        probe_dir: Path,
+        game_dir: Path,
+        appid_hint: Optional[str] = None,
     ) -> Optional[Path]:
         try:
             lines = ini_path.read_text(encoding="utf-8", errors="ignore").splitlines()
@@ -1673,13 +1795,9 @@ class SaveDiscovery:
                 p = Path(val)
                 if not p.is_absolute():
                     p = (probe_dir / p).resolve()
-                try:
-                    if p.resolve() == game_dir.resolve() or p.resolve() == probe_dir.resolve():
-                        continue
-                except OSError:
-                    continue
-                if p.is_dir():
-                    return p
+                sanitized = self._sanitize_ini_save_target(p, probe_dir, game_dir, appid_hint)
+                if sanitized is not None:
+                    return sanitized
         return None
 
     @staticmethod
@@ -1690,7 +1808,7 @@ class SaveDiscovery:
         try:
             with os.scandir(path) as it:
                 for item in it:
-                    if item.is_symlink():
+                    if is_reparse_or_link(item):
                         continue
                     if item.is_file(follow_symlinks=False):
                         total_checked += 1
@@ -1790,9 +1908,9 @@ class SaveDiscovery:
                     or is_ignored_temp_or_safety_dir(item.name)
                 ):
                     continue
-                if item.name in ("My Games", "Steam", "Minecraft Bedrock", "2Minecraft Bedrock"):
+                if name_lower in ("my games", "steam", "minecraft bedrock", "2minecraft bedrock"):
                     continue
-                if item.name in ROAMING_EMU_APPID_ROOTS:
+                if name_lower in {k.lower() for k in ROAMING_EMU_APPID_ROOTS}:
                     continue
                 item_path = Path(item.path)
                 if normalize_path_key(item_path) in self._seen_paths:
@@ -1807,6 +1925,10 @@ class SaveDiscovery:
         # Try expanding studio/publisher children first when appropriate so newly installed
         # games under existing studios (or unknown LocalLow/Saved Games studios) are separated cleanly.
         if self._try_heuristic_studio_children(item_path, label, is_known_studio=is_known_studio):
+            return
+
+        # Never add a parent folder if a more specific child save folder inside it was already discovered
+        if self._overlaps_seen_path(item_path):
             return
 
         is_recognized_title = is_recognized_known_game(item_path.name)
@@ -1932,7 +2054,7 @@ class SaveDiscovery:
 
         matched_children: List[Tuple[Path, str, bool, bool]] = []
         for child in child_dirs:
-            if normalize_path_key(child) in self._seen_paths:
+            if self._overlaps_seen_path(child):
                 continue
             child_known = is_recognized_known_game(child.name)
             reason, has_autocloud = self._analyze_heuristic_candidate(child, known_game=child_known)
@@ -2009,7 +2131,7 @@ class SaveDiscovery:
                         visited_items += 1
                         if visited_items > max_items:
                             break
-                        if entry.is_symlink():
+                        if is_reparse_or_link(entry):
                             continue
                         lname = entry.name.lower()
 

@@ -98,6 +98,7 @@ def ensure_dependencies() -> bool:
 
     # Show a lightweight tkinter splash window while installing (useful if run with pythonw)
     splash_root = None
+    worker_thread: threading.Thread | None = None
     try:
         import tkinter as tk
         from tkinter import messagebox, ttk
@@ -128,7 +129,8 @@ def ensure_dependencies() -> bool:
             importlib.invalidate_caches()
             result_holder["done"] = True
 
-        threading.Thread(target=install_worker, daemon=True).start()
+        worker_thread = threading.Thread(target=install_worker, daemon=True)
+        worker_thread.start()
 
         while not result_holder["done"]:
             splash_root.update()
@@ -150,13 +152,19 @@ def ensure_dependencies() -> bool:
                 splash_root.destroy()
             except Exception:
                 pass
-        for mod_name, pip_spec in missing:
-            print(f"Installazione di {pip_spec}...")
-            ok, err = _install_package(pip_spec)
-            if not ok:
-                print(f"ERRORE installazione {pip_spec}: {err}", file=sys.stderr)
+        if worker_thread is not None:
+            worker_thread.join()
+            if errors:
+                print("\n".join(errors), file=sys.stderr)
                 return False
-        importlib.invalidate_caches()
+        else:
+            for mod_name, pip_spec in missing:
+                print(f"Installazione di {pip_spec}...")
+                ok, err = _install_package(pip_spec)
+                if not ok:
+                    print(f"ERRORE installazione {pip_spec}: {err}", file=sys.stderr)
+                    return False
+            importlib.invalidate_caches()
 
     # Final verification import
     for mod_name, _ in missing:
