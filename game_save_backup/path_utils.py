@@ -137,6 +137,71 @@ def detect_onedrive_root() -> Optional[Path]:
     return None
 
 
+def _get_windows_known_folder(guid_str: str) -> Optional[Path]:
+    """Query Windows SHGetKnownFolderPath for a FOLDERID GUID string, returning None on failure."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import uuid
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        u = uuid.UUID(guid_str)
+        guid = _GUID(
+            u.time_low,
+            u.time_mid,
+            u.time_hi_version,
+            (ctypes.c_ubyte * 8)(*u.bytes[8:]),
+        )
+        p_path = ctypes.c_wchar_p()
+        hr = ctypes.windll.shell32.SHGetKnownFolderPath(
+            ctypes.byref(guid),
+            0,
+            None,
+            ctypes.byref(p_path),
+        )
+        if hr == 0 and p_path.value:
+            val = p_path.value
+            ctypes.windll.ole32.CoTaskMemFree(p_path)
+            return Path(val)
+        if p_path:
+            ctypes.windll.ole32.CoTaskMemFree(p_path)
+    except Exception:
+        return None
+    return None
+
+
+def resolve_known_documents_dir(user_profile: Optional[Path] = None) -> Path:
+    """
+    Resolve the user's real Documents directory, handling OneDrive Known Folder Move (KFM).
+    Only queries Windows SHGetKnownFolderPath when USERPROFILE matches the real OS profile
+    so overridden test/sandbox environments stay completely isolated.
+    """
+    up = user_profile if user_profile is not None else Path(os.environ.get("USERPROFILE", str(Path.home())))
+    fallback = up / "Documents"
+    if os.name != "nt":
+        return fallback
+    real_profile = _get_windows_known_folder("{5E6C858F-0E22-4760-9AFE-EA3317B67173}")
+    if real_profile is None:
+        return fallback
+    try:
+        if os.path.normcase(os.path.normpath(str(up))) != os.path.normcase(os.path.normpath(str(real_profile))):
+            return fallback
+        known_docs = _get_windows_known_folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
+        if known_docs is not None and known_docs.is_dir():
+            return known_docs
+    except OSError:
+        return fallback
+    return fallback
+
+
 def get_windows_roots() -> dict[str, Path]:
     """Return canonical resolved base folders for the current Windows user/PC."""
     global _WIN_ROOTS_CACHE
@@ -162,6 +227,7 @@ def get_windows_roots() -> dict[str, Path]:
     public_root = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
     pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
     pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    documents = resolve_known_documents_dir(user_profile)
 
     roots: dict[str, Path] = {
         "APPDATA": roaming,
@@ -169,7 +235,7 @@ def get_windows_roots() -> dict[str, Path]:
         "LOCALLOW": locallow,
         "PUBLIC_DOCS": public_root / "Documents",
         "SAVED_GAMES": user_profile / "Saved Games",
-        "DOCUMENTS": user_profile / "Documents",
+        "DOCUMENTS": documents,
         "USERPROFILE": user_profile,
         "PUBLIC": public_root,
         "PROGRAMFILES_X86": pf86,
@@ -298,18 +364,28 @@ def extract_game_dir_relative_tail(
         return None
 
     if game_library_roots:
+        cand_norms: List[str] = []
+        seen_cands: set[str] = set()
         for lib in game_library_roots:
             if not lib:
                 continue
             for cand_lib in (str(lib), decode_portable_path(str(lib))):
                 lib_norm = os.path.normpath(cand_lib.replace("/", "\\"))
-                lib_lower = os.path.normcase(lib_norm)
-                prefix = lib_lower + "\\"
-                if norm_lower.startswith(prefix):
-                    rel = norm[len(lib_norm) + 1 :]
-                    rel_parts = [p for p in rel.split("\\") if p]
-                    if len(rel_parts) >= 2:
-                        return "\\".join(rel_parts)
+                lib_clean = lib_norm.rstrip("\\")
+                if not lib_clean:
+                    continue
+                lk = os.path.normcase(lib_clean)
+                if lk not in seen_cands:
+                    seen_cands.add(lk)
+                    cand_norms.append(lib_clean)
+        cand_norms.sort(key=len, reverse=True)
+        for lib_clean in cand_norms:
+            prefix = os.path.normcase(lib_clean) + "\\"
+            if norm_lower.startswith(prefix):
+                rel = norm[len(lib_clean) + 1 :]
+                rel_parts = [p for p in rel.split("\\") if p]
+                if len(rel_parts) >= 2:
+                    return "\\".join(rel_parts)
 
     # Exclude user-profile save locations (AppData, Documents, Saved Games, OneDrive, Steam userdata)
     # from generic marker matching so folders like ...\AppData\...\games\... never collide across editions.
@@ -445,6 +521,8 @@ def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
         try:
             with os.scandir(udir) as it:
                 for acc in it:
+                    if is_reparse_or_link(acc):
+                        continue
                     if acc.is_dir(follow_symlinks=False) and acc.name.isdigit():
                         appids: set[str] = set()
                         try:
@@ -457,6 +535,8 @@ def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
                         entries.append((udir, acc.name, appids))
         except OSError:
             continue
+    # Keep real Steam accounts (!= "0") ahead of anonymous/shared userdata\0 across all directories
+    entries.sort(key=lambda item: (1 if item[1] == "0" else 0, item[1]))
     _STEAM_ACC_MAP_CACHE = (env_sig, now, entries)
     return entries
 
@@ -511,23 +591,29 @@ def remap_steam_userdata_path(path_str: str) -> Optional[str]:
                 target = cand / rest if rest else cand
                 return os.path.normpath(str(target))
 
-    # 2. Prefer any local Steam account on this PC that already has this <appid> folder
+    # 2. Prefer any non-zero local Steam account on this PC that already has this <appid> folder
     for udir, a_name, appids in acc_index:
-        if appid in appids:
+        if a_name != "0" and appid in appids:
             cand = udir / a_name / appid
             target = cand / rest if rest else cand
             return os.path.normpath(str(target))
 
-    # 3. Otherwise map into the primary local Steam account directory (or acc_id) on this PC
+    # 3. Otherwise map into the primary non-zero local Steam account directory (across all userdata dirs)
     primary_udir = userdata_dirs[0]
-    primary_accounts = [a_name for udir, a_name, _ in acc_index if udir == primary_udir]
+    primary_nonzero = [a_name for udir, a_name, _ in acc_index if udir == primary_udir and a_name != "0"]
+    all_nonzero = [(udir, a_name) for udir, a_name, _ in acc_index if a_name != "0"]
+    all_any = [(udir, a_name) for udir, a_name, _ in acc_index]
 
-    if acc_id and acc_id in primary_accounts:
+    if acc_id and acc_id != "0" and acc_id in primary_nonzero:
         chosen_acc = primary_udir / acc_id
-    elif primary_accounts:
-        chosen_acc = primary_udir / primary_accounts[0]
+    elif primary_nonzero:
+        chosen_acc = primary_udir / primary_nonzero[0]
+    elif all_nonzero:
+        chosen_acc = all_nonzero[0][0] / all_nonzero[0][1]
     elif acc_id:
         chosen_acc = primary_udir / acc_id
+    elif all_any:
+        chosen_acc = all_any[0][0] / all_any[0][1]
     else:
         return None
 

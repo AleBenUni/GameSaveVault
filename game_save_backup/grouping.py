@@ -115,7 +115,7 @@ _TRAILING_TAG_RE = re.compile(
     r"\s*\(("
     r"Documents[^)]*|AppData/[^)]*|Saved Games[^)]*|"
     r"Steam userdata/[^)]+|Public/[^)]+|Docs/[^)]+|"
-    r"Goldberg[^)]*|SmartSteamEmu[^)]*|EMPRESS[^)]*|"
+    r"Goldberg[^)]*|GSE[^)]*|SmartSteamEmu[^)]*|EMPRESS[^)]*|"
     r"FLT[^)]*|SKIDROW[^)]*|CPY[^)]*|OnlineFix[^)]*|CreamAPI[^)]*|"
     r"RUNE[^)]*|CODEX[^)]*|ALI213[^)]*|3DMGAME[^)]*|SteamEmu[^)]*|VACE[^)]*|"
     r"Cartella Gioco[^)]*|Xbox/Store|Ubisoft Connect|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"

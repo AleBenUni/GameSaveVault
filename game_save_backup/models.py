@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import posixpath
 from typing import Dict, List, Optional
 
 from .path_utils import decode_portable_path, encode_portable_path, get_machine_id
@@ -16,6 +17,38 @@ class SourceType(str, Enum):
     SYSTEM = "Sistema"
     CANDIDATE = "Candidato"
     CUSTOM = "Personalizzato"
+
+    def display_label(self) -> str:
+        """Human-friendly UI label (decoupled from serialized manifest/config value for backward compatibility)."""
+        if self is SourceType.EMULATOR:
+            return "Standalone / SteamEmu"
+        return self.value
+
+    @classmethod
+    def from_any(cls, raw: object, default: "SourceType" = None) -> "SourceType":  # type: ignore[assignment]
+        fallback = cls.CUSTOM if default is None else default
+        if isinstance(raw, cls):
+            return raw
+        txt = str(raw or "").strip()
+        if not txt:
+            return fallback
+        if "." in txt and txt.startswith("SourceType."):
+            txt = txt.split(".", 1)[1]
+            try:
+                return cls[txt]
+            except KeyError:
+                pass
+        try:
+            return cls(txt)
+        except ValueError:
+            pass
+        low = txt.lower()
+        for member in cls:
+            if member.display_label().lower() == low or member.value.lower() == low:
+                return member
+        if low in ("standalone / drm-free", "standalone / drm-free / steamemu", "emulatori"):
+            return cls.EMULATOR
+        return fallback
 
 
 class EntryStatus(str, Enum):
@@ -97,11 +130,7 @@ class SaveEntry:
 
     @classmethod
     def from_config_dict(cls, data: dict) -> "SaveEntry":
-        source_type_raw = data.get("source_type", SourceType.CUSTOM.value)
-        try:
-            source_type = SourceType(source_type_raw)
-        except ValueError:
-            source_type = SourceType.CUSTOM
+        source_type = SourceType.from_any(data.get("source_type"), default=SourceType.CUSTOM)
         is_candidate = bool(data.get("is_candidate", False))
         raw_src = str(data.get("source_path") or "")
         decoded_path = decode_portable_path(raw_src) if raw_src else ""
@@ -181,8 +210,16 @@ class VerifiedFileRecord:
             except (TypeError, ValueError):
                 return 0
 
+        raw_rel = str(data.get("rel_path") or "").replace("\\", "/")
+        if raw_rel:
+            norm_rel = posixpath.normpath(raw_rel)
+            if norm_rel == ".":
+                norm_rel = ""
+        else:
+            norm_rel = ""
+
         return cls(
-            rel_path=str(data.get("rel_path") or ""),
+            rel_path=norm_rel,
             size=_as_int(data.get("size")),
             mtime_ns=_as_int(data.get("mtime_ns")),
             sha256=str(data.get("sha256") or ""),

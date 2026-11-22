@@ -9,7 +9,22 @@ import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from .path_utils import decode_portable_path, encode_portable_path, make_copytree_ignore, stable_entry_id
+from .path_utils import (
+    canonical_portable_path,
+    decode_portable_path,
+    encode_portable_path,
+    make_copytree_ignore,
+    stable_entry_id,
+)
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    try:
+        if val is None or isinstance(val, bool):
+            return default
+        return int(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
 
 
 _TEMP_SAVE_BACKUP_RE = re.compile(r"[_-]savebackup[_-]\d{8}[_-]\d{6}", flags=re.IGNORECASE)
@@ -153,22 +168,36 @@ def _bucket_legacy_member(container_kind: str, rel_path: str) -> Optional[Tuple[
         user_seg = parts[0]
         if is_ignored_temp_or_safety_dir(user_seg) or user_seg.startswith("."):
             return None
-        if len(parts) >= 3 and parts[1].lower() == "games" and parts[2].lower() == "com.mojang":
-            if len(parts) < 5:
-                return None
-            sub_dir = parts[3]
-            if is_ignored_temp_or_safety_dir(sub_dir):
-                return None
-            if sub_dir.lower() == "minecraftworlds":
-                if len(parts) < 6:
+        if parts[1].lower() == "games":
+            if len(parts) >= 3 and parts[2].lower() == "com.mojang":
+                if len(parts) < 5:
                     return None
-                world_dir = parts[4]
-                if is_ignored_temp_or_safety_dir(world_dir):
+                sub_dir = parts[3]
+                if is_ignored_temp_or_safety_dir(sub_dir):
                     return None
-                return ("/".join(parts[:5]), "bedrock_world", world_dir)
-            return ("/".join(parts[:4]), "bedrock_data", sub_dir)
+                if sub_dir.lower() == "minecraftworlds":
+                    if len(parts) < 6:
+                        return None
+                    world_dir = parts[4]
+                    if is_ignored_temp_or_safety_dir(world_dir):
+                        return None
+                    return ("/".join(parts[:5]), "bedrock_world", world_dir)
+                return ("/".join(parts[:4]), "bedrock_data", sub_dir)
+            # Never emit '<xuid>/games' as a bucket: it is a prefix of '<xuid>/games/com.mojang/...'.
+            # Only bucket distinct sibling directories under '<xuid>/games/<other_dir>/...'.
+            if len(parts) >= 4:
+                other_games_dir = parts[2]
+                if (
+                    other_games_dir.lower() != "com.mojang"
+                    and not other_games_dir.startswith(".")
+                    and not is_ignored_temp_or_safety_dir(other_games_dir)
+                ):
+                    return ("/".join(parts[:3]), "bedrock_data", other_games_dir)
+            return None
+        if len(parts) < 3:
+            return None
         top_other = parts[1]
-        if is_ignored_temp_or_safety_dir(top_other):
+        if is_ignored_temp_or_safety_dir(top_other) or top_other.startswith("."):
             return None
         return ("/".join(parts[:2]), "bedrock_data", top_other)
 
@@ -283,8 +312,8 @@ def expand_legacy_minecraft_manifest(
             superseded_ids.add(orig_eid)
 
         zip_rel = str(item.get("zip_rel_path", ""))
-        total_orig_uncomp = max(1, int(item.get("uncompressed_bytes", 0) or 0))
-        total_orig_comp = max(0, int(item.get("compressed_bytes", 0) or 0))
+        total_orig_uncomp = max(1, _safe_int(item.get("uncompressed_bytes"), 0))
+        total_orig_comp = max(0, _safe_int(item.get("compressed_bytes"), 0))
 
         # Optionally peek Bedrock levelname.txt inside the legacy ZIP so archived worlds keep real titles
         bedrock_titles: Dict[str, str] = {}
@@ -302,18 +331,26 @@ def expand_legacy_minecraft_manifest(
                 except Exception:
                     pass
 
+        used_child_eids: Set[str] = {str(e.get("entry_id") or "") for e in new_entries if isinstance(e, dict)}
+        parent_warnings = [str(w) for w in (item.get("warnings") or []) if w]
+
         for subpath, (bk, ftitle, sub_files) in sorted(buckets.items(), key=lambda kv: kv[0].lower()):
             display_title = bedrock_titles.get(subpath, ftitle)
             entry_name, root_label = _format_legacy_child_labels(container_kind, game_prefix, bk, display_title, subpath)
             raw_clean = raw_src.rstrip("\\/")
             child_raw_path = f"{raw_clean}\\{subpath.replace('/', '\\')}"
-            child_portable = encode_portable_path(child_raw_path)
-            child_decoded = decode_portable_path(child_portable)
-            child_eid = stable_entry_id(child_decoded)
+            child_canonical = canonical_portable_path(child_raw_path)
+            child_portable = child_canonical or encode_portable_path(child_raw_path)
+            # Compute child_eid from canonical portable path (preserving original XUID across PCs
+            # without collapsing multiple archived XUIDs onto one local XUID).
+            child_eid = stable_entry_id(child_portable)
+            if child_eid in used_child_eids:
+                child_eid = stable_entry_id(f"{orig_eid}|{subpath}")
+            used_child_eids.add(child_eid)
 
-            sub_uncomp = sum(int(f.get("size", 0) or 0) for f in sub_files)
+            sub_uncomp = sum(_safe_int(f.get("size"), 0) for f in sub_files)
             sub_comp = int(round(total_orig_comp * (sub_uncomp / total_orig_uncomp))) if total_orig_comp else 0
-            sub_mtime = max((int(f.get("mtime_ns", 0) or 0) for f in sub_files), default=0)
+            sub_mtime = max((_safe_int(f.get("mtime_ns"), 0) for f in sub_files), default=0)
 
             new_entries.append(
                 {
@@ -335,7 +372,7 @@ def expand_legacy_minecraft_manifest(
                     "uncompressed_bytes": sub_uncomp,
                     "compressed_bytes": sub_comp,
                     "reused_from_previous": True,
-                    "warnings": [],
+                    "warnings": list(parent_warnings),
                     "errors": [],
                     "files": sub_files,
                 }

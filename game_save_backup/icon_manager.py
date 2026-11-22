@@ -751,17 +751,29 @@ class IconManager:
                 seen_roots.add(rk)
                 roots_to_check.append(r_item)
 
+        def _safe_is_dir(p: Path) -> bool:
+            try:
+                return p.is_dir()
+            except OSError:
+                return False
+
+        def _safe_is_file(p: Path) -> bool:
+            try:
+                return p.is_file()
+            except OSError:
+                return False
+
         # Direct known high-res splash paths for common games
         for r_str in roots_to_check:
             r = Path(r_str)
-            if not r.is_dir():
+            if not _safe_is_dir(r):
                 continue
             if "fortnite" in norm_title:
                 for p in (
                     r / "Fortnite" / "FortniteGame" / "Content" / "Splash" / "Splash.bmp",
                     r / "Fortnite" / "FortniteGame" / "Binaries" / "Win64" / "EasyAntiCheat" / "SplashScreen.png",
                 ):
-                    if p.is_file():
+                    if _safe_is_file(p):
                         return p
             if "minecraft" in norm_title:
                 for p in (
@@ -769,27 +781,27 @@ class IconManager:
                     r / "Minecraft for Windows" / "Content" / "LargeLogo.png",
                     r / "XboxGames" / "Minecraft for Windows" / "Content" / "MCSplashScreen.png",
                 ):
-                    if p.is_file():
+                    if _safe_is_file(p):
                         return p
             if "forzahorizon6" in norm_title:
                 for p in (
                     r / "Forza Horizon 6" / "SplashScreen.png",
                     r / "Forza Horizon 6" / "AppWindowSplash.bmp",
                 ):
-                    if p.is_file():
+                    if _safe_is_file(p):
                         return p
             if "ride6" in norm_title:
                 for p in (
                     r / "RIDE 6" / "ride6" / "Content" / "Splash" / "Splash.bmp",
                     r / "RIDE 6" / "EasyAntiCheat" / "SplashScreen.png",
                 ):
-                    if p.is_file():
+                    if _safe_is_file(p):
                         return p
 
             # Generic check inside matching subfolder of game library root
             clean = re.sub(r"\s*\([^)]*\)\s*$", "", display_name.strip())
             cand_dir = r / clean
-            if cand_dir.is_dir():
+            if _safe_is_dir(cand_dir):
                 for rel in (
                     "SplashScreen.png",
                     "AppWindowSplash.bmp",
@@ -798,6 +810,6 @@ class IconManager:
                     "Content/LargeLogo.png",
                 ):
                     p = cand_dir / rel
-                    if p.is_file():
+                    if _safe_is_file(p):
                         return p
         return None
