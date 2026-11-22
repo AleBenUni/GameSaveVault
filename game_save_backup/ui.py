@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import os
 import queue
 import threading
@@ -18,6 +19,7 @@ from PIL import Image, ImageDraw, ImageTk
 from .backup_engine import (
     BackupEngine,
     _inspect_local_dir,
+    _paths_overlap,
     analyze_entries,
     estimate_entry_work_seconds,
     format_bytes,
@@ -26,12 +28,21 @@ from .backup_engine import (
 from .config_store import (
     ConfigStore,
     _cross_pc_match_keys,
+    _safe_int,
     build_sync_baseline_entry,
     default_destination_dir,
+    is_any_rotation_active,
     load_manifest_if_exists,
     merge_entries,
 )
-from .discovery import SaveDiscovery, SystemRoots, make_entry_id, normalize_path_key, suggest_default_game_roots
+from .discovery import (
+    SaveDiscovery,
+    SystemRoots,
+    _safe_is_dir,
+    make_entry_id,
+    normalize_path_key,
+    suggest_default_game_roots,
+)
 from .minecraft_utils import (
     clone_local_minecraft_world_for_conflict,
     expand_legacy_minecraft_manifest,
@@ -117,7 +128,7 @@ ALL_FILTER_TAGS: List[str] = [
     "Selezionati",
     "Da sincronizzare",
     "Ufficiali",
-    "Emulatori",
+    "Standalone / SteamEmu",
     "Cartella Gioco",
     "Sistema",
     "Candidati",
@@ -789,7 +800,9 @@ class GameSaveBackupApp(ctk.CTk):
 
         # Floating themed popup dialog state
         self._active_modal_overlay: Optional[ctk.CTkToplevel] = None
+        self._active_modal_cancel_cb: Optional[Callable[[], None]] = None
         self._modal_auto_response: Optional[str] = None
+        self._pending_push_override_ids: Set[str] = set()
 
         self._event_queue: queue.Queue = queue.Queue()
         self._worker_thread: Optional[threading.Thread] = None
@@ -1575,7 +1588,7 @@ class GameSaveBackupApp(ctk.CTk):
         ).pack(anchor="w", padx=16, pady=(12, 2))
         ctk.CTkLabel(
             header,
-            text="Usa questa schermata per includere manualmente giochi, emulatori portatili o cartelle specifiche.",
+            text="Usa questa schermata per includere manualmente giochi standalone, emulatori console o cartelle specifiche.",
             font=ctk.CTkFont(size=12),
             text_color=TEXT_SECONDARY,
         ).pack(anchor="w", padx=16, pady=(0, 12))
@@ -1586,7 +1599,7 @@ class GameSaveBackupApp(ctk.CTk):
 
         self._add_path_var = ctk.StringVar()
         self._add_name_var = ctk.StringVar()
-        self._add_cat_var = ctk.StringVar(value=SourceType.CUSTOM.value)
+        self._add_cat_var = ctk.StringVar(value=SourceType.CUSTOM.display_label())
         self._add_notes_var = ctk.StringVar()
         self._add_last_suggested_name: str = ""
         self._add_suppress_trace: bool = False
@@ -1671,11 +1684,11 @@ class GameSaveBackupApp(ctk.CTk):
             root_window=self,
             variable=self._add_cat_var,
             values=[
-                SourceType.CUSTOM.value,
-                SourceType.OFFICIAL.value,
-                SourceType.EMULATOR.value,
-                SourceType.GAME_DIR.value,
-                SourceType.SYSTEM.value,
+                SourceType.CUSTOM.display_label(),
+                SourceType.OFFICIAL.display_label(),
+                SourceType.EMULATOR.display_label(),
+                SourceType.GAME_DIR.display_label(),
+                SourceType.SYSTEM.display_label(),
             ],
             width=240,
             height=34,
@@ -1731,7 +1744,7 @@ class GameSaveBackupApp(ctk.CTk):
                 entry_id=eid,
                 name=name,
                 source_path=raw_path,
-                source_type=SourceType(self._add_cat_var.get()),
+                source_type=SourceType.from_any(self._add_cat_var.get(), default=SourceType.CUSTOM),
                 root_label="Personalizzato",
                 selected=True,
                 is_custom=True,
@@ -1948,6 +1961,13 @@ class GameSaveBackupApp(ctk.CTk):
             return False, "", "", "Percorso non valido: seleziona una cartella specifica dei salvataggi."
         norm_path = os.path.normpath(raw_stripped)
         folder = Path(norm_path)
+        if not folder.is_absolute():
+            return (
+                False,
+                "",
+                "",
+                "Percorso non valido: inserisci un percorso assoluto completo (es. C:\\... o D:\\...).",
+            )
         if GameSaveBackupApp._is_system_drive_root(folder):
             return (
                 False,
@@ -1955,7 +1975,7 @@ class GameSaveBackupApp(ctk.CTk):
                 "",
                 "Non puoi selezionare la radice dell'unità di sistema Windows: scegli la cartella dei salvataggi.",
             )
-        if not folder.exists() or not folder.is_dir():
+        if not _safe_is_dir(folder):
             return False, "", "", "Percorso non valido: seleziona una cartella esistente."
 
         if backup_dest and str(backup_dest).strip():
@@ -1974,9 +1994,27 @@ class GameSaveBackupApp(ctk.CTk):
 
         if existing_entries:
             norm_key = normalize_path_key(norm_path)
+            try:
+                res_folder_ex: Optional[Path] = folder.resolve()
+            except OSError:
+                res_folder_ex = None
             for existing in existing_entries:
+                if not existing.source_path:
+                    continue
                 if normalize_path_key(existing.source_path) == norm_key:
                     return False, "", "", f"Cartella già presente in lista come '{existing.name}'."
+                if res_folder_ex is not None and not existing.source_path.strip().startswith("%"):
+                    try:
+                        res_ex = Path(os.path.normpath(existing.source_path)).resolve()
+                        if res_folder_ex == res_ex or res_ex in res_folder_ex.parents or res_folder_ex in res_ex.parents:
+                            return (
+                                False,
+                                "",
+                                "",
+                                f"La cartella si sovrappone (padre/figlio) a una voce già in lista: '{existing.name}'.",
+                            )
+                    except OSError:
+                        pass
 
         resolved_name = (name_text or "").strip()
         if not resolved_name:
@@ -2372,6 +2410,11 @@ class GameSaveBackupApp(ctk.CTk):
             icon_char="↺",
         ):
             return
+        if self._is_busy or getattr(self, "_restore_running", False):
+            self._restore_status_lbl.configure(
+                text="Attendi la conclusione dell'operazione già in corso.", text_color="#FBBF24"
+            )
+            return
 
         self._restore_running = True
         self._cancel_event.clear()
@@ -2443,7 +2486,7 @@ class GameSaveBackupApp(ctk.CTk):
             if self._is_busy:
                 return
             chosen = filedialog.askdirectory(title="Seleziona cartella libreria giochi")
-            if not chosen:
+            if not chosen or self._is_busy:
                 return
             norm = os.path.normpath(chosen)
             keys = {normalize_path_key(x) for x in self.config.game_library_roots}
@@ -2515,7 +2558,7 @@ class GameSaveBackupApp(ctk.CTk):
             rf = ctk.CTkFrame(self._libs_scroll, fg_color=BG_CARD, border_width=1, border_color=BORDER_SUBTLE, corner_radius=CTRL_RADIUS)
             rf.grid(row=idx, column=0, sticky="ew", padx=4, pady=3)
             rf.grid_columnconfigure(0, weight=1)
-            exists = Path(lib_path).is_dir()
+            exists = _safe_is_dir(Path(lib_path))
             status_txt = "Esiste" if exists else "Non trovata su questo PC"
             status_col = "#4ADE80" if exists else "#FBBF24"
             ctk.CTkLabel(rf, text=lib_path, anchor="w", text_color=TEXT_PRIMARY, font=ctk.CTkFont(weight="bold")).grid(
@@ -2918,9 +2961,12 @@ class GameSaveBackupApp(ctk.CTk):
                 str(d.get("source_path", "")),
                 game_library_roots=self.config.game_library_roots,
             )
-            exists_here = bool(decoded_path) and Path(decoded_path).exists()
+            try:
+                exists_here = bool(decoded_path) and Path(decoded_path).exists()
+            except OSError:
+                exists_here = False
             raw_cat = str(d.get("source_type") or "Custom")
-            cat_label = raw_cat.split(".")[-1] if "." in raw_cat else raw_cat
+            cat_label = SourceType.from_any(raw_cat, default=SourceType.CUSTOM).display_label()
 
             row_card = ctk.CTkFrame(
                 ign_scroll,
@@ -3030,6 +3076,10 @@ class GameSaveBackupApp(ctk.CTk):
             return
 
         new_dest = os.path.normpath(self._set_dest_var.get().strip() or default_destination_dir())
+        ok_dest, dest_err = self._validate_destination_dir(new_dest)
+        if not ok_dest:
+            self._settings_feedback_lbl.configure(text=dest_err, text_color="#F87171")
+            return
         old_heur = self.config.enable_heuristics
         old_dest = self.config.destination_dir
 
@@ -3074,13 +3124,19 @@ class GameSaveBackupApp(ctk.CTk):
         self._settings_feedback_lbl.configure(text=f"Cache icone svuotata ({removed} file rimossi).", text_color="#38BDF8")
 
     def _export_config(self) -> None:
+        if self._is_busy:
+            self._settings_feedback_lbl.configure(
+                text="Attendi la fine dell'operazione in corso prima di esportare la configurazione.",
+                text_color="#FB923C",
+            )
+            return
         dest = filedialog.asksaveasfilename(
             title="Esporta configurazione",
             defaultextension=".json",
             initialfile="GameSaveVault_config.json",
             filetypes=[("JSON", "*.json")],
         )
-        if not dest:
+        if not dest or self._is_busy:
             return
         self.config_store.export_to(Path(dest), self.config, self.entries)
         self._settings_feedback_lbl.configure(text=f"Configurazione esportata in {dest}", text_color="#4ADE80")
@@ -3093,7 +3149,7 @@ class GameSaveBackupApp(ctk.CTk):
             )
             return
         src = filedialog.askopenfilename(title="Importa configurazione", filetypes=[("JSON", "*.json")])
-        if not src:
+        if not src or self._is_busy:
             return
         try:
             self.config = self.config_store.import_from(Path(src), self.steam_resolver)
@@ -3149,7 +3205,17 @@ class GameSaveBackupApp(ctk.CTk):
     # Discovery, Size Analysis, Async Steam Names & Icons
     # ------------------------------------------------------------------
     def start_scan(self) -> None:
-        if self._is_busy:
+        if self._is_busy or bool(self.__dict__.get("_restore_running", False)):
+            return
+        if self.__dict__.get("_active_modal_overlay") is not None:
+            # Never start a background worker underneath an open modal (prevents concurrent workers)
+            try:
+                self.after(300, self.start_scan)
+            except Exception:
+                pass
+            return
+        cur_worker = self.__dict__.get("_worker_thread")
+        if cur_worker is not None and cur_worker.is_alive():
             return
         self._set_busy(True, "Scansione salvataggi in corso...")
         self.progress_bar.set(0.0)
@@ -3186,10 +3252,11 @@ class GameSaveBackupApp(ctk.CTk):
                 self.steam_resolver = resolver
                 self.icon_manager.steam_resolver = resolver
                 self.icon_manager.game_library_roots = list(scan_libs)
-                discovery = SaveDiscovery(self.roots, resolver)
+                discovery = SaveDiscovery(self.roots, resolver, excluded_roots=[scan_dest_dir])
                 discovered = discovery.discover_all(
                     scan_libs,
                     enable_heuristics=scan_heur,
+                    excluded_roots=[scan_dest_dir],
                 )
                 cur_dir = Path(scan_dest_dir) / "Corrente"
                 current_manifest = load_manifest_if_exists(cur_dir, allow_recovery=True)
@@ -3269,12 +3336,20 @@ class GameSaveBackupApp(ctk.CTk):
             return resp
 
         if self._active_modal_overlay is not None:
-            try:
-                self._active_modal_overlay.grab_release()
-                self._active_modal_overlay.destroy()
-            except Exception:
-                pass
-            self._active_modal_overlay = None
+            prev_cancel = getattr(self, "_active_modal_cancel_cb", None)
+            self._active_modal_cancel_cb = None
+            if callable(prev_cancel):
+                try:
+                    prev_cancel()
+                except Exception:
+                    pass
+            if self._active_modal_overlay is not None:
+                try:
+                    self._active_modal_overlay.grab_release()
+                    self._active_modal_overlay.destroy()
+                except Exception:
+                    pass
+                self._active_modal_overlay = None
 
         default_close_key = next(
             (k for k, *_ in buttons if k in ("cancel", "close", "resume")),
@@ -3453,18 +3528,37 @@ class GameSaveBackupApp(ctk.CTk):
         btn_bar = ctk.CTkFrame(card, fg_color="transparent", corner_radius=0)
         btn_bar.grid(row=next_row, column=0, sticky="ew", padx=18, pady=(8, 16))
 
+        modal_resolved = False
+
         def _choose(key: str) -> None:
-            result_var.set(key)
+            nonlocal modal_resolved
+            if modal_resolved:
+                return
+            modal_resolved = True
             if self._active_modal_overlay is popup:
                 self._active_modal_overlay = None
+                self._active_modal_cancel_cb = None
+            try:
+                result_var.set(key)
+            except Exception:
+                pass
             try:
                 popup.grab_release()
             except Exception:
                 pass
             try:
-                popup.destroy()
+                if popup.winfo_exists():
+                    popup.destroy()
             except Exception:
                 pass
+
+        self._active_modal_cancel_cb = lambda: _choose(default_close_key)
+
+        def _on_popup_destroy(event: tk.Event) -> None:
+            if event.widget is popup and not modal_resolved:
+                _choose(default_close_key)
+
+        popup.bind("<Destroy>", _on_popup_destroy)
 
         if n_btns == 1:
             btn_bar.grid_columnconfigure(0, weight=1)
@@ -3663,8 +3757,15 @@ class GameSaveBackupApp(ctk.CTk):
         except Exception:
             pass
 
-        self.wait_variable(result_var)
-        return result_var.get()
+        try:
+            self.wait_variable(result_var)
+            return result_var.get()
+        except tk.TclError:
+            return default_close_key
+        finally:
+            if self._active_modal_overlay is popup:
+                self._active_modal_overlay = None
+                self._active_modal_cancel_cb = None
 
     def _ask_in_app_confirm(
         self,
@@ -3728,7 +3829,7 @@ class GameSaveBackupApp(ctk.CTk):
             )
         if tag == "Ufficiali":
             return e.source_type == SourceType.OFFICIAL
-        if tag == "Emulatori":
+        if tag in ("Standalone / SteamEmu", "Emulatori"):
             return e.source_type == SourceType.EMULATOR
         if tag == "Cartella Gioco":
             return e.source_type == SourceType.GAME_DIR
@@ -3982,6 +4083,7 @@ class GameSaveBackupApp(ctk.CTk):
                 self._on_cancel_backup_click()
             return
 
+        self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
         selected_local = [e for e in self.entries if e.selected and e.exists]
         archived_only = [e for e in self.entries if e.status == EntryStatus.ARCHIVED_ONLY]
         missing_selected = [e for e in self.entries if e.selected and not e.exists and not e.in_current_backup]
@@ -3993,32 +4095,27 @@ class GameSaveBackupApp(ctk.CTk):
             )
             return
 
+        extra_pulls: List[SaveEntry] = []
+
         # Conflitti reali (entrambi i PC modificati dopo l'ultimo allineamento) -> risolvi prima di sovrascrivere
         conflicts_selected = [e for e in selected_local if e.sync_state == SyncState.CONFLICT]
         if conflicts_selected:
-            extra_pulls, cloned_mc, ok_res = self._resolve_conflicts_modal(conflicts_selected)
-            if not ok_res:
+            c_pulls, _cloned_mc, ok_res = self._resolve_conflicts_modal(conflicts_selected)
+            if not ok_res or self._is_busy:
+                self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                 return
-            if extra_pulls:
-                newer_left = [
-                    e for e in selected_local
-                    if e.sync_state == SyncState.BACKUP_NEWER and e not in extra_pulls
-                ]
-                self._execute_multi_pc_sync(
-                    pull_entries=extra_pulls + newer_left,
-                    run_backup_after=True,
-                )
-                return
+            extra_pulls.extend(c_pulls)
             selected_local = [e for e in self.entries if e.selected and e.exists]
-            if not selected_local and not archived_only and not missing_selected:
+            if not extra_pulls and not selected_local and not archived_only and not missing_selected:
+                self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                 return
 
         # Protezione anti-sovrascrittura multi-PC: se alcuni giochi selezionati hanno un
         # salvataggio PIÙ RECENTE nel backup Corrente (es. fatto da un altro PC), avvisa
-        # prima di sovrascriverlo con i file locali più vecchi.
+        # prima di sovrascriverlo (o scaricarlo) senza chiedere conferma.
         newer_in_backup = [
             e for e in selected_local
-            if e.sync_state == SyncState.BACKUP_NEWER
+            if e.sync_state == SyncState.BACKUP_NEWER and e not in extra_pulls
         ]
         if newer_in_backup:
             detail_lines = [
@@ -4042,21 +4139,21 @@ class GameSaveBackupApp(ctk.CTk):
                 icon_char="⇄",
                 detail_lines=detail_lines,
             )
-            if choice in (None, "cancel"):
+            if choice in (None, "cancel") or self._is_busy:
+                self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                 return
             if choice == "sync_first":
-                self._execute_multi_pc_sync(
-                    pull_entries=newer_in_backup,
-                    run_backup_after=True,
-                )
-                return
-            if choice == "skip_newer":
+                for e in newer_in_backup:
+                    if e not in extra_pulls:
+                        extra_pulls.append(e)
+            elif choice == "skip_newer":
                 for e in newer_in_backup:
                     e.selected = False
                 self._render_rows(preserve_scroll=True)
                 self._update_summary()
                 selected_local = [e for e in self.entries if e.selected and e.exists]
-                if not selected_local and not archived_only and not missing_selected:
+                if not extra_pulls and not selected_local and not archived_only and not missing_selected:
+                    self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                     return
 
         heavy_selected = [
@@ -4087,7 +4184,8 @@ class GameSaveBackupApp(ctk.CTk):
                 icon_char="⚠",
                 detail_lines=detail_lines,
             )
-            if choice == "cancel":
+            if choice in (None, "cancel") or self._is_busy:
+                self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                 self._show_result_banner(
                     "Avvio backup annullato: puoi deselezionare manualmente le cartelle pesanti [>Soglia] o riavviare.",
                     border_color="#64748B",
@@ -4096,19 +4194,47 @@ class GameSaveBackupApp(ctk.CTk):
             if choice == "skip_heavy":
                 for he in heavy_selected:
                     he.selected = False
+                extra_pulls = [e for e in extra_pulls if e not in heavy_selected]
                 self._render_rows(preserve_scroll=True)
                 self._update_summary()
                 selected_local = [e for e in self.entries if e.selected and e.exists]
-                if not selected_local and not archived_only and not missing_selected:
+                if not extra_pulls and not selected_local and not archived_only and not missing_selected:
+                    self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                     self._show_result_banner(
                         "Nessun salvataggio rimasto selezionato dopo aver escluso le cartelle pesanti.",
                         border_color="#FBBF24",
                     )
                     return
 
+        if extra_pulls:
+            self._execute_multi_pc_sync(
+                pull_entries=extra_pulls,
+                run_backup_after=True,
+            )
+            return
+
         self._start_backup_worker()
 
-    def _start_backup_worker(self) -> None:
+    def _start_backup_worker(self, *, allow_when_busy_chain: bool = False) -> None:
+        pending_overrides = self.__dict__.setdefault("_pending_push_override_ids", set())
+        if (
+            bool(self.__dict__.get("_is_backup_running", False))
+            or bool(self.__dict__.get("_is_sync_running", False))
+            or bool(self.__dict__.get("_restore_running", False))
+        ):
+            pending_overrides.clear()
+            return
+        cur_worker = self.__dict__.get("_worker_thread")
+        if cur_worker is not None and cur_worker.is_alive():
+            if allow_when_busy_chain:
+                try:
+                    cur_worker.join(timeout=0.5)
+                except Exception:
+                    pass
+            if cur_worker.is_alive():
+                pending_overrides.clear()
+                return
+
         selected_local = [e for e in self.entries if e.selected and e.exists]
         est_bytes = sum(e.size_bytes or 0 for e in selected_local)
         engine = BackupEngine(
@@ -4132,10 +4258,29 @@ class GameSaveBackupApp(ctk.CTk):
                 icon_char="⚠",
             )
             if not ok:
+                pending_overrides.clear()
                 if self._is_busy:
                     self._restore_backup_button()
                     self._set_busy(False, "Backup non avviato (spazio disco ridotto).")
                 return
+            if (
+                bool(self.__dict__.get("_is_backup_running", False))
+                or bool(self.__dict__.get("_is_sync_running", False))
+                or bool(self.__dict__.get("_restore_running", False))
+            ):
+                pending_overrides.clear()
+                return
+            cur_worker = self.__dict__.get("_worker_thread")
+            if cur_worker is not None and cur_worker.is_alive():
+                pending_overrides.clear()
+                return
+
+        # Apply deferred conflict push overrides only once the backup actually launches
+        if pending_overrides:
+            for e in self.entries:
+                if e.entry_id in pending_overrides and e.sync_state == SyncState.CONFLICT:
+                    e.sync_state = SyncState.LOCAL_NEWER
+            pending_overrides.clear()
 
         self.result_banner.grid_remove()
         self.config_store.save(self.config, self.entries)
@@ -4181,7 +4326,7 @@ class GameSaveBackupApp(ctk.CTk):
             text_color=("#1D4ED8", "#93C5FD"),
         )
 
-        entries_snapshot = list(self.entries)
+        entries_snapshot = [dataclasses.replace(e, warnings=list(e.warnings)) for e in self.entries]
         backup_comp_mode = self.config.compression_mode
         backup_dest_dir = self.config.destination_dir
         backup_lib_roots = list(self.config.game_library_roots)
@@ -4297,13 +4442,24 @@ class GameSaveBackupApp(ctk.CTk):
             accent_color="#EF4444",
             icon_char="⏹",
         )
+        # Re-verify worker state: the background task may have completed or transitioned while the modal was open
+        if not (self._is_backup_running or self._is_sync_running):
+            self._is_paused = False
+            self._pause_event.clear()
+            return
+        cur_is_sync = self._is_sync_running
+        cur_abort_lbl = (
+            "Interruzione sincronizzazione in corso..."
+            if cur_is_sync
+            else "Interruzione in corso: pulizia cartella temporanea (_InCorso)..."
+        )
         if choice == "cancel_now":
             self._cancel_event.set()
             self._pause_event.clear()
             self._is_paused = False
             self.pause_btn.configure(state="disabled")
             self.cancel_btn.configure(text="Interruzione...", state="disabled")
-            self.progress_label.configure(text=abort_lbl)
+            self.progress_label.configure(text=cur_abort_lbl)
             self.eta_pill.configure(
                 text="⏹ Interruzione sicura...",
                 fg_color=("#FEE2E2", "#450A0A"),
@@ -4321,11 +4477,11 @@ class GameSaveBackupApp(ctk.CTk):
                 hover_color="#D97706",
             )
             self.progress_label.configure(
-                text="Sincronizzazione in corso..." if is_sync else "Backup in corso..."
+                text="Sincronizzazione in corso..." if cur_is_sync else "Backup in corso..."
             )
         else:
             self.progress_label.configure(
-                text=f"⏸ {'Sincronizzazione' if is_sync else 'Backup'} in pausa — premi 'Riprendi ▶' per continuare dal punto esatto"
+                text=f"⏸ {'Sincronizzazione' if cur_is_sync else 'Backup'} in pausa — premi 'Riprendi ▶' per continuare dal punto esatto"
             )
             self.eta_pill.configure(
                 text="⏸ IN PAUSA (nessun file perso)",
@@ -4899,7 +5055,11 @@ class GameSaveBackupApp(ctk.CTk):
                                     )
                                     if e.entry_id in pulled_ids or (e_norm and e_norm in pulled_targets):
                                         e.sync_state = SyncState.IN_SYNC
-                                self._start_backup_worker()
+                                if self.__dict__.get("_active_modal_overlay") is not None or self._cancel_event.is_set():
+                                    self._restore_backup_button()
+                                    self._set_busy(False, "Sincronizzazione completata — avvio backup rimandato.")
+                                else:
+                                    self._start_backup_worker(allow_when_busy_chain=True)
                             else:
                                 self._restore_backup_button()
                                 self._set_busy(False, "Sincronizzazione da backup completata.")
@@ -5021,7 +5181,8 @@ class GameSaveBackupApp(ctk.CTk):
                 )
             except Exception:
                 pass
-            if self._is_busy:
+            cur_worker = self.__dict__.get("_worker_thread")
+            if self._is_busy and (cur_worker is None or not cur_worker.is_alive()):
                 try:
                     self._is_backup_running = False
                     self._is_sync_running = False
@@ -5045,18 +5206,36 @@ class GameSaveBackupApp(ctk.CTk):
         self._pause_event.clear()
         self._set_busy(False, "Operazione completata.")
         self._restore_backup_button()
-        if not report.cancelled and report.duration_seconds > 0.3 and self._run_estimated_total_sec > 0.3:
+        if not report.cancelled and report.rotated and report.duration_seconds > 0.3 and self._run_estimated_total_sec > 0.3:
             ratio = report.duration_seconds / self._run_estimated_total_sec
             prev_factor = float(getattr(self, "_calibrated_speed_factor", 1.0))
             self._calibrated_speed_factor = max(0.45, min(2.2, (0.6 * ratio) + (0.4 * prev_factor)))
         self._run_start_ts = 0.0
         self._smoothed_rem_sec = None
 
+        # Reconcile any cross-PC adopted entry_ids cleanly on the main thread
+        results_by_id = {r.entry_id: r for r in report.results}
+        results_by_src = {
+            normalize_path_key(r.source_path): r
+            for r in report.results
+            if r.source_path
+        }
+        if report.rotated and not report.cancelled:
+            for entry in self.entries:
+                if entry.entry_id not in results_by_id and entry.source_path:
+                    matched_res = results_by_src.get(normalize_path_key(entry.source_path))
+                    if matched_res is not None and matched_res.entry_id:
+                        entry.entry_id = matched_res.entry_id
+
         current_manifest = load_manifest_if_exists(Path(self.config.destination_dir) / "Corrente")
         self._entries_by_id = {e.entry_id: e for e in self.entries}
-        results_by_id = {r.entry_id: r for r in report.results}
         if current_manifest and report.rotated and not report.cancelled:
-            by_id = {str(i.get("entry_id", "")): i for i in current_manifest.get("entries", [])}
+            raw_m_entries = current_manifest.get("entries")
+            by_id = {
+                str(i.get("entry_id", "")): i
+                for i in (raw_m_entries if isinstance(raw_m_entries, list) else [])
+                if isinstance(i, dict)
+            }
             ts = str(current_manifest.get("timestamp", ""))
             cur_pc = str(current_manifest.get("machine_id", "") or get_machine_id())
             for entry in self.entries:
@@ -5065,9 +5244,9 @@ class GameSaveBackupApp(ctk.CTk):
                     entry.in_current_backup = True
                     entry.archived_zip_subpath = None
                     entry.legacy_parent_entry_id = None
-                    entry.backup_file_count = int(m.get("verified_count", 0))
-                    entry.backup_uncompressed_bytes = int(m.get("uncompressed_bytes", 0))
-                    entry.backup_compressed_bytes = int(m.get("compressed_bytes", 0))
+                    entry.backup_file_count = _safe_int(m.get("verified_count"), 0, min_v=0)
+                    entry.backup_uncompressed_bytes = _safe_int(m.get("uncompressed_bytes"), 0, min_v=0)
+                    entry.backup_compressed_bytes = _safe_int(m.get("compressed_bytes"), 0, min_v=0)
                     entry.last_backup_timestamp = str(m.get("updated_at") or ts)
                     entry.backup_machine_id = str(m.get("machine_id") or cur_pc)
                     res_item = results_by_id.get(entry.entry_id)
@@ -5079,9 +5258,9 @@ class GameSaveBackupApp(ctk.CTk):
                         and res_item.status in (EntryStatus.OK, EntryStatus.UNCHANGED)
                     ):
                         entry.sync_state = SyncState.IN_SYNC
-                        mt_ns = int(m.get("latest_mtime_ns", 0) or entry.local_latest_mtime_ns or 0)
-                        fcnt = int(m.get("file_count", 0) or entry.file_count or 0)
-                        ubytes = int(m.get("uncompressed_bytes", 0) or entry.size_bytes or 0)
+                        mt_ns = _safe_int(m.get("latest_mtime_ns"), 0, min_v=0) or (entry.local_latest_mtime_ns or 0)
+                        fcnt = _safe_int(m.get("file_count"), 0, min_v=0) or (entry.file_count or 0)
+                        ubytes = _safe_int(m.get("uncompressed_bytes"), 0, min_v=0) or (entry.size_bytes or 0)
                         entry.local_latest_mtime_ns = mt_ns if mt_ns > 0 else entry.local_latest_mtime_ns
                         entry.size_bytes = ubytes
                         entry.file_count = fcnt
@@ -5089,6 +5268,26 @@ class GameSaveBackupApp(ctk.CTk):
                             m, mt_ns, fcnt, ubytes
                         )
             self.config_store.save(self.config, self.entries)
+        elif report.cancelled or not report.rotated:
+            # Reset transient per-row states so rows never stay stuck on RUNNING / OK when Corrente was not updated
+            transient_states = (
+                EntryStatus.RUNNING,
+                EntryStatus.VERIFYING,
+                EntryStatus.OK,
+                EntryStatus.UNCHANGED,
+                EntryStatus.PRESERVED,
+            )
+            for entry in self.entries:
+                if entry.status in transient_states:
+                    if not entry.exists and entry.in_current_backup:
+                        entry.status = EntryStatus.ARCHIVED_ONLY
+                        entry.status_detail = f"Solo in backup ({entry.backup_file_count or 0} file)"
+                    elif entry.is_candidate and not entry.selected:
+                        entry.status = EntryStatus.CANDIDATE
+                        entry.status_detail = ""
+                    else:
+                        entry.status = EntryStatus.READY
+                        entry.status_detail = ""
 
         self._render_rows(preserve_scroll=True)
         self._update_summary()
@@ -5100,20 +5299,53 @@ class GameSaveBackupApp(ctk.CTk):
             )
             self.progress_bar.set(0.0)
             self.percent_label.configure(text="Interrotto")
+            self.eta_pill.configure(
+                text="⏹ Backup interrotto",
+                fg_color=("#FEF3C7", "#451A03"),
+                text_color=("#B45309", "#FCD34D"),
+            )
             self._show_result_banner(
                 "Backup interrotto in sicurezza: la cartella temporanea (_InCorso) è stata rimossa e i backup salvati (Corrente e Precedente) sono rimasti intatti.",
                 border_color="#FBBF24",
             )
             return
 
+        dur_str = self._format_duration_human(report.duration_seconds)
+        if not report.rotated or report.global_errors:
+            self.progress_bar.set(0.0)
+            self.percent_label.configure(text="Errore")
+            self.eta_pill.configure(
+                text=f"⚠ Rotazione fallita ({dur_str})",
+                fg_color=("#FEE2E2", "#450A0A"),
+                text_color=("#DC2626", "#FCA5A5"),
+            )
+            err_preview = report.global_errors[0] if report.global_errors else "Rotazione Corrente non completata."
+            banner_txt = f"⚠ Backup non applicato in Corrente: {err_preview}"
+            self.progress_label.configure(text=banner_txt)
+            self._emit_log("ERROR", banner_txt)
+            self._show_result_banner(banner_txt, border_color="#EF4444")
+            return
+
         self.progress_bar.set(1.0)
         self.percent_label.configure(text="100%")
-        dur_str = self._format_duration_human(report.duration_seconds)
-        self.eta_pill.configure(
-            text=f"✓ Completato in {dur_str} ({report.duration_seconds:.1f}s)",
-            fg_color=("#DCFCE7", "#064E3B"),
-            text_color=("#15803D", "#6EE7B7"),
-        )
+        if report.error_count > 0:
+            self.eta_pill.configure(
+                text=f"⚠ Completato con {report.error_count} errori ({dur_str})",
+                fg_color=("#FEE2E2", "#450A0A"),
+                text_color=("#DC2626", "#FCA5A5"),
+            )
+        elif report.warning_count > 0:
+            self.eta_pill.configure(
+                text=f"⚠ Completato con {report.warning_count} avvisi ({dur_str})",
+                fg_color=("#FEF3C7", "#422006"),
+                text_color=("#D97706", "#FDE047"),
+            )
+        else:
+            self.eta_pill.configure(
+                text=f"✓ Completato in {dur_str} ({report.duration_seconds:.1f}s)",
+                fg_color=("#DCFCE7", "#064E3B"),
+                text_color=("#15803D", "#6EE7B7"),
+            )
         banner_txt = (
             f"Backup & verifica completati in {report.duration_seconds:.1f}s — "
             f"{report.ok_count} nuovi/aggiornati • {report.unchanged_count} invariati/conservati • "
@@ -5619,7 +5851,7 @@ class GameSaveBackupApp(ctk.CTk):
                 }
             )
 
-        subtitle = f"{group.primary_source_type.value}  •  {len(group.entries)} percorsi raggruppati"
+        subtitle = f"{group.primary_source_type.display_label()}  •  {len(group.entries)} percorsi raggruppati"
         fitted_sub, _ = self._fit_text_to_px(subtitle, self._path_font, name_max_w)
         sub_id = canvas.create_text(
             name_x,
@@ -5862,7 +6094,9 @@ class GameSaveBackupApp(ctk.CTk):
             )
 
         tag_text = "Solo in Backup" if entry.status == EntryStatus.ARCHIVED_ONLY else (
-            f"{entry.source_type.value}  •  {entry.root_label}" if not is_child else f"{entry.source_type.value}  •  voce espansa"
+            f"{entry.source_type.display_label()}  •  {entry.root_label}"
+            if not is_child
+            else f"{entry.source_type.display_label()}  •  voce espansa"
         )
         sub_fg = "#38BDF8" if entry.status == EntryStatus.ARCHIVED_ONLY else (
             "#FBBF24" if entry.is_candidate else "#94A3B8"
@@ -6126,7 +6360,7 @@ class GameSaveBackupApp(ctk.CTk):
 
         title_x = card_x + 14
         title_max_w = max(120, info_x0 - title_x - 12)
-        raw_title = f"Dettagli — {entry.name} ({entry.source_type.value} • {entry.root_label})"
+        raw_title = f"Dettagli — {entry.name} ({entry.source_type.display_label()} • {entry.root_label})"
         fitted_title, _ = self._fit_text_to_px(raw_title, self._name_font, title_max_w)
         canvas.create_text(
             title_x,
@@ -6340,6 +6574,8 @@ class GameSaveBackupApp(ctk.CTk):
         self._on_toggle_entry(entry_id, not entry.selected)
 
     def _on_toggle_entry(self, entry_id: str, selected: bool) -> None:
+        if self._is_busy:
+            return
         is_dark = self._is_dark_mode()
         entry = self._entries_by_id.get(entry_id)
         if entry is None:
@@ -6547,26 +6783,58 @@ class GameSaveBackupApp(ctk.CTk):
         self.result_banner_lbl.configure(text=text)
         self.result_banner.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
 
+    def _validate_destination_dir(self, raw_dest: str) -> Tuple[bool, str]:
+        cleaned = (raw_dest or "").strip()
+        if not cleaned:
+            return False, "Seleziona una cartella di destinazione valida."
+        p = Path(os.path.normpath(cleaned))
+        if not p.is_absolute():
+            return False, "La cartella di destinazione deve essere un percorso assoluto completo."
+        if self._is_system_drive_root(p):
+            return False, "Non puoi usare la radice dell'unità di sistema come cartella backup."
+        for e in self.entries:
+            if e.exists and e.source_path and _paths_overlap(p, Path(e.source_path)):
+                return (
+                    False,
+                    f"La cartella backup si sovrappone ai salvataggi di '{e.name}' (rischio backup ricorsivo).",
+                )
+        return True, ""
+
     def _choose_destination(self) -> None:
         if self._is_busy:
             return
         chosen = filedialog.askdirectory(title="Seleziona cartella backup", initialdir=self.config.destination_dir)
-        if chosen:
-            self.config.destination_dir = os.path.normpath(chosen)
-            self.dest_var.set(self.config.destination_dir)
-            self.config_store.save(self.config, self.entries)
-            self._refresh_sidebar_backup_status()
-            self.start_scan()
+        if not chosen or self._is_busy:
+            return
+        norm_dest = os.path.normpath(chosen)
+        ok_dest, dest_err = self._validate_destination_dir(norm_dest)
+        if not ok_dest:
+            self._show_result_banner(f"⚠ {dest_err}", border_color="#EF4444")
+            return
+        self.config.destination_dir = norm_dest
+        self.dest_var.set(self.config.destination_dir)
+        self.config_store.save(self.config, self.entries)
+        self._refresh_sidebar_backup_status()
+        self.start_scan()
 
     def _open_destination_folder(self) -> None:
         p = Path(self.config.destination_dir)
-        p.mkdir(parents=True, exist_ok=True)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._show_result_banner(f"Impossibile aprire o creare la cartella di destinazione: {exc}", border_color="#EF4444")
+            return
         self._open_path_in_explorer(str(p))
 
     @staticmethod
     def _open_path_in_explorer(path_str: str) -> None:
-        if path_str and Path(path_str).exists():
-            os.startfile(path_str)  # type: ignore[attr-defined]
+        if not path_str:
+            return
+        try:
+            if Path(path_str).exists():
+                os.startfile(path_str)  # type: ignore[attr-defined]
+        except OSError:
+            pass
 
     def _set_busy(self, busy: bool, status_text: str) -> None:
         self._is_busy = busy
@@ -6618,7 +6886,7 @@ class GameSaveBackupApp(ctk.CTk):
             if not m or not entry.source_path:
                 continue
             src_p = Path(entry.source_path)
-            if not src_p.is_dir():
+            if not _safe_is_dir(src_p):
                 continue
             if inspect_disk:
                 tot_b, fcnt, latest_mt, _, _ = _inspect_local_dir(src_p)
@@ -6649,7 +6917,7 @@ class GameSaveBackupApp(ctk.CTk):
             if not e.source_path or not is_minecraft_world_path(e.source_path):
                 continue
             src_dir = Path(e.source_path)
-            if not src_dir.is_dir():
+            if not _safe_is_dir(src_dir):
                 continue
             try:
                 clone_dir = clone_local_minecraft_world_for_conflict(src_dir, pc_id)
@@ -6757,11 +7025,13 @@ class GameSaveBackupApp(ctk.CTk):
         )
         if choice in (None, "cancel"):
             return [], False, False
-        if choice == "clone_mc_and_pull":
-            cloned, failed_clone_ids = self._clone_conflicted_minecraft_worlds(conflicts)
-            safe_pulls = [c for c in conflicts if c.entry_id not in failed_clone_ids]
+        if choice == "clone_mc_and_pull" and has_mc:
+            mc_conflicts = [c for c in conflicts if c.source_path and is_minecraft_world_path(c.source_path)]
+            non_mc_conflicts = [c for c in conflicts if c not in mc_conflicts]
+            cloned, failed_clone_ids = self._clone_conflicted_minecraft_worlds(mc_conflicts)
+            safe_mc_pulls = [c for c in mc_conflicts if c.entry_id not in failed_clone_ids]
             if failed_clone_ids:
-                for c in conflicts:
+                for c in mc_conflicts:
                     if c.entry_id in failed_clone_ids:
                         c.selected = False
                 self._show_result_banner(
@@ -6770,15 +7040,27 @@ class GameSaveBackupApp(ctk.CTk):
                 )
             self._render_rows(preserve_scroll=True)
             self._update_summary()
-            if not safe_pulls:
+
+            non_mc_pulls: List[SaveEntry] = []
+            non_mc_ok = True
+            if non_mc_conflicts:
+                # Never silently overwrite non-Minecraft conflicts when the user chose to duplicate Minecraft worlds:
+                # explicitly ask how to resolve the remaining non-Minecraft conflicts.
+                non_mc_pulls, _, non_mc_ok = self._resolve_conflicts_modal(non_mc_conflicts)
+                if not non_mc_ok:
+                    return [], False, False
+
+            combined_pulls = safe_mc_pulls + non_mc_pulls
+            if not combined_pulls and not non_mc_conflicts:
                 return [], False, False
-            return safe_pulls, cloned > 0, True
+            return combined_pulls, cloned > 0, True
         if choice == "pull_overwrite":
             return list(conflicts), False, True
         if choice == "push_overwrite":
             changed_sel = False
+            pending_ids = self.__dict__.setdefault("_pending_push_override_ids", set())
             for c in conflicts:
-                c.sync_state = SyncState.LOCAL_NEWER
+                pending_ids.add(c.entry_id)
                 if not c.selected:
                     c.selected = True
                     changed_sel = True
@@ -6911,14 +7193,16 @@ class GameSaveBackupApp(ctk.CTk):
             icon_char="⚠" if conflicts else "⇄",
             detail_lines=detail_lines or None,
         )
-        if choice in (None, "close"):
+        if choice in (None, "close") or self._is_busy:
             return
 
+        self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
         extra_pulls: List[SaveEntry] = []
         force_backup_after = False
         if conflicts and choice in ("resolve_conflicts", "sync_both"):
             extra_pulls, cloned_mc, ok_res = self._resolve_conflicts_modal(conflicts)
-            if not ok_res:
+            if not ok_res or self._is_busy:
+                self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
                 return
             force_backup_after = cloned_mc
 
@@ -6945,6 +7229,11 @@ class GameSaveBackupApp(ctk.CTk):
         pull_entries: List[SaveEntry],
         run_backup_after: bool = False,
     ) -> None:
+        if self._is_busy or bool(self.__dict__.get("_restore_running", False)):
+            return
+        cur_worker = self.__dict__.get("_worker_thread")
+        if cur_worker is not None and cur_worker.is_alive():
+            return
         if not pull_entries:
             if run_backup_after:
                 self._start_backup_worker()
@@ -7052,7 +7341,8 @@ class GameSaveBackupApp(ctk.CTk):
                 text_color=TEXT_MUTED,
             )
         else:
-            cnt = len(manifest.get("entries", []))
+            raw_m_entries = manifest.get("entries")
+            cnt = len(raw_m_entries) if isinstance(raw_m_entries, list) else 0
             ts = str(manifest.get("timestamp", ""))
             ts_short = ts.split(" ")[0] if " " in ts else ts
             m_pc = str(manifest.get("machine_id", "")).strip()
@@ -7282,12 +7572,36 @@ class GameSaveBackupApp(ctk.CTk):
             ):
                 return
 
+        # Resolve any active in-app modal so no nested wait_variable blocks process exit
+        cancel_modal_cb = getattr(self, "_active_modal_cancel_cb", None)
+        if callable(cancel_modal_cb):
+            try:
+                cancel_modal_cb()
+            except Exception:
+                pass
+
         self._cancel_event.set()
         self._pause_event.clear()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             try:
-                self._worker_thread.join(timeout=1.2)
+                # Wait cleanly for an active snapshot rotation (up to 10s hard cap) so Corrente is never torn mid-rename
+                now_ts = time.monotonic()
+                soft_deadline = now_ts + (6.0 if is_any_rotation_active() else 2.0)
+                hard_cap = now_ts + 10.0
+                while self._worker_thread.is_alive():
+                    cur_ts = time.monotonic()
+                    if cur_ts >= hard_cap:
+                        break
+                    if cur_ts >= soft_deadline:
+                        if is_any_rotation_active():
+                            soft_deadline = min(hard_cap, cur_ts + 1.0)
+                        else:
+                            break
+                    self._worker_thread.join(timeout=min(0.25, max(0.05, soft_deadline - cur_ts)))
             except Exception:
                 pass
-        self.config_store.save(self.config, self.entries)
+        try:
+            self.config_store.save(self.config, self.entries)
+        except Exception:
+            pass
         self.destroy()

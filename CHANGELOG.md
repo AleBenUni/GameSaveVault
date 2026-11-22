@@ -4,6 +4,35 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.7.3] - 2026-11-22
+
+### Hardening Completo Post-Audit (27 bug risolti: `C1–C6`, `A1–A12`, `M1–M7`, `B1–B2`) & Etichette UI
+- **Protezione Lock OneDrive / Antivirus & Configurazione (`config_store.py`, `backup_engine.py`, `restore_engine.py`)**:
+  - Introdotte letture con retry/backoff (`_read_text_with_retry`) e `load_manifest_status` che distingue nettamente *"file assente"* da *"file presente ma illeggibile/corrotto"*: `run_backup` e `import_legacy_zip_subfolder_to_current` abortiscono subito senza mai espellere i salvataggi degli altri PC da `Corrente`.
+  - `ConfigStore.load` imposta lo stato degradato `load_failed` impedendo a `save()` di sovrascrivere un `config.json` temporaneamente bloccato (creando `.corrupt.<ts>.bak` solo su `JSONDecodeError`); `import_from` valida lo schema GameSaveVault e salva `.before_import.<ts>.bak`.
+  - `ConfigStore.save` non auto-persiste più nuove voci `ARCHIVED_ONLY` non personalizzate/non ignorate e `merge_entries` Passo 2 non resuscita più voci non-custom rimosse da `Corrente` come errori `MISSING` permanenti.
+- **Verifica SHA-256 Ripristino, Zip-Slip & Sicurezza Archivi (`restore_engine.py`, `backup_engine.py`, `models.py`)**:
+  - Normalizzazione `rel_path` (`\` -> `/` + `posixpath.normpath`), guardia zip-slip stretta (`dest_file == resolved_target or ...` blocca anche il membro `"."`), blocco membri duplicati o inattesi e verifica di uguaglianza esatta su insieme `verified_names == set(expected_map)` prima di dichiarare `success=True` o eseguire il pruning.
+  - Cattura completa di tutti gli errori di stream ZIP corrotti (`ZIP_READ_ERRORS`: `zlib.error`, `lzma.LZMAError`, `EOFError`), validazione anti-traversal `safe_snapshot_zip_path`, scrittura atomica di `manifest.json` **prima** di `unlink()` in `remove_entry_from_current_backup` (con blocco cross-account sul fallback fuzzy) e verifica `tmp_zip` **prima** di `os.replace` in `import_legacy_zip_subfolder_to_current`.
+  - Gestione file `FILE_ATTRIBUTE_READONLY` (in sostituzione, pruning e `_rmtree_resilient`), clamp sicuro dei timestamp NTFS (`1980..2107` valido in tutti i fusi orari), disambiguazione collisioni in `custom_target_root` (`_{eid[:6]}`) e propagazione dei `warnings` sugli archivi parziali preservati.
+- **Minecraft Bedrock Legacy, Multi-Account & Rotazione Snapshot (`minecraft_utils.py`, `path_utils.py`, `config_store.py`, `backup_engine.py`)**:
+  - `_bucket_legacy_member` non emette più `<xuid>/games` (evitando overlap di prefisso su `com.mojang`); `child_eid` calcolato su `canonical_portable_path` (stabile tra PC diversi e privo di collisioni multi-XUID).
+  - `remap_steam_userdata_path` esclude `userdata\0` in favore di account Steam reali su tutti i `userdata_dirs`; `merge_entries` aggiorna `seen_local_paths` in Passo 2/3 con mappe chiavi multi-valore; `sync_pull_entries_from_current` decodifica i path `%TOKEN%` e traccia `claimed_fuzzy_ids`.
+  - `recover_interrupted_rotation_if_needed` usa retry, gestisce `_OldCurrent_Tmp` orfano shiftando `Precedente_k` (o parcheggiandolo in `Precedente_Recovered_*`) e `run_backup` rifiuta di eliminare un `_InCorso` valido se `Corrente` è assente.
+  - `_determine_entry_sync_state` dà priorità ai file con `mtime` modificato nel budget hash 96 MB e non restituisce mai `IN_SYNC` su `OSError`; `EntryStatus.WARNING` + `on_entry_status` quando tutti i file locali sono illeggibili (sia in hashing che in compressione) e pulizia `repack_zip` in `finally`.
+- **Discovery, OneDrive Known Folder Move, Giunzioni NTFS & Anti-Ricorsione (`discovery.py`, `path_utils.py`, `grouping.py`, `icon_manager.py`)**:
+  - Esclusione completa di `destination_dir` (`"gamesavesbackup"` + `excluded_roots` in `SaveDiscovery`, guardia `_paths_overlap` in `BackupEngine.run_backup` e validazione in UI) eliminando ogni rischio di auto-backup ricorsivo.
+  - Filtro `is_reparse_or_link` esteso a tutti i loop di enumerazione directory + deduplicazione `realpath` contro giunzioni NTFS.
+  - Rilevamento automatico di `Documents` reindirizzato su OneDrive KFM via `SHGetKnownFolderPath` (isolato quando `USERPROFILE` è personalizzato) con doppia scansione deduplicata; supporto radici disco `D:\` e librerie annidate longest-prefix-first in `extract_game_dir_relative_tail`; fix fallback `local_save.txt` vuoto, raggruppamento `(GSE Saves)` e `try/except OSError` in `IconManager` e Citra.
+- **Interfaccia, Modali, Concorrenza & Flussi Multi-PC (`ui.py`, `models.py`)**:
+  - Risolto il deadlock `wait_variable` tramite `_active_modal_cancel_cb`, binding `<Destroy>`, chiusura pulita in `_on_close` e guardia `_poll_events`.
+  - Re-check `_is_busy`/`_worker_thread` dopo modali e `filedialog`, `start_scan` deferito con modale aperto, `dataclasses.replace` nello snapshot verso il backup worker con riconciliazione `entry_id` sul main thread, `_poll_events` non sblocca `_is_busy` se il worker è vivo, `_on_close` attende rotazioni attive (`is_any_rotation_active()`).
+  - Reset righe/pillola rossa su errore rotazione o annullamento, verifica `heavy_selected` e conferma `BACKUP_NEWER` prima di `sync_first`, gestione esplicita separata per conflitti misti non-Minecraft in `clone_mc_and_pull`, override `push_overwrite` differito all'avvio effettivo del backup, validazione percorsi assoluti e overlap padre/figlio in *Aggiungi cartella*.
+  - Rinomina etichette UI da `"Emulatore"` / `"Emulatori"` a **`"Standalone / SteamEmu"`** (mantenendo piena retrocompatibilità con manifest e config esistenti).
+  - Suite di test estesa a **53/53 test** automatici.
+
+---
+
 ## [1.7.2] - 2026-11-22
 
 ### Fix Edge-Case Multi-Account & Cleanup Atomico (`D1–D2`)
