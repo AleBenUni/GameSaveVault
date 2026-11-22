@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import hashlib
 import json
+import lzma
 import os
+import posixpath
 import re
 import shutil
+import stat
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -18,10 +23,13 @@ from .config_store import (
     _attach_manifest_metadata,
     _cross_pc_match_keys,
     _exact_match_keys,
+    _is_valid_manifest_file,
+    _safe_int,
     build_sync_baseline_entry,
     compute_manifest_files_signature,
     has_distinct_local_account_conflict,
     load_manifest_if_exists,
+    load_manifest_status,
     mark_rotation_active,
     recover_interrupted_rotation_if_needed,
     unmark_rotation_active,
@@ -48,6 +56,89 @@ CURRENT_DIR_NAME = "Corrente"
 PREV_1_DIR_NAME = "Precedente_1"
 PREV_2_DIR_NAME = "Precedente_2"
 STAGING_DIR_NAME = "_InCorso"
+
+ZIP_READ_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    zlib.error,
+    lzma.LZMAError,
+    EOFError,
+    OSError,
+    RuntimeError,
+)
+
+_ZIP_MIN_MTIME = 315619200.0   # 1980-01-02 00:00:00 UTC (safe across all UTC-12..+14 timezones)
+_ZIP_MAX_MTIME = 4354732800.0  # 2107-12-31 00:00:00 UTC (safe across all UTC-12..+14 timezones)
+
+_EXPLICIT_STEAM_ACC_RE = re.compile(r"(?:^%STEAM_USERDATA%\\|\\userdata\\)(\d+)(?:\\.+)?$", re.IGNORECASE)
+_EXPLICIT_BEDROCK_XUID_RE = re.compile(
+    r"\\(?:2?minecraft bedrock)\\users\\(\d+)\\games\\com\.mojang\\",
+    re.IGNORECASE,
+)
+
+
+def safe_snapshot_zip_path(snapshot_dir: Path, zip_rel: str) -> Optional[Path]:
+    """Resolve a manifest zip_rel_path safely inside snapshot_dir, rejecting path traversal or absolute paths."""
+    if not zip_rel or not isinstance(zip_rel, str):
+        return None
+    cleaned = zip_rel.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ":" in cleaned:
+        return None
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    try:
+        base = snapshot_dir.resolve()
+        candidate = (base / norm).resolve()
+        if candidate == base or base not in candidate.parents:
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
+def _safe_zip_datetime(mtime: float) -> Tuple[int, int, int, int, int, int]:
+    """Convert a filesystem mtime into a valid ZIP DOS date_time tuple within 1980..2107."""
+    try:
+        clamped = max(_ZIP_MIN_MTIME, min(_ZIP_MAX_MTIME, float(mtime)))
+        lt = time.localtime(clamped)
+        dt = (lt[0], lt[1], lt[2], lt[3], lt[4], lt[5])
+        if 1980 <= dt[0] <= 2107:
+            return dt
+    except (OSError, ValueError, OverflowError, TypeError):
+        pass
+    return (1980, 1, 1, 0, 0, 0)
+
+
+def _paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
+    """Return True if path_a and path_b are equal or one is an ancestor/descendant of the other."""
+    try:
+        a_norm = os.path.normcase(os.path.normpath(str(path_a))).rstrip("\\/")
+        b_norm = os.path.normcase(os.path.normpath(str(path_b))).rstrip("\\/")
+        if a_norm == b_norm or a_norm.startswith(b_norm + os.sep) or b_norm.startswith(a_norm + os.sep):
+            return True
+        a_real = os.path.normcase(os.path.realpath(str(path_a))).rstrip("\\/")
+        b_real = os.path.normcase(os.path.realpath(str(path_b))).rstrip("\\/")
+        return a_real == b_real or a_real.startswith(b_real + os.sep) or b_real.startswith(a_real + os.sep)
+    except OSError:
+        return False
+
+
+def _has_explicit_account_mismatch(path_a: str, path_b: str) -> bool:
+    """Return True if both paths embed an explicit Steam account ID or Bedrock XUID and they differ."""
+    if not path_a or not path_b:
+        return False
+    na = path_a.strip().replace("/", "\\")
+    nb = path_b.strip().replace("/", "\\")
+    ma_s = _EXPLICIT_STEAM_ACC_RE.search(na)
+    mb_s = _EXPLICIT_STEAM_ACC_RE.search(nb)
+    if ma_s and mb_s and ma_s.group(1) != mb_s.group(1):
+        return True
+    ma_b = _EXPLICIT_BEDROCK_XUID_RE.search(na)
+    mb_b = _EXPLICIT_BEDROCK_XUID_RE.search(nb)
+    if ma_b and mb_b and ma_b.group(1) != mb_b.group(1):
+        return True
+    return False
 
 
 def format_bytes(num_bytes: Optional[int]) -> str:
@@ -218,9 +309,9 @@ def _determine_entry_sync_state(
         return SyncState.LOCAL_ONLY
 
     prev_files = mitem.get("files")
-    backup_mtime_ns = int(mitem.get("latest_mtime_ns", 0) or 0)
+    backup_mtime_ns = _safe_int(mitem.get("latest_mtime_ns"), 0, min_v=0)
     if isinstance(prev_files, list) and prev_files and backup_mtime_ns <= 0:
-        backup_mtime_ns = max((int(f.get("mtime_ns", 0) or 0) for f in prev_files if isinstance(f, dict)), default=0)
+        backup_mtime_ns = max((_safe_int(f.get("mtime_ns"), 0, min_v=0) for f in prev_files if isinstance(f, dict)), default=0)
 
     if not isinstance(prev_files, list):
         return SyncState.IN_SYNC
@@ -233,26 +324,31 @@ def _determine_entry_sync_state(
     prev_map: Dict[str, Tuple[int, int, str]] = {}
     for f in prev_files:
         if isinstance(f, dict) and "rel_path" in f:
-            prev_map[str(f["rel_path"])] = (
-                int(f.get("size", 0) or 0),
-                int(f.get("mtime_ns", 0) or 0),
+            rel_k = str(f["rel_path"]).replace("\\", "/")
+            prev_map[rel_k] = (
+                _safe_int(f.get("size"), 0, min_v=0),
+                _safe_int(f.get("mtime_ns"), 0, min_v=0),
                 str(f.get("sha256", "") or ""),
             )
 
-    needs_hash_check: List[Tuple[Path, str, int, int]] = []
+    needs_hash_check: List[Tuple[Path, str, int, int, int]] = []
     for rel, sz, mt_ns, fpath in local_files:
-        old = prev_map.get(rel)
+        old = prev_map.get(rel.replace("\\", "/"))
         if old is None or old[0] != sz:
             if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
                 return SyncState.BACKUP_NEWER
             return SyncState.LOCAL_NEWER
-        # If mtime differs by more than 1ms, or file is small (< 8 MB), verify SHA-256 to be 100% certain
+        # If mtime differs by more than 1ms, or file is small (<= 8 MB), verify SHA-256 to be 100% certain
         if abs(mt_ns - old[1]) > 1_000_000 or sz <= 8 * 1024 * 1024:
-            needs_hash_check.append((fpath, old[2], mt_ns, old[1]))
+            needs_hash_check.append((fpath, old[2], mt_ns, old[1], sz))
+
+    # Always prioritize files whose timestamp actually changed before unchanged <= 8 MB files
+    # so unchanged files cannot starve the 96 MB pre-flight hash budget.
+    needs_hash_check.sort(key=lambda item: (0 if abs(item[2] - item[3]) > 1_000_000 else 1, item[4]))
 
     # Cap pre-flight hash verification to 96 MB total so UI scan remains sub-second
     hashed_bytes = 0
-    for fpath, expected_sha, mt_ns, old_mt_ns in needs_hash_check:
+    for fpath, expected_sha, mt_ns, old_mt_ns, _ in needs_hash_check:
         if cancel_event is not None and cancel_event.is_set():
             return SyncState.UNKNOWN
         try:
@@ -270,7 +366,12 @@ def _determine_entry_sync_state(
                     return SyncState.BACKUP_NEWER
                 return SyncState.LOCAL_NEWER
         except OSError:
-            continue
+            # Never claim IN_SYNC when a file could not be read/hashed (prevents poisoning sync_baselines)
+            if abs(mt_ns - old_mt_ns) > 1_000_000:
+                if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
+                    return SyncState.BACKUP_NEWER
+                return SyncState.LOCAL_NEWER
+            return SyncState.UNKNOWN
 
     if cancel_event is not None and cancel_event.is_set():
         return SyncState.UNKNOWN
@@ -429,9 +530,9 @@ def analyze_entries(
                         cur_sig = compute_manifest_files_signature(mitem.get("files"))
                         backup_changed = bool(cur_sig) and cur_sig != base.get("backup_sig")
                         local_changed = (
-                            latest_mt != int(base.get("local_mtime_ns", 0) or 0)
-                            or fcount != int(base.get("local_file_count", -1))
-                            or total_b != int(base.get("local_total_bytes", -1))
+                            latest_mt != _safe_int(base.get("local_mtime_ns"), 0)
+                            or fcount != _safe_int(base.get("local_file_count"), -1)
+                            or total_b != _safe_int(base.get("local_total_bytes"), -1)
                         )
                         if not local_changed:
                             if not backup_changed:
@@ -512,10 +613,18 @@ def verify_zip_against_records(
                 return False, 0, errors
 
             archive_files = [info for info in zf.infolist() if not info.is_dir()]
-            archive_names = {info.filename for info in archive_files}
+            archive_names: Set[str] = set()
+            seen_member_names: Set[str] = set()
+            for info in archive_files:
+                norm_fn = posixpath.normpath(info.filename.replace("\\", "/"))
+                if norm_fn in seen_member_names:
+                    errors.append(f"File duplicato nell'archivio: '{norm_fn}'")
+                seen_member_names.add(norm_fn)
+                archive_names.add(norm_fn)
 
-            missing_in_zip = set(expected_map.keys()) - archive_names
-            extra_in_zip = archive_names - set(expected_map.keys())
+            norm_expected_map = {posixpath.normpath(k.replace("\\", "/")): v for k, v in expected_map.items()}
+            missing_in_zip = set(norm_expected_map.keys()) - archive_names
+            extra_in_zip = archive_names - set(norm_expected_map.keys())
             if missing_in_zip:
                 sample = sorted(missing_in_zip)[:5]
                 errors.append(f"Mancano {len(missing_in_zip)} file nell'archivio (es. {', '.join(sample)})")
@@ -523,8 +632,10 @@ def verify_zip_against_records(
                 sample = sorted(extra_in_zip)[:5]
                 errors.append(f"Trovati {len(extra_in_zip)} file inattesi nell'archivio (es. {', '.join(sample)})")
 
+            verified_names: Set[str] = set()
             for info in archive_files:
-                rec = expected_map.get(info.filename)
+                norm_fn = posixpath.normpath(info.filename.replace("\\", "/"))
+                rec = norm_expected_map.get(norm_fn)
                 if rec is None:
                     continue
                 h = hashlib.sha256()
@@ -545,12 +656,13 @@ def verify_zip_against_records(
                 elif actual_hash != rec.sha256:
                     errors.append(f"SHA-256 non corrispondente per '{info.filename}'")
                 else:
-                    verified_count += 1
-    except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+                    verified_names.add(norm_fn)
+                    verified_count = len(verified_names)
+    except ZIP_READ_ERRORS as exc:
         errors.append(f"Errore lettura archivio {zip_path.name}: {exc}")
         return False, verified_count, errors
 
-    return len(errors) == 0 and verified_count == len(expected_map), verified_count, errors
+    return len(errors) == 0 and verified_names == set(norm_expected_map.keys()), verified_count, errors
 
 
 class BackupEngine:
@@ -647,6 +759,16 @@ class BackupEngine:
         # recover cleanly before cleaning up any leftover _InCorso staging directory!
         recover_interrupted_rotation_if_needed(self.destination_root)
         if self.staging_dir.exists():
+            # Never destroy a valid _InCorso snapshot if Corrente is still missing (e.g. recovery failed due to lock)
+            if not self.current_dir.exists() and _is_valid_manifest_file(self.staging_dir / "manifest.json"):
+                msg = (
+                    f"Impossibile recuperare '{self.staging_dir}' in 'Corrente': backup annullato per "
+                    f"proteggere l'unico snapshot valido in '{self.staging_dir}'."
+                )
+                log("ERROR", msg)
+                report.global_errors.append(msg)
+                report.duration_seconds = time.monotonic() - start_time
+                return report
             try:
                 self._rmtree_resilient(self.staging_dir)
             except OSError as exc:
@@ -657,7 +779,20 @@ class BackupEngine:
                 return report
         self.staging_dir.mkdir(parents=True, exist_ok=True)
 
-        prev_manifest = load_manifest_if_exists(self.current_dir)
+        prev_manifest, prev_manifest_err = load_manifest_status(self.current_dir, allow_recovery=True, retries=5)
+        if prev_manifest_err is not None:
+            msg = (
+                f"Backup annullato per proteggere Corrente: {prev_manifest_err}. "
+                "Riprova tra qualche secondo quando OneDrive/antivirus ha rilasciato il file."
+            )
+            log("ERROR", msg)
+            report.global_errors.append(msg)
+            try:
+                self._rmtree_resilient(self.staging_dir)
+            except OSError:
+                pass
+            report.duration_seconds = time.monotonic() - start_time
+            return report
         prev_manifest, _ = expand_legacy_minecraft_manifest(prev_manifest, snapshot_dir=self.current_dir)
         prev_entries_by_id: Dict[str, dict] = {}
         prev_key_to_ids: Dict[str, List[str]] = {}
@@ -679,9 +814,12 @@ class BackupEngine:
                         if eid not in bucket:
                             bucket.append(eid)
 
+        # Work on isolated SaveEntry copies so worker threads never mutate caller/UI SaveEntry objects in-place
+        work_entries: List[SaveEntry] = [dataclasses.replace(e, warnings=list(e.warnings)) for e in entries]
+
         # Pre-reserve exact prev_manifest IDs so earlier multi-account entries cannot steal another local entry's ID
         reserved_prev_ids: Dict[str, str] = {}
-        for e in entries:
+        for e in work_entries:
             if e.entry_id in purge_set:
                 continue
             loc_k = normalize_path_key(e.source_path) if e.source_path else ""
@@ -699,9 +837,10 @@ class BackupEngine:
         # 3) Entries in prev_manifest NOT in (1) and NOT in purge_set -> preserve & re-verify from Corrente.
         selected_local: List[SaveEntry] = []
         missing_unbacked: List[SaveEntry] = []
+        overlapping_dest: List[SaveEntry] = []
         entry_by_id: Dict[str, SaveEntry] = {}
 
-        for e in entries:
+        for e in work_entries:
             if e.entry_id in purge_set:
                 continue
             loc_k = normalize_path_key(e.source_path) if e.source_path else ""
@@ -741,7 +880,10 @@ class BackupEngine:
             entry_by_id[e.entry_id] = e
             if e.selected:
                 if e.source_path and _safe_is_dir(Path(e.source_path)):
-                    selected_local.append(e)
+                    if _paths_overlap(Path(e.source_path), self.destination_root):
+                        overlapping_dest.append(e)
+                    else:
+                        selected_local.append(e)
                 elif e.entry_id not in prev_entries_by_id:
                     missing_unbacked.append(e)
 
@@ -772,8 +914,8 @@ class BackupEngine:
             )
         pres_weights: List[float] = [
             estimate_entry_work_seconds(
-                size_bytes=int(item.get("uncompressed_bytes") or item.get("compressed_bytes") or 0),
-                file_count=max(1, int(item.get("file_count") or 1)),
+                size_bytes=_safe_int(item.get("uncompressed_bytes") or item.get("compressed_bytes"), 0, min_v=0),
+                file_count=max(1, _safe_int(item.get("file_count"), 1, min_v=1)),
                 is_unchanged=True,
                 compression_mode=self.compression_mode,
                 is_preserved_only=True,
@@ -782,6 +924,29 @@ class BackupEngine:
         ]
         total_weight = max(0.05, sum(local_weights) + sum(pres_weights))
         completed_weight = 0.0
+
+        # Block any entry that equals, contains, or is inside destination_root (prevents recursive self-backup)
+        for e in overlapping_dest:
+            msg = (
+                f"Cartella esclusa per sicurezza: '{e.source_path}' si sovrappone alla cartella di destinazione "
+                f"dei backup '{self.destination_root}' (rischio backup ricorsivo)."
+            )
+            log("ERROR", f"[{e.name}] {msg}")
+            if on_entry_status:
+                on_entry_status(e, EntryStatus.ERROR, msg)
+            report.results.append(
+                GameBackupResult(
+                    entry_id=e.entry_id,
+                    name=e.name,
+                    source_path=e.source_path,
+                    root_label=e.root_label,
+                    source_type=e.source_type.value,
+                    zip_rel_path="",
+                    status=EntryStatus.ERROR,
+                    errors=[msg],
+                )
+            )
+            report.error_count += 1
 
         # Handle selected items whose folder disappeared and weren't backed up yet
         for e in missing_unbacked:
@@ -1031,8 +1196,13 @@ class BackupEngine:
                 log("WARNING", f"[{entry.name}] {warn_msg}")
                 pres_res = self._preserve_and_verify_previous(prev_item, log=log)
                 pres_res.warnings.extend(read_warnings or [warn_msg])
+                if read_warnings and pres_res.status != EntryStatus.ERROR:
+                    pres_res.status = EntryStatus.WARNING
+                    status_detail = f"File locali illeggibili ({read_warnings[0]}): conservato backup precedente"
+                else:
+                    status_detail = "Conservato backup precedente (cartella locale vuota)"
                 if on_entry_status:
-                    on_entry_status(entry, pres_res.status, "Conservato backup precedente (cartella locale vuota)")
+                    on_entry_status(entry, pres_res.status, status_detail)
                 return pres_res
 
             if read_warnings:
@@ -1076,8 +1246,8 @@ class BackupEngine:
             and self._records_match_previous(records, prev_item)
         ):
             prev_zip_rel = str(prev_item.get("zip_rel_path", ""))
-            prev_zip_path = self.current_dir / prev_zip_rel
-            if prev_zip_path.is_file():
+            prev_zip_path = safe_snapshot_zip_path(self.current_dir, prev_zip_rel)
+            if prev_zip_path is not None and prev_zip_path.is_file():
                 try:
                     if on_entry_status:
                         on_entry_status(entry, EntryStatus.VERIFYING, "File invariati, verifica copia...")
@@ -1090,6 +1260,7 @@ class BackupEngine:
                         if on_entry_status:
                             on_entry_status(entry, EntryStatus.UNCHANGED, detail)
                         log("INFO", f"[{entry.name}] {detail}")
+                        prev_warnings = [str(w) for w in (prev_item.get("warnings") or []) if w]
                         return GameBackupResult(
                             entry_id=entry.entry_id,
                             name=entry.name,
@@ -1107,6 +1278,7 @@ class BackupEngine:
                             machine_id=str(prev_item.get("machine_id") or get_machine_id()),
                             updated_at=str(prev_item.get("updated_at") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                             latest_mtime_ns=max((r.mtime_ns for r in records), default=0),
+                            warnings=prev_warnings,
                             files=records,
                         )
                     else:
@@ -1116,7 +1288,7 @@ class BackupEngine:
                         )
                         if dest_zip.exists():
                             dest_zip.unlink()
-                except OSError:
+                except ZIP_READ_ERRORS:
                     if dest_zip.exists():
                         try:
                             dest_zip.unlink()
@@ -1151,8 +1323,7 @@ class BackupEngine:
                     dst_opened = False
                     try:
                         st = fpath.stat()
-                        lt = time.localtime(st.st_mtime)
-                        dt = lt[:6] if lt[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                        dt = _safe_zip_datetime(st.st_mtime)
                         zinfo = zipfile.ZipInfo(filename=rec.rel_path, date_time=dt)
                         zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
                         if self.compression_mode == "lzma":
@@ -1236,6 +1407,14 @@ class BackupEngine:
                 if prev_item is not None and str(prev_item.get("zip_rel_path", "")):
                     pres_res = self._preserve_and_verify_previous(prev_item, log=log)
                     pres_res.warnings.extend(read_warnings)
+                    if pres_res.status != EntryStatus.ERROR and read_warnings:
+                        pres_res.status = EntryStatus.WARNING
+                        warn_detail = f"File locali illeggibili ({read_warnings[0]}): conservato archivio precedente"
+                        log("WARNING", f"[{entry.name}] {warn_detail}")
+                        if on_entry_status:
+                            on_entry_status(entry, EntryStatus.WARNING, warn_detail)
+                    elif pres_res.status == EntryStatus.ERROR and on_entry_status:
+                        on_entry_status(entry, EntryStatus.ERROR, "; ".join(pres_res.errors))
                     return pres_res
                 err_msg = f"Impossibile comprimere i file ({read_warnings[0] if read_warnings else 'nessun file scritto'})"
                 if on_entry_status:
@@ -1256,14 +1435,23 @@ class BackupEngine:
             if has_orphan_member and written_records:
                 repack_zip = dest_zip.with_suffix(".repack.zip")
                 valid_names = {r.rel_path for r in written_records}
-                with zipfile.ZipFile(tmp_zip, "r") as zin, zipfile.ZipFile(repack_zip, "w", allowZip64=True, **zip_kwargs) as zout:
-                    for item_info in zin.infolist():
-                        if item_info.filename in valid_names:
-                            with zin.open(item_info, "r") as s_in, zout.open(item_info, "w", force_zip64=True) as d_out:
-                                shutil.copyfileobj(s_in, d_out, CHUNK_SIZE)
-                self._rename_resilient(repack_zip, tmp_zip)
+                try:
+                    with zipfile.ZipFile(tmp_zip, "r") as zin, zipfile.ZipFile(
+                        repack_zip, "w", allowZip64=True, **zip_kwargs
+                    ) as zout:
+                        for item_info in zin.infolist():
+                            if item_info.filename in valid_names:
+                                with zin.open(item_info, "r") as s_in, zout.open(item_info, "w", force_zip64=True) as d_out:
+                                    shutil.copyfileobj(s_in, d_out, CHUNK_SIZE)
+                    self._rename_resilient(repack_zip, tmp_zip)
+                finally:
+                    if repack_zip.exists():
+                        try:
+                            repack_zip.unlink()
+                        except OSError:
+                            pass
             self._rename_resilient(tmp_zip, dest_zip)
-        except OSError as exc:
+        except ZIP_READ_ERRORS as exc:
             err_msg = f"Errore creazione archivio ZIP: {exc}"
             log("ERROR", f"[{entry.name}] {err_msg}")
             if tmp_zip.exists():
@@ -1438,7 +1626,7 @@ class BackupEngine:
         root_label = str(prev_item.get("root_label", "Backup"))
         source_type = str(prev_item.get("source_type", "Sistema"))
         zip_rel = str(prev_item.get("zip_rel_path", ""))
-        zip_subpath = str(prev_item.get("zip_subpath", "") or "").strip("/").replace("\\", "/")
+        zip_subpath = str(prev_item.get("zip_subpath", "") or "").replace("\\", "/").strip("/")
         appid = prev_item.get("appid")
         raw_files = prev_item.get("files")
         expected_records = [
@@ -1446,17 +1634,17 @@ class BackupEngine:
             for f in (raw_files if isinstance(raw_files, list) else [])
             if isinstance(f, dict) and f.get("rel_path")
         ]
+        prev_warnings = [str(w) for w in (prev_item.get("warnings") or []) if w]
 
-        src_zip = self.current_dir / zip_rel
+        src_zip = safe_snapshot_zip_path(self.current_dir, zip_rel)
         if zip_subpath:
             out_zip_rel = f"{sanitize_filename(source_type, 'Altro')}/{sanitize_filename(name, eid)}__{eid[:6]}.zip"
         else:
             out_zip_rel = zip_rel
-        dst_zip = self.staging_dir / out_zip_rel
-        dst_zip.parent.mkdir(parents=True, exist_ok=True)
+        dst_zip = safe_snapshot_zip_path(self.staging_dir, out_zip_rel)
 
-        if not zip_rel or not src_zip.is_file():
-            err = f"Archivio precedente mancante per gioco conservato: {src_zip}"
+        if src_zip is None or dst_zip is None or not src_zip.is_file():
+            err = f"Archivio precedente mancante o percorso non valido per gioco conservato: {zip_rel}"
             log("ERROR", f"[{name}] {err}")
             return GameBackupResult(
                 entry_id=eid,
@@ -1468,6 +1656,7 @@ class BackupEngine:
                 status=EntryStatus.ERROR,
                 errors=[err],
             )
+        dst_zip.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             if zip_subpath:
@@ -1488,7 +1677,7 @@ class BackupEngine:
                             rel_out = norm_fn[len(sub_prefix) :]
                             if not rel_out:
                                 continue
-                            dt = info.date_time if info.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                            dt = info.date_time if (1980 <= info.date_time[0] <= 2107) else (1980, 1, 1, 0, 0, 0)
                             zinfo = zipfile.ZipInfo(filename=rel_out, date_time=dt)
                             zinfo.compress_type = comp_const
                             with s_zf.open(info, "r") as r_st, d_zf.open(zinfo, "w", force_zip64=True) as w_st:
@@ -1503,7 +1692,7 @@ class BackupEngine:
                         tmp_dst.unlink(missing_ok=True)
             else:
                 shutil.copy2(src_zip, dst_zip)
-        except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+        except ZIP_READ_ERRORS as exc:
             err = f"Impossibile copiare archivio conservato: {exc}"
             log("ERROR", f"[{name}] {err}")
             return GameBackupResult(
@@ -1557,7 +1746,9 @@ class BackupEngine:
             appid=appid,
             machine_id=str(prev_item.get("machine_id") or "") or None,
             updated_at=str(prev_item.get("updated_at") or "") or None,
-            latest_mtime_ns=int(prev_item.get("latest_mtime_ns", 0) or 0) or max((r.mtime_ns for r in expected_records), default=0),
+            latest_mtime_ns=_safe_int(prev_item.get("latest_mtime_ns"), 0, min_v=0)
+            or max((r.mtime_ns for r in expected_records), default=0),
+            warnings=prev_warnings,
             files=expected_records,
         )
 
@@ -1570,9 +1761,10 @@ class BackupEngine:
         for f in prev_files:
             if not isinstance(f, dict) or not f.get("rel_path"):
                 return False
-            prev_map[str(f["rel_path"])] = (int(f.get("size") or 0), str(f.get("sha256") or ""))
+            rel_k = str(f["rel_path"]).replace("\\", "/")
+            prev_map[rel_k] = (_safe_int(f.get("size"), -1), str(f.get("sha256") or ""))
         for rec in records:
-            old = prev_map.get(rec.rel_path)
+            old = prev_map.get(rec.rel_path.replace("\\", "/"))
             if old is None or old[0] != rec.size or old[1] != rec.sha256:
                 return False
         return True
@@ -1670,11 +1862,21 @@ class BackupEngine:
 
     @staticmethod
     def _rmtree_resilient(path: Path, retries: int = 4) -> None:
+        def _clear_readonly(func, p, exc) -> None:
+            if isinstance(exc, PermissionError):
+                try:
+                    os.chmod(p, stat.S_IWRITE)
+                    func(p)
+                    return
+                except OSError:
+                    pass
+            raise exc
+
         last_exc: Optional[OSError] = None
         for attempt in range(retries):
             try:
                 if path.exists():
-                    shutil.rmtree(path)
+                    shutil.rmtree(path, onexc=_clear_readonly)
                 return
             except OSError as exc:
                 last_exc = exc
@@ -1693,15 +1895,11 @@ def remove_entry_from_current_backup(
     """Remove a single entry (or a virtual expanded legacy Minecraft world slice) from Corrente/manifest.json."""
     current_dir = Path(destination_root) / CURRENT_DIR_NAME
     manifest_path = current_dir / "manifest.json"
-    if not manifest_path.is_file():
+    manifest, load_err = load_manifest_status(current_dir, allow_recovery=True, retries=5)
+    if load_err is not None:
+        return False, load_err
+    if manifest is None:
         return True, "Nessun manifest Corrente presente."
-
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict):
-            return False, "Manifest Corrente non valido (formato JSON inatteso)."
-    except Exception as exc:
-        return False, f"Impossibile leggere manifest Corrente: {exc}"
 
     raw_entries = manifest.get("entries")
     entries = [i for i in raw_entries if isinstance(i, dict)] if isinstance(raw_entries, list) else []
@@ -1732,7 +1930,14 @@ def remove_entry_from_current_backup(
         for item in kept:
             if removed_item is None:
                 raw_isp = str(item.get("source_path") or "")
-                if not (source_path and has_distinct_local_account_conflict(source_path, raw_isp)):
+                # Never delete a different explicit Steam account / Bedrock XUID via fuzzy fallback
+                if not (
+                    source_path
+                    and (
+                        has_distinct_local_account_conflict(source_path, raw_isp)
+                        or _has_explicit_account_mismatch(source_path, raw_isp)
+                    )
+                ):
                     item_keys = set(_cross_pc_match_keys(raw_isp, game_library_roots))
                     if target_keys & item_keys:
                         removed_item = item
@@ -1764,7 +1969,10 @@ def remove_entry_from_current_backup(
                     if not isinstance(vitem, dict):
                         continue
                     raw_vsp = str(vitem.get("source_path") or "")
-                    if source_path and has_distinct_local_account_conflict(source_path, raw_vsp):
+                    if source_path and (
+                        has_distinct_local_account_conflict(source_path, raw_vsp)
+                        or _has_explicit_account_mismatch(source_path, raw_vsp)
+                    ):
                         continue
                     vk = set(_cross_pc_match_keys(raw_vsp, game_library_roots))
                     if target_keys & vk:
@@ -1772,7 +1980,7 @@ def remove_entry_from_current_backup(
                         break
         if virtual_child is not None and virtual_child.get("legacy_parent_entry_id") and virtual_child.get("zip_subpath"):
             parent_id = str(virtual_child["legacy_parent_entry_id"])
-            sub_prefix = str(virtual_child["zip_subpath"]).strip("/").replace("\\", "/") + "/"
+            sub_prefix = str(virtual_child["zip_subpath"]).replace("\\", "/").strip("/") + "/"
             new_kept: List[dict] = []
             for item in entries:
                 if str(item.get("entry_id") or "") != parent_id:
@@ -1797,7 +2005,9 @@ def remove_entry_from_current_backup(
                     updated_parent["files"] = rem_files
                     updated_parent["file_count"] = len(rem_files)
                     updated_parent["verified_count"] = len(rem_files)
-                    updated_parent["uncompressed_bytes"] = sum(int(f.get("size") or 0) for f in rem_files if isinstance(f, dict))
+                    updated_parent["uncompressed_bytes"] = sum(
+                        _safe_int(f.get("size"), 0, min_v=0) for f in rem_files if isinstance(f, dict)
+                    )
                     new_kept.append(updated_parent)
                 else:
                     removed_item = item
@@ -1805,26 +2015,16 @@ def remove_entry_from_current_backup(
         else:
             return True, "Voce non presente in Corrente."
 
-    if removed_item is not None:
-        zip_rel = str(removed_item.get("zip_rel_path") or "")
-        still_used = any(str(i.get("zip_rel_path") or "") == zip_rel for i in kept)
-        if zip_rel and not still_used:
-            zip_path = current_dir / zip_rel
-            if zip_path.is_file():
-                try:
-                    zip_path.unlink()
-                except OSError as exc:
-                    return False, f"Impossibile eliminare archivio '{zip_path}': {exc}"
-
     manifest["entries"] = kept
-    manifest["total_files_verified"] = sum(int(i.get("verified_count") or 0) for i in kept)
-    manifest["total_uncompressed_bytes"] = sum(int(i.get("uncompressed_bytes") or 0) for i in kept)
-    manifest["total_compressed_bytes"] = sum(int(i.get("compressed_bytes") or 0) for i in kept)
+    manifest["total_files_verified"] = sum(_safe_int(i.get("verified_count"), 0, min_v=0) for i in kept)
+    manifest["total_uncompressed_bytes"] = sum(_safe_int(i.get("uncompressed_bytes"), 0, min_v=0) for i in kept)
+    manifest["total_compressed_bytes"] = sum(_safe_int(i.get("compressed_bytes"), 0, min_v=0) for i in kept)
 
+    # Atomically commit manifest.json FIRST so a failed write never leaves a dangling reference to a deleted ZIP
     tmp = manifest_path.with_suffix(".tmp")
     try:
         tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, manifest_path)
+        BackupEngine._rename_resilient(tmp, manifest_path, retries=5)
     except OSError as exc:
         try:
             if tmp.exists():
@@ -1832,5 +2032,17 @@ def remove_entry_from_current_backup(
         except OSError:
             pass
         return False, f"Impossibile aggiornare manifest Corrente: {exc}"
+
+    if removed_item is not None:
+        zip_rel = str(removed_item.get("zip_rel_path") or "")
+        still_used = any(str(i.get("zip_rel_path") or "") == zip_rel for i in kept)
+        if zip_rel and not still_used:
+            zip_path = safe_snapshot_zip_path(current_dir, zip_rel)
+            if zip_path is not None and zip_path.is_file():
+                try:
+                    zip_path.unlink()
+                except OSError:
+                    # Manifest is already updated cleanly; locked orphan ZIP will be cleaned on next rotation
+                    pass
     return True, "Voce rimossa dal backup Corrente."
 

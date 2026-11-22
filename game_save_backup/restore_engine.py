@@ -4,18 +4,23 @@ from __future__ import annotations
 
 import datetime
 import os
+import posixpath
 import shutil
+import stat
 import threading
 import time
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from .backup_engine import (
     CHUNK_SIZE,
     CURRENT_DIR_NAME,
+    ZIP_READ_ERRORS,
+    BackupEngine,
     make_zip_rel_path,
+    safe_snapshot_zip_path,
     sanitize_filename,
     sha256_file,
     verify_zip_against_records,
@@ -23,8 +28,10 @@ from .backup_engine import (
 from .config_store import (
     _cross_pc_match_keys,
     _exact_match_keys,
+    _safe_int,
     has_distinct_local_account_conflict,
     load_manifest_if_exists,
+    load_manifest_status,
 )
 from .discovery import make_entry_id, normalize_path_key
 from .minecraft_utils import (
@@ -130,6 +137,33 @@ def _is_valid_original_restore_target(orig_source: str) -> Tuple[bool, str]:
     return True, ""
 
 
+def _unlink_readonly_safe(fpath: Path) -> None:
+    """Unlink a file, clearing Windows FILE_ATTRIBUTE_READONLY on PermissionError before retrying."""
+    try:
+        fpath.unlink(missing_ok=True)
+    except PermissionError:
+        try:
+            os.chmod(fpath, stat.S_IWRITE)
+            fpath.unlink(missing_ok=True)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _replace_readonly_safe(src: Path, dst: Path) -> None:
+    """Atomically replace dst with src, clearing Windows READONLY attribute on dst if needed."""
+    try:
+        os.replace(src, dst)
+    except PermissionError:
+        if dst.exists():
+            try:
+                os.chmod(dst, stat.S_IWRITE)
+            except OSError:
+                pass
+        os.replace(src, dst)
+
+
 def _prune_orphaned_target_files(
     target_dir: Path,
     restored_rel_norm: set[str],
@@ -185,10 +219,7 @@ def _prune_orphaned_target_files(
     prune_all = allow_full_prune and (is_mc_world or not has_executables)
     for fpath, is_volatile_db in extra_files:
         if prune_all or is_volatile_db:
-            try:
-                fpath.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _unlink_readonly_safe(fpath)
 
     if prune_all and real_subdirs:
         for p_root in sorted(real_subdirs, key=lambda p: len(p.parts), reverse=True):
@@ -221,8 +252,8 @@ def list_available_snapshots(destination_root: Path) -> List[SnapshotInfo]:
                 timestamp=str(manifest.get("timestamp") or "Data sconosciuta"),
                 compression_mode=str(manifest.get("compression_mode") or "deflate_max"),
                 entries=clean_entries,
-                total_compressed_bytes=int(manifest.get("total_compressed_bytes") or 0),
-                total_uncompressed_bytes=int(manifest.get("total_uncompressed_bytes") or 0),
+                total_compressed_bytes=_safe_int(manifest.get("total_compressed_bytes"), 0, min_v=0),
+                total_uncompressed_bytes=_safe_int(manifest.get("total_uncompressed_bytes"), 0, min_v=0),
             )
         )
     return snapshots
@@ -243,11 +274,12 @@ def restore_snapshot_entries(
     """Extract selected games from snapshot and verify every restored file with SHA-256."""
     results: List[RestoreItemResult] = []
     total = max(1, len(selected_items))
-    item_weights = [max(4096, int(it.get("uncompressed_bytes", 0) or 0)) for it in selected_items]
+    item_weights = [max(4096, _safe_int(it.get("uncompressed_bytes"), 0, min_v=0)) for it in selected_items]
     total_work_bytes = max(1, sum(item_weights))
     done_work_bytes = 0
     ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     last_prog_ts = 0.0
+    used_custom_targets: Set[str] = set()
 
     for idx, item in enumerate(selected_items, start=1):
         item_weight = item_weights[idx - 1]
@@ -269,19 +301,38 @@ def restore_snapshot_entries(
         eid = str(item.get("entry_id") or "")
         name = str(item.get("name") or eid)
         zip_rel = str(item.get("zip_rel_path") or "")
-        zip_subpath = str(item.get("zip_subpath") or "").strip("/").replace("\\", "/")
+        zip_subpath = str(item.get("zip_subpath") or "").replace("\\", "/").strip("/")
         sub_prefix = f"{zip_subpath}/" if zip_subpath else ""
         raw_source = str(item.get("source_path") or "")
         per_item_override = item.get("_gsv_target_override")
         if isinstance(per_item_override, str) and per_item_override.strip():
-            orig_source = per_item_override
+            orig_source = (
+                decode_portable_path(per_item_override, game_library_roots=game_library_roots)
+                if per_item_override.strip().startswith("%")
+                else per_item_override
+            )
         elif target_path_overrides and eid in target_path_overrides:
-            orig_source = target_path_overrides[eid]
+            ov = target_path_overrides[eid]
+            orig_source = (
+                decode_portable_path(ov, game_library_roots=game_library_roots)
+                if isinstance(ov, str) and ov.strip().startswith("%")
+                else ov
+            )
         else:
             orig_source = decode_portable_path(raw_source, game_library_roots=game_library_roots)
 
         if custom_target_root is not None:
-            target_dir = custom_target_root / sanitize_filename(name, eid)
+            base_folder = sanitize_filename(name, eid)
+            chosen_folder = base_folder
+            if os.path.normcase(chosen_folder) in used_custom_targets:
+                eid_suffix = sanitize_filename(eid[:6], str(idx)) if eid else str(idx)
+                chosen_folder = f"{base_folder}_{eid_suffix}"
+                col_n = 2
+                while os.path.normcase(chosen_folder) in used_custom_targets:
+                    chosen_folder = f"{base_folder}_{eid_suffix}_{col_n}"
+                    col_n += 1
+            used_custom_targets.add(os.path.normcase(chosen_folder))
+            target_dir = custom_target_root / chosen_folder
         else:
             ok_target, target_err = _is_valid_original_restore_target(orig_source)
             if not ok_target:
@@ -304,15 +355,15 @@ def restore_snapshot_entries(
                 f"[{idx}/{total}] Preparazione e verifica {name}...",
             )
 
-        zip_path = snapshot.slot_dir / zip_rel
-        if not zip_rel or not zip_path.is_file():
+        zip_path = safe_snapshot_zip_path(snapshot.slot_dir, zip_rel)
+        if zip_path is None or not zip_path.is_file():
             results.append(
                 RestoreItemResult(
                     entry_id=eid,
                     name=name,
                     target_path=str(target_dir),
                     success=False,
-                    errors=[f"Archivio non trovato: {zip_path}"],
+                    errors=[f"Archivio non trovato o percorso non valido: {zip_rel or '(vuoto)'}"],
                 )
             )
             done_work_bytes += item_weight
@@ -324,7 +375,9 @@ def restore_snapshot_entries(
             for f in (raw_files if isinstance(raw_files, list) else [])
             if isinstance(f, dict) and f.get("rel_path")
         ]
-        expected_map: Dict[str, VerifiedFileRecord] = {r.rel_path: r for r in expected_records}
+        expected_map: Dict[str, VerifiedFileRecord] = {
+            r.rel_path: r for r in expected_records if r.rel_path
+        }
 
         # Clean up any stale temporary extraction files left by an abrupt prior exit
         _cleanup_temp_restore_files(target_dir)
@@ -375,6 +428,8 @@ def restore_snapshot_entries(
         errors: List[str] = []
         restored_files = 0
         verified_files = 0
+        verified_names: Set[str] = set()
+        seen_zip_names: Set[str] = set()
         restored_rel_norm: set[str] = set()
         was_cancelled = False
 
@@ -403,13 +458,27 @@ def restore_snapshot_entries(
                             errors.append("Interrotto dall'utente")
                             break
                         raw_fn = info.filename.replace("\\", "/")
-                        rel_norm = raw_fn[len(sub_prefix) :] if sub_prefix else raw_fn
-                        if not rel_norm:
+                        rel_part = raw_fn[len(sub_prefix) :] if sub_prefix else raw_fn
+                        if not rel_part or rel_part.startswith("/") or ":" in rel_part:
+                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                            continue
+                        rel_norm = posixpath.normpath(rel_part)
+                        if rel_norm in ("", ".", "..") or rel_norm.startswith("../") or rel_norm.startswith("/"):
+                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
                             continue
                         dest_file = (resolved_target / rel_norm).resolve()
-                        # Zip-slip guard
-                        if resolved_target != dest_file and resolved_target not in dest_file.parents:
+                        # Strict zip-slip guard (rejects both escapes outside target_dir AND target_dir itself)
+                        if dest_file == resolved_target or resolved_target not in dest_file.parents:
                             errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                            continue
+
+                        if rel_norm in seen_zip_names:
+                            errors.append(f"File duplicato nell'archivio rispetto al manifest: '{rel_norm}'")
+                            continue
+                        seen_zip_names.add(rel_norm)
+
+                        if expected_map and rel_norm not in expected_map:
+                            errors.append(f"File inatteso nell'archivio non dichiarato nel manifest: '{rel_norm}'")
                             continue
 
                         dest_file.parent.mkdir(parents=True, exist_ok=True)
@@ -443,7 +512,7 @@ def restore_snapshot_entries(
                                 was_cancelled = True
                                 errors.append("Interrotto dall'utente")
                                 break
-                            os.replace(tmp_dest, dest_file)
+                            _replace_readonly_safe(tmp_dest, dest_file)
                         finally:
                             if tmp_dest.exists():
                                 try:
@@ -475,15 +544,16 @@ def restore_snapshot_entries(
                                     f"Verifica post-ripristino fallita (SHA-256) per '{rel_norm}'"
                                 )
                             else:
-                                verified_files += 1
-                        else:
+                                verified_names.add(rel_norm)
+                                verified_files = len(verified_names)
+                        elif not expected_map:
                             verified_files += 1
-        except (zipfile.BadZipFile, OSError, RuntimeError) as exc:
+        except ZIP_READ_ERRORS as exc:
             errors.append(f"Errore durante il ripristino: {exc}")
 
-        if expected_map and verified_files != len(expected_map) and not errors:
+        if expected_map and verified_names != set(expected_map.keys()) and not errors:
             errors.append(
-                f"Ripristinati {verified_files}/{len(expected_map)} file rispetto al manifest."
+                f"Ripristinati {len(verified_names)}/{len(expected_map)} file rispetto al manifest."
             )
 
         if not errors and not was_cancelled and restored_rel_norm:
@@ -558,8 +628,8 @@ def sync_pull_entries_from_current(
         timestamp=str(manifest.get("timestamp") or ""),
         compression_mode=str(manifest.get("compression_mode") or "deflate_max"),
         entries=clean_entries,
-        total_compressed_bytes=int(manifest.get("total_compressed_bytes") or 0),
-        total_uncompressed_bytes=int(manifest.get("total_uncompressed_bytes") or 0),
+        total_compressed_bytes=_safe_int(manifest.get("total_compressed_bytes"), 0, min_v=0),
+        total_uncompressed_bytes=_safe_int(manifest.get("total_uncompressed_bytes"), 0, min_v=0),
     )
 
     by_id: Dict[str, dict] = {}
@@ -593,6 +663,7 @@ def sync_pull_entries_from_current(
 
     selected_manifest_items: List[dict] = []
     missing_results: List[RestoreItemResult] = []
+    claimed_fuzzy_ids: Set[str] = set()
     for e in entries_to_pull:
         owner_tag = normalize_path_key(e.source_path) if e.source_path else e.entry_id
         mitem = by_id.get(e.entry_id)
@@ -605,12 +676,16 @@ def sync_pull_entries_from_current(
             for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
                 for cand in by_key_items.get(ek, ()):
                     cand_id = str(cand.get("entry_id") or "")
+                    if cand_id in claimed_fuzzy_ids:
+                        continue
                     res_owner = reserved_ids.get(cand_id)
                     if res_owner is not None and res_owner != owner_tag:
                         continue
                     if has_distinct_local_account_conflict(e.source_path, str(cand.get("source_path") or "")):
                         continue
                     mitem = cand
+                    if cand_id:
+                        claimed_fuzzy_ids.add(cand_id)
                     break
                 if mitem is not None:
                     break
@@ -618,7 +693,12 @@ def sync_pull_entries_from_current(
             # Attach per-item target override on a shallow copy so two pulled entries cannot overwrite each other's target
             item_copy = dict(mitem)
             if e.source_path:
-                item_copy["_gsv_target_override"] = e.source_path
+                sp_clean = e.source_path.strip()
+                item_copy["_gsv_target_override"] = (
+                    decode_portable_path(sp_clean, game_library_roots=game_library_roots)
+                    if sp_clean.startswith("%")
+                    else e.source_path
+                )
             selected_manifest_items.append(item_copy)
         else:
             missing_results.append(
@@ -661,13 +741,20 @@ def import_legacy_zip_subfolder_to_current(
     import json
 
     current_dir = Path(destination_root) / CURRENT_DIR_NAME
+    # Refuse to overwrite an existing unreadable/locked/corrupt Corrente/manifest.json
+    manifest_check, manifest_err = load_manifest_status(current_dir, allow_recovery=True, retries=5)
+    if manifest_err is not None:
+        return None
+
     current_dir.mkdir(parents=True, exist_ok=True)
     zip_rel = make_zip_rel_path(entry)
-    dest_zip = current_dir / zip_rel
+    dest_zip = safe_snapshot_zip_path(current_dir, zip_rel)
+    if dest_zip is None:
+        return None
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = dest_zip.with_suffix(".tmp.zip")
 
-    prefix_norm = zip_prefix.strip("/").replace("\\", "/") + "/"
+    prefix_norm = zip_prefix.replace("\\", "/").strip("/") + "/"
     records: List[VerifiedFileRecord] = []
 
     try:
@@ -682,10 +769,13 @@ def import_legacy_zip_subfolder_to_current(
 
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as dst_zf:
                 for info in sorted(matching, key=lambda x: x.filename):
-                    rel_path = info.filename.replace("\\", "/")[len(prefix_norm) :]
-                    if not rel_path:
+                    rel_part = info.filename.replace("\\", "/")[len(prefix_norm) :]
+                    if not rel_part or rel_part.startswith("/") or ":" in rel_part:
                         continue
-                    dt = info.date_time if info.date_time[0] >= 1980 else (1980, 1, 1, 0, 0, 0)
+                    rel_path = posixpath.normpath(rel_part)
+                    if rel_path in ("", ".", "..") or rel_path.startswith("../"):
+                        continue
+                    dt = info.date_time if (1980 <= info.date_time[0] <= 2107) else (1980, 1, 1, 0, 0, 0)
                     zinfo = zipfile.ZipInfo(filename=rel_path, date_time=dt)
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
 
@@ -714,18 +804,28 @@ def import_legacy_zip_subfolder_to_current(
                         )
                     )
 
-        os.replace(tmp_zip, dest_zip)
+        if not records:
+            return None
+
+        # Verify tmp_zip BEFORE replacing dest_zip so any existing archive is never destroyed by a bad write
+        ok, vcount, _ = verify_zip_against_records(tmp_zip, records)
+        if not ok:
+            return None
+
+        # Re-read manifest with retry right before committing so we never evict existing Corrente entries
+        manifest, manifest_err = load_manifest_status(current_dir, allow_recovery=True, retries=5)
+        if manifest_err is not None:
+            return None
+
+        BackupEngine._rename_resilient(tmp_zip, dest_zip, retries=5)
+    except ZIP_READ_ERRORS:
+        return None
     finally:
         if tmp_zip.exists():
             try:
                 tmp_zip.unlink()
             except OSError:
                 pass
-    ok, vcount, errs = verify_zip_against_records(dest_zip, records)
-    if not ok:
-        if dest_zip.exists():
-            dest_zip.unlink()
-        return None
 
     comp_size = dest_zip.stat().st_size
     uncomp_size = sum(r.size for r in records)
@@ -747,24 +847,36 @@ def import_legacy_zip_subfolder_to_current(
     )
 
     manifest_path = current_dir / "manifest.json"
-    manifest = load_manifest_if_exists(current_dir) or {
-        "version": 2,
-        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "machine_id": get_machine_id(),
-        "compression_mode": "deflate_max",
-        "entries": [],
-    }
+    if manifest is None:
+        manifest = {
+            "version": 2,
+            "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "machine_id": get_machine_id(),
+            "compression_mode": "deflate_max",
+            "entries": [],
+        }
+    raw_entries = manifest.get("entries")
     existing_entries = [
-        item for item in manifest.get("entries", []) if str(item.get("entry_id", "")) != entry.entry_id
+        item
+        for item in (raw_entries if isinstance(raw_entries, list) else [])
+        if isinstance(item, dict) and str(item.get("entry_id", "")) != entry.entry_id
     ]
     existing_entries.append(result.to_manifest_dict())
     manifest["entries"] = existing_entries
-    manifest["total_files_verified"] = sum(int(i.get("verified_count", 0)) for i in existing_entries)
-    manifest["total_uncompressed_bytes"] = sum(int(i.get("uncompressed_bytes", 0)) for i in existing_entries)
-    manifest["total_compressed_bytes"] = sum(int(i.get("compressed_bytes", 0)) for i in existing_entries)
+    manifest["total_files_verified"] = sum(_safe_int(i.get("verified_count"), 0, min_v=0) for i in existing_entries)
+    manifest["total_uncompressed_bytes"] = sum(_safe_int(i.get("uncompressed_bytes"), 0, min_v=0) for i in existing_entries)
+    manifest["total_compressed_bytes"] = sum(_safe_int(i.get("compressed_bytes"), 0, min_v=0) for i in existing_entries)
 
     tmp_manifest = manifest_path.with_suffix(".tmp")
-    tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_manifest, manifest_path)
+    try:
+        tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        BackupEngine._rename_resilient(tmp_manifest, manifest_path, retries=5)
+    except OSError:
+        try:
+            if tmp_manifest.exists():
+                tmp_manifest.unlink()
+        except OSError:
+            pass
+        return None
     return result
 
