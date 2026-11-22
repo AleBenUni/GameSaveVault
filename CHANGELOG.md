@@ -4,6 +4,24 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.7.1] - 2026-11-22
+
+### Fix Residui & Regressioni post-audit (`R1–R5`)
+- **Integrità Backup Parziali su File Bloccati (`backup_engine.py`)**:
+  - In presenza di `read_warnings` (file bloccato) con archivio precedente in `Corrente`, il nuovo ZIP parziale verificato viene parcheggiato temporaneamente in `.partial.zip` anziché eliminato prima di verificare `prev_item`; se il vecchio archivio risulta mancante o corrotto, il nuovo ZIP parziale viene ripristinato su `dest_zip` eliminando ogni rischio di voci dangling in `Corrente/manifest.json`.
+- **Isolamento Completo Multi-Account Steam & Multi-XUID Bedrock (`config_store.py`, `backup_engine.py`, `restore_engine.py`)**:
+  - Introdotti `_exact_match_keys` (che non collassa mai account rimappati su chiavi esatte) e `has_distinct_local_account_conflict` (blocca il fallback fuzzy account-agnostic quando entrambi gli account/XUID esistono sullo stesso PC).
+  - Estesa la pre-riserva degli ID esatti e l'esclusività del matching anche ad `analyze_entries`, `run_backup`, `sync_pull_entries_from_current`, `remove_entry_from_current_backup` e `merge_entries` Step 2/3, impedendo sovrascritture tra account locali e preservando gli account secondari come `Solo in backup (ARCHIVED_ONLY)` sui PC con un solo account.
+- **Rotazione Snapshot Immune a Letture Concorrenti (`config_store.py`, `backup_engine.py`, `ui.py`)**:
+  - `load_manifest_if_exists` è ora in sola lettura per default (`allow_recovery=False`), evitando side-effect durante l'apertura della scheda *Ripristina* a backup attivo.
+  - Introdotti `mark_rotation_active`/`unmark_rotation_active` e `recover_interrupted_rotation_if_needed` (invocato solo a freddo in `start_scan` e all'avvio di `run_backup`), con recupero completo anche di eventuali `_OldCurrent_Tmp` rimasti orfani.
+- **Risoluzione Conflitti Minecraft & Discovery Senza Sovrapposizioni (`ui.py`, `discovery.py`)**:
+  - In `_resolve_conflicts_modal` (`clone_mc_and_pull`), i mondi Minecraft la cui duplicazione fallisce vengono ora anche deselezionati (`selected = False`) così il backup post-sync non sovrascrive mai `Corrente` in presenza di più conflitti.
+  - Controllo globale `_overlaps_seen_path` direttamente in `SaveDiscovery._add_entry`, garantendo zero sovrapposizioni padre/figlio tra percorsi INI (Fase 3) e `Documents\My Games` / `SEED_FOLDERS` (Fase 4).
+  - Rafforzato il test di rollback `_rotate_snapshots` e aggiunti 5 nuovi test di regressione dedicati (**42/42 test** automatici).
+
+---
+
 ## [1.7.0] - 2026-11-21
 
 ### Fix Critici, Sicurezza FS Windows & Hardening Completo (23 bug risolti)

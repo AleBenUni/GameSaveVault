@@ -5,13 +5,27 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 _CONFIG_IO_LOCK = threading.Lock()
+_SNAPSHOT_STATE_LOCK = threading.Lock()
+_ACTIVE_ROTATIONS: Set[str] = set()
+
+_STEAM_LOCAL_ACC_RE = re.compile(r"^(.*\\userdata\\)(\d+)(?:\\.+)?$", re.IGNORECASE)
+_STEAM_MANIFEST_ACC_RE = re.compile(r"(?:^%STEAM_USERDATA%\\|\\userdata\\)(\d+)(?:\\.+)?$", re.IGNORECASE)
+_BEDROCK_LOCAL_XUID_RE = re.compile(
+    r"^(.*\\(?:2?minecraft bedrock)\\users\\)(\d+)(\\games\\com\.mojang\\.*)$",
+    re.IGNORECASE,
+)
+_BEDROCK_MANIFEST_XUID_RE = re.compile(
+    r"\\(?:2?minecraft bedrock)\\users\\(\d+)\\games\\com\.mojang\\",
+    re.IGNORECASE,
+)
 
 
 def _safe_int(val: object, default: int, min_v: Optional[int] = None, max_v: Optional[int] = None) -> int:
@@ -239,20 +253,75 @@ class ConfigStore:
         return self.load(steam_resolver)
 
 
-def load_manifest_if_exists(snapshot_dir: Path) -> Optional[dict]:
+def mark_rotation_active(destination_root: Path) -> str:
+    """Register destination_root as currently undergoing snapshot rotation."""
+    key = normalize_path_key(str(destination_root))
+    with _SNAPSHOT_STATE_LOCK:
+        _ACTIVE_ROTATIONS.add(key)
+    return key
+
+
+def unmark_rotation_active(dest_key: str) -> None:
+    """Clear active rotation mark for destination_root."""
+    with _SNAPSHOT_STATE_LOCK:
+        _ACTIVE_ROTATIONS.discard(dest_key)
+
+
+def _is_valid_manifest_file(manifest_path: Path) -> bool:
+    if not manifest_path.is_file():
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and isinstance(data.get("entries"), list)
+    except Exception:
+        return False
+
+
+def recover_interrupted_rotation_if_needed(destination_root: Path) -> bool:
+    """Safely recover Corrente / Precedente_1 after a crashed rotation (never while a rotation is active)."""
+    dest_key = normalize_path_key(str(destination_root))
+    with _SNAPSHOT_STATE_LOCK:
+        if dest_key in _ACTIVE_ROTATIONS:
+            return False
+        _ACTIVE_ROTATIONS.add(dest_key)
+    recovered = False
+    try:
+        current_dir = destination_root / "Corrente"
+        staging_dir = destination_root / "_InCorso"
+        old_cur_tmp = destination_root / "_OldCurrent_Tmp"
+        prev1_dir = destination_root / "Precedente_1"
+
+        if not current_dir.exists():
+            if _is_valid_manifest_file(staging_dir / "manifest.json"):
+                try:
+                    os.replace(staging_dir, current_dir)
+                    recovered = True
+                except OSError:
+                    pass
+            elif _is_valid_manifest_file(old_cur_tmp / "manifest.json"):
+                try:
+                    os.replace(old_cur_tmp, current_dir)
+                    recovered = True
+                except OSError:
+                    pass
+
+        if current_dir.exists() and old_cur_tmp.exists() and not prev1_dir.exists():
+            try:
+                os.replace(old_cur_tmp, prev1_dir)
+                recovered = True
+            except OSError:
+                pass
+        return recovered
+    finally:
+        with _SNAPSHOT_STATE_LOCK:
+            _ACTIVE_ROTATIONS.discard(dest_key)
+
+
+def load_manifest_if_exists(snapshot_dir: Path, *, allow_recovery: bool = False) -> Optional[dict]:
     manifest_path = snapshot_dir / "manifest.json"
     if not manifest_path.is_file():
-        # Auto-recover completed _InCorso staging snapshot if Corrente was left absent after an interrupted rotation
-        if snapshot_dir.name == "Corrente" and not snapshot_dir.exists():
-            staging_dir = snapshot_dir.parent / "_InCorso"
-            staging_manifest = staging_dir / "manifest.json"
-            if staging_manifest.is_file():
-                try:
-                    test_data = json.loads(staging_manifest.read_text(encoding="utf-8"))
-                    if isinstance(test_data, dict) and isinstance(test_data.get("entries"), list):
-                        os.replace(staging_dir, snapshot_dir)
-                except Exception:
-                    pass
+        if allow_recovery and snapshot_dir.name == "Corrente" and not snapshot_dir.exists():
+            recover_interrupted_rotation_if_needed(snapshot_dir.parent)
         if not manifest_path.is_file():
             return None
     try:
@@ -294,15 +363,83 @@ def build_sync_baseline_entry(
     }
 
 
+def _extract_account_scope(raw_path: str) -> Optional[tuple[str, str]]:
+    """Return ('steam', account_id) or ('bedrock', xuid) when raw_path is scoped to a numeric Steam/Bedrock account."""
+    if not raw_path:
+        return None
+    norm = raw_path.replace("/", "\\").strip()
+    m_st = _STEAM_MANIFEST_ACC_RE.search(norm)
+    if m_st:
+        return ("steam", m_st.group(1))
+    m_br = _BEDROCK_MANIFEST_XUID_RE.search(norm)
+    if m_br:
+        return ("bedrock", m_br.group(1))
+    return None
+
+
+def has_distinct_local_account_conflict(
+    local_path: str,
+    manifest_raw_path: str,
+) -> bool:
+    """Return True if local_path and manifest_raw_path belong to DIFFERENT Steam accounts / Bedrock XUIDs
+    that BOTH exist on the current PC (preventing cross-PC account-agnostic keys from colliding locally).
+    """
+    if not local_path or not manifest_raw_path:
+        return False
+    loc_norm = local_path.replace("/", "\\").strip()
+    man_norm = manifest_raw_path.replace("/", "\\").strip()
+
+    m_loc_st = _STEAM_LOCAL_ACC_RE.match(loc_norm)
+    m_man_st = _STEAM_MANIFEST_ACC_RE.search(man_norm)
+    if m_loc_st and m_man_st:
+        loc_acc = m_loc_st.group(2)
+        man_acc = m_man_st.group(1)
+        if loc_acc != man_acc:
+            sibling = Path(m_loc_st.group(1)) / man_acc
+            if _safe_is_dir(sibling):
+                return True
+
+    m_loc_br = _BEDROCK_LOCAL_XUID_RE.match(loc_norm)
+    m_man_br = _BEDROCK_MANIFEST_XUID_RE.search(man_norm)
+    if m_loc_br and m_man_br:
+        loc_xuid = m_loc_br.group(2)
+        man_xuid = m_man_br.group(1)
+        if loc_xuid != man_xuid:
+            sibling = Path(m_loc_br.group(1)) / man_xuid
+            if _safe_is_dir(sibling):
+                return True
+
+    return False
+
+
+def _exact_match_keys(raw_or_decoded_path: str, game_library_roots: Optional[List[str]] = None) -> List[str]:
+    """Return exact (account-preserving) equivalence keys without collapsing different Steam/Bedrock accounts."""
+    if not raw_or_decoded_path:
+        return []
+    keys: List[str] = []
+    raw_scope = _extract_account_scope(raw_or_decoded_path)
+    decoded = decode_portable_path(raw_or_decoded_path, game_library_roots=game_library_roots)
+    dec_scope = _extract_account_scope(decoded) if decoded else None
+    same_account = (raw_scope is None) or (dec_scope == raw_scope)
+
+    candidates = [canonical_portable_key(raw_or_decoded_path)]
+    if same_account and decoded:
+        candidates.insert(0, normalize_path_key(decoded))
+        candidates.append(canonical_portable_key(decoded))
+    for k in candidates:
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
 def _cross_pc_match_keys(raw_or_decoded_path: str, game_library_roots: Optional[List[str]] = None) -> List[str]:
     """Generate ordered cross-PC equivalence keys for a save path (decoded, portable, game-dir tail, and Bedrock fallback)."""
     if not raw_or_decoded_path:
         return []
-    keys: List[str] = []
+    keys: List[str] = list(_exact_match_keys(raw_or_decoded_path, game_library_roots=game_library_roots))
     decoded = decode_portable_path(raw_or_decoded_path, game_library_roots=game_library_roots)
     for k in (
         normalize_path_key(decoded),
-        canonical_portable_key(raw_or_decoded_path),
         canonical_portable_key(decoded),
     ):
         if k and k not in keys:
@@ -336,6 +473,7 @@ def merge_entries(
     """
     merged_by_id: Dict[str, SaveEntry] = {}
     seen_keys: Dict[str, str] = {}
+    exact_seen_keys: Dict[str, str] = {}
     seen_local_paths: set[str] = set()
     lib_roots = config.game_library_roots if config else None
 
@@ -358,14 +496,8 @@ def merge_entries(
             if eid:
                 manifest_by_id[eid] = item
                 raw_sp = str(item.get("source_path") or "")
-                dec_sp = decode_portable_path(raw_sp, game_library_roots=lib_roots) if raw_sp else ""
-                for exk in (
-                    normalize_path_key(dec_sp) if dec_sp else "",
-                    canonical_portable_key(raw_sp) if raw_sp else "",
-                    canonical_portable_key(dec_sp) if dec_sp else "",
-                ):
-                    if exk:
-                        exact_manifest_key_to_id.setdefault(exk, eid)
+                for exk in _exact_match_keys(raw_sp, lib_roots):
+                    exact_manifest_key_to_id.setdefault(exk, eid)
                 for mk in _cross_pc_match_keys(raw_sp, lib_roots):
                     manifest_key_to_id.setdefault(mk, eid)
 
@@ -374,14 +506,8 @@ def merge_entries(
     for cid, citem in (config.entries or {}).items():
         if isinstance(citem, dict):
             raw_cp = str(citem.get("source_path") or "")
-            dec_cp = decode_portable_path(raw_cp, game_library_roots=lib_roots) if raw_cp else ""
-            for exk in (
-                normalize_path_key(dec_cp) if dec_cp else "",
-                canonical_portable_key(raw_cp) if raw_cp else "",
-                canonical_portable_key(dec_cp) if dec_cp else "",
-            ):
-                if exk:
-                    exact_config_key_to_id.setdefault(exk, cid)
+            for exk in _exact_match_keys(raw_cp, lib_roots):
+                exact_config_key_to_id.setdefault(exk, cid)
             for ck in _cross_pc_match_keys(raw_cp, lib_roots):
                 config_key_to_id.setdefault(ck, cid)
 
@@ -393,14 +519,7 @@ def merge_entries(
         local_norm = normalize_path_key(entry.source_path) if entry.source_path else ""
         if not local_norm:
             continue
-        exact_keys = [
-            k
-            for k in (
-                local_norm,
-                canonical_portable_key(entry.source_path),
-            )
-            if k
-        ]
+        exact_keys = _exact_match_keys(entry.source_path, lib_roots)
         if entry.entry_id in manifest_by_id:
             reserved_manifest_ids.setdefault(entry.entry_id, local_norm)
         else:
@@ -416,39 +535,70 @@ def merge_entries(
                     reserved_config_ids.setdefault(exact_config_key_to_id[exk], local_norm)
                     break
 
-    def _can_claim_manifest(cand_id: str, owner_norm: str) -> bool:
+    def _can_claim_manifest(cand_id: str, owner_norm: str, local_source: str) -> bool:
         if cand_id in merged_by_id:
             return False
         res_owner = reserved_manifest_ids.get(cand_id)
-        return res_owner is None or res_owner == owner_norm
+        if res_owner is not None and res_owner != owner_norm:
+            return False
+        m_obj = manifest_by_id.get(cand_id)
+        if m_obj is not None and has_distinct_local_account_conflict(local_source, str(m_obj.get("source_path") or "")):
+            return False
+        return True
 
-    def _can_claim_config(cand_id: str, owner_norm: str) -> bool:
+    def _can_claim_config(cand_id: str, owner_norm: str, local_source: str) -> bool:
         if cand_id in merged_by_id:
             return False
         res_owner = reserved_config_ids.get(cand_id)
-        return res_owner is None or res_owner == owner_norm
+        if res_owner is not None and res_owner != owner_norm:
+            return False
+        c_obj = (config.entries or {}).get(cand_id)
+        if isinstance(c_obj, dict) and has_distinct_local_account_conflict(
+            local_source, str(c_obj.get("source_path") or "")
+        ):
+            return False
+        return True
 
     # 1. Start with disk-discovered entries, reconciling cross-PC entry_ids with manifest/config
     for entry in discovered:
         local_norm = normalize_path_key(entry.source_path) if entry.source_path else ""
         if local_norm and local_norm in seen_local_paths:
             continue
+        entry_exact_keys = _exact_match_keys(entry.source_path, lib_roots)
         entry_keys = _cross_pc_match_keys(entry.source_path, lib_roots)
 
         # If this local path matches a manifest entry or config entry created on another PC,
         # adopt that entry_id so Corrente archives and selection state stay unified across PCs!
         if entry.entry_id not in manifest_by_id:
-            for ek in entry_keys:
-                cand_mid = manifest_key_to_id.get(ek)
-                if cand_mid and _can_claim_manifest(cand_mid, local_norm):
-                    entry.entry_id = cand_mid
+            adopted_mid = None
+            for exk in entry_exact_keys:
+                cand_mid = exact_manifest_key_to_id.get(exk)
+                if cand_mid and _can_claim_manifest(cand_mid, local_norm, entry.source_path):
+                    adopted_mid = cand_mid
                     break
+            if adopted_mid is None:
+                for ek in entry_keys:
+                    cand_mid = manifest_key_to_id.get(ek)
+                    if cand_mid and _can_claim_manifest(cand_mid, local_norm, entry.source_path):
+                        adopted_mid = cand_mid
+                        break
+            if adopted_mid:
+                entry.entry_id = adopted_mid
         if entry.entry_id not in config.entries and entry.entry_id not in manifest_by_id:
-            for ek in entry_keys:
-                cand_cid = config_key_to_id.get(ek)
-                if cand_cid and _can_claim_config(cand_cid, local_norm):
-                    entry.entry_id = cand_cid
+            adopted_cid = None
+            for exk in entry_exact_keys:
+                cand_cid = exact_config_key_to_id.get(exk)
+                if cand_cid and _can_claim_config(cand_cid, local_norm, entry.source_path):
+                    adopted_cid = cand_cid
                     break
+            if adopted_cid is None:
+                for ek in entry_keys:
+                    cand_cid = config_key_to_id.get(ek)
+                    if cand_cid and _can_claim_config(cand_cid, local_norm, entry.source_path):
+                        adopted_cid = cand_cid
+                        break
+            if adopted_cid:
+                entry.entry_id = adopted_cid
 
         saved = config.entries.get(entry.entry_id)
         if not isinstance(saved, dict):
@@ -458,7 +608,7 @@ def merge_entries(
                 if (
                     alt_cid
                     and isinstance(config.entries.get(alt_cid), dict)
-                    and _can_claim_config(alt_cid, local_norm)
+                    and _can_claim_config(alt_cid, local_norm, entry.source_path)
                 ):
                     saved = config.entries[alt_cid]
                     break
@@ -484,7 +634,7 @@ def merge_entries(
         if mitem is None:
             for ek in entry_keys:
                 alt_mid = manifest_key_to_id.get(ek)
-                if alt_mid and alt_mid in manifest_by_id and _can_claim_manifest(alt_mid, local_norm):
+                if alt_mid and alt_mid in manifest_by_id and _can_claim_manifest(alt_mid, local_norm, entry.source_path):
                     mitem = manifest_by_id[alt_mid]
                     entry.entry_id = alt_mid
                     break
@@ -499,6 +649,8 @@ def merge_entries(
             merged_by_id[entry.entry_id] = entry
         if local_norm:
             seen_local_paths.add(local_norm)
+        for exk in entry_exact_keys:
+            exact_seen_keys.setdefault(exk, entry.entry_id)
         for ek in entry_keys:
             seen_keys.setdefault(ek, entry.entry_id)
 
@@ -510,9 +662,17 @@ def merge_entries(
         if not raw_saved_path:
             continue
         decoded_saved_path = decode_portable_path(raw_saved_path, game_library_roots=lib_roots)
+        saved_exact_keys = _exact_match_keys(raw_saved_path, lib_roots)
         saved_keys = _cross_pc_match_keys(raw_saved_path, lib_roots)
-        if any(k in seen_keys for k in saved_keys):
+        exact_hit = next((exact_seen_keys[k] for k in saved_exact_keys if k in exact_seen_keys), None)
+        if exact_hit is not None:
             continue
+        fuzzy_hit = next((seen_keys[k] for k in saved_keys if k in seen_keys), None)
+        if fuzzy_hit is not None and fuzzy_hit in merged_by_id:
+            hit_entry = merged_by_id[fuzzy_hit]
+            # Only consider already-seen via fuzzy key if this isn't a distinct multi-account entry present in manifest
+            if eid not in manifest_by_id and not has_distinct_local_account_conflict(hit_entry.source_path, raw_saved_path):
+                continue
 
         is_custom = bool(saved.get("is_custom", False))
         if eid in legacy_superseded_ids or (not is_custom and is_legacy_monolithic_minecraft_path(decoded_saved_path)):
@@ -523,10 +683,13 @@ def merge_entries(
         if mitem is None:
             for sk in saved_keys:
                 alt_mid = manifest_key_to_id.get(sk)
-                if alt_mid and alt_mid in manifest_by_id:
-                    mitem = manifest_by_id[alt_mid]
-                    eid = alt_mid
-                    break
+                if alt_mid and alt_mid in manifest_by_id and alt_mid not in merged_by_id:
+                    if not has_distinct_local_account_conflict(
+                        decoded_saved_path, str(manifest_by_id[alt_mid].get("source_path") or "")
+                    ):
+                        mitem = manifest_by_id[alt_mid]
+                        eid = alt_mid
+                        break
         if eid in merged_by_id:
             continue
         in_manifest = mitem is not None
@@ -536,8 +699,13 @@ def merge_entries(
 
         restored = SaveEntry.from_config_dict(saved)
         restored.entry_id = eid
-        restored.source_path = decoded_saved_path
-        restored.exists = _safe_is_dir(Path(restored.source_path))
+        dec_saved_norm = normalize_path_key(decoded_saved_path) if decoded_saved_path else ""
+        if dec_saved_norm and dec_saved_norm in seen_local_paths:
+            restored.source_path = raw_saved_path
+            restored.exists = False
+        else:
+            restored.source_path = decoded_saved_path
+            restored.exists = _safe_is_dir(Path(restored.source_path))
         if not is_custom and not in_manifest and restored.exists:
             # Folder still exists on disk but is no longer emitted by discovery
             # (e.g. a studio parent folder that was split into per-game subfolders)
@@ -557,8 +725,10 @@ def merge_entries(
                 restored.status_detail = "Cartella non trovata su questo PC"
 
         merged_by_id[eid] = restored
+        for exk in saved_exact_keys:
+            exact_seen_keys.setdefault(exk, eid)
         for sk in saved_keys:
-            seen_keys[sk] = eid
+            seen_keys.setdefault(sk, eid)
 
     # 3. Bring in any entries present in Corrente/manifest.json (e.g. from another PC or purged config.json)
     for eid, mitem in manifest_by_id.items():
@@ -566,19 +736,34 @@ def merge_entries(
             continue
         raw_mpath = str(mitem.get("source_path", ""))
         source_path = decode_portable_path(raw_mpath, game_library_roots=lib_roots)
+        m_exact_keys = _exact_match_keys(raw_mpath, lib_roots)
         m_keys = _cross_pc_match_keys(raw_mpath, lib_roots)
-        matched_existing_id = next((seen_keys[k] for k in m_keys if k in seen_keys), None)
+        matched_existing_id = next((exact_seen_keys[k] for k in m_exact_keys if k in exact_seen_keys), None)
+        if matched_existing_id is None:
+            matched_existing_id = next((seen_keys[k] for k in m_keys if k in seen_keys), None)
         if matched_existing_id is not None and matched_existing_id in merged_by_id:
             existing = merged_by_id[matched_existing_id]
-            _attach_manifest_metadata(existing, mitem, manifest_ts, manifest_machine)
-            continue
+            # Never absorb a second distinct manifest entry (e.g. second Steam account / Bedrock XUID)
+            # into an existing entry that is ALREADY linked to its own manifest item or belongs to another local account!
+            if not existing.in_current_backup and not has_distinct_local_account_conflict(
+                existing.source_path, raw_mpath
+            ):
+                _attach_manifest_metadata(existing, mitem, manifest_ts, manifest_machine)
+                continue
 
         try:
             stype = SourceType(str(mitem.get("source_type", SourceType.SYSTEM.value)))
         except ValueError:
             stype = SourceType.SYSTEM
 
-        exists_now = bool(source_path and _safe_is_dir(Path(source_path)))
+        dec_norm = normalize_path_key(source_path) if source_path else ""
+        if dec_norm and dec_norm in seen_local_paths:
+            # Remapping collapsed a second archived account onto an already-claimed local account folder:
+            # keep raw portable path so this entry stays cleanly ARCHIVED_ONLY without aliasing the local folder.
+            source_path = raw_mpath
+            exists_now = False
+        else:
+            exists_now = bool(source_path and _safe_is_dir(Path(source_path)))
         entry = SaveEntry(
             entry_id=eid,
             name=str(mitem.get("name", eid)),
@@ -598,8 +783,10 @@ def merge_entries(
                 f"Solo in backup{src_pc} • conservato automaticamente ({entry.backup_file_count or 0} file)"
             )
         merged_by_id[eid] = entry
+        for exk in m_exact_keys:
+            exact_seen_keys.setdefault(exk, eid)
         for mk in m_keys:
-            seen_keys[mk] = eid
+            seen_keys.setdefault(mk, eid)
 
     visible = [e for e in merged_by_id.values() if not e.ignored]
     visible.sort(

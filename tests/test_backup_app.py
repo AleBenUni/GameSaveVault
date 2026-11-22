@@ -2648,16 +2648,20 @@ class TestGameSaveBackup(unittest.TestCase):
             orig_rename(src, dst, *args, **kwargs)
 
         with mock.patch.object(eng, "_rename_resilient", side_effect=_fail_second_move):
-            rot_err = eng._rotate_snapshots()
-        self.assertIsNotNone(rot_err)
+            ok_rot, rot_err = eng._rotate_snapshots()
+        self.assertFalse(ok_rot)
+        self.assertTrue(bool(rot_err))
         self.assertTrue((dest / CURRENT_DIR_NAME / "manifest.json").is_file())
         self.assertTrue((dest / PREV_1_DIR_NAME / "marker_p1.txt").is_file())
         self.assertTrue((dest / PREV_2_DIR_NAME / "marker_p2.txt").is_file())
 
-        # [M2] load_manifest_if_exists auto-recovers _InCorso -> Corrente when Corrente is absent
+        # [M2] load_manifest_if_exists(allow_recovery=True) recovers _InCorso -> Corrente when Corrente is absent
         rec_dest = self.tmp / "RecoverDest"
         self._make_file(rec_dest / STAGING_DIR_NAME / "manifest.json", json.dumps(man2).encode("utf-8"))
-        recovered = load_manifest_if_exists(rec_dest / CURRENT_DIR_NAME)
+        # Default read-only mode must NOT mutate folders as a side-effect
+        self.assertIsNone(load_manifest_if_exists(rec_dest / CURRENT_DIR_NAME))
+        self.assertFalse((rec_dest / CURRENT_DIR_NAME).exists())
+        recovered = load_manifest_if_exists(rec_dest / CURRENT_DIR_NAME, allow_recovery=True)
         self.assertIsNotNone(recovered)
         self.assertTrue((rec_dest / CURRENT_DIR_NAME / "manifest.json").is_file())
 
@@ -2984,6 +2988,286 @@ class TestGameSaveBackup(unittest.TestCase):
             m5_res = restore_snapshot_entries(snap_m5, m5_man["entries"], create_safety_backup=True)
         self.assertEqual(len(m5_res), 1)
         self.assertFalse(m5_res[0].success)
+
+    def test_r1_locked_file_with_corrupt_previous_zip_keeps_partial_zip_on_disk(self) -> None:
+        g_dir = self.tmp / "R1LockedGame"
+        self._make_file(g_dir / "good.sav", b"v1-good")
+        dest = self.tmp / "R1Dest"
+        e = SaveEntry(
+            entry_id=make_entry_id(g_dir),
+            name="R1LockedGame",
+            source_path=str(g_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        rep1 = BackupEngine(dest).run_backup([e])
+        self.assertEqual(rep1.error_count, 0)
+        man1 = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        old_zip = dest / CURRENT_DIR_NAME / man1["entries"][0]["zip_rel_path"]
+        # Corrupt the existing ZIP in Corrente so _preserve_and_verify_previous fails
+        old_zip.write_bytes(b"corrupted-not-a-zip")
+
+        # Update good.sav and add a locked file that raises OSError on open()
+        self._make_file(g_dir / "good.sav", b"v2-updated")
+        locked_file = self._make_file(g_dir / "locked.sav", b"locked-data")
+        real_open = open
+
+        def _failing_open(file, mode="r", *args, **kwargs):
+            if "r" in str(mode) and os.path.normcase(str(file)) == os.path.normcase(str(locked_file)):
+                raise PermissionError("Simulated antivirus lock on locked.sav")
+            return real_open(file, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_failing_open):
+            rep2 = BackupEngine(dest).run_backup([e])
+
+        self.assertTrue(rep2.rotated)
+        self.assertEqual(rep2.error_count, 0)
+        self.assertEqual(rep2.warning_count, 1)
+        man2 = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertIsNotNone(man2)
+        self.assertEqual(len(man2["entries"]), 1)
+        new_zip = dest / CURRENT_DIR_NAME / man2["entries"][0]["zip_rel_path"]
+        self.assertTrue(new_zip.is_file(), "Manifest points to missing ZIP after partial backup fallback failure!")
+        with zipfile.ZipFile(new_zip, "r") as zf:
+            self.assertEqual(zf.namelist(), ["good.sav"])
+            self.assertEqual(zf.read("good.sav"), b"v2-updated")
+
+    def test_r2_multi_account_full_isolation_analyze_pull_delete_and_merge_step3(self) -> None:
+        ud = self.steam_dir / "userdata"
+        acc1_dir = ud / "10001" / "620" / "remote"
+        acc2_dir = ud / "20002" / "620" / "remote"
+        self._make_file(acc1_dir / "acc1_unique.sav", b"only-acc1")
+        self._make_file(acc2_dir / "acc2_unique.sav", b"only-acc2")
+
+        e1 = SaveEntry(
+            entry_id=make_entry_id(acc1_dir),
+            name="Portal 2 (Steam 10001)",
+            source_path=str(acc1_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Steam Cloud",
+            appid="620",
+            selected=True,
+        )
+        e2 = SaveEntry(
+            entry_id=make_entry_id(acc2_dir),
+            name="Portal 2 (Steam 20002)",
+            source_path=str(acc2_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Steam Cloud",
+            appid="620",
+            selected=True,
+        )
+        dest = self.tmp / "R2Dest"
+        # Only acc2 is backed up in Corrente
+        BackupEngine(dest).run_backup([e2])
+        cur_man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        cfg = BackupConfig(destination_dir=str(dest))
+
+        merged = merge_entries([e1, e2], cfg, cur_man)
+        self.assertEqual(len(merged), 2)
+        analyze_entries(merged, heavy_warning_mb=500, current_manifest=cur_man, snapshot_dir=dest / CURRENT_DIR_NAME)
+        by_src = {os.path.normcase(e.source_path): e for e in merged}
+        m_acc1 = by_src[os.path.normcase(str(acc1_dir))]
+        m_acc2 = by_src[os.path.normcase(str(acc2_dir))]
+
+        self.assertFalse(m_acc1.in_current_backup)
+        self.assertEqual(m_acc1.sync_state, SyncState.LOCAL_ONLY)
+        self.assertTrue(m_acc2.in_current_backup)
+
+        # sync_pull on acc1 must NOT pull acc2's ZIP into acc1 nor prune acc1_unique.sav!
+        pull_res = sync_pull_entries_from_current(dest, [m_acc1], create_safety_backup=False)
+        self.assertEqual(len(pull_res), 1)
+        self.assertFalse(pull_res[0].success)
+        self.assertTrue((acc1_dir / "acc1_unique.sav").is_file())
+        self.assertFalse((acc1_dir / "acc2_unique.sav").exists())
+
+        # remove_entry_from_current_backup(acc1) must NOT delete acc2 from Corrente!
+        ok_rm, _ = remove_entry_from_current_backup(dest, m_acc1.entry_id, source_path=m_acc1.source_path)
+        self.assertTrue(ok_rm)
+        man_after_rm = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertEqual([it["entry_id"] for it in man_after_rm["entries"]], [e2.entry_id])
+
+        # Now back up BOTH acc1 and acc2, then simulate PC 2 having ONLY acc1 locally:
+        # merge_entries Step 3 must return 2 distinct entries (acc1 local + acc2 ARCHIVED_ONLY), never overwriting acc1!
+        BackupEngine(dest).run_backup([e1, e2])
+        man_both = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertEqual(len(man_both["entries"]), 2)
+        shutil.rmtree(ud / "20002")  # Simulate PC 2 where only acc1 exists on disk
+        e1_fresh = SaveEntry(
+            entry_id=make_entry_id(acc1_dir),
+            name="Portal 2 (Steam 10001)",
+            source_path=str(acc1_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Steam Cloud",
+            appid="620",
+            selected=True,
+        )
+        merged_pc2 = merge_entries([e1_fresh], cfg, man_both)
+        self.assertEqual(len(merged_pc2), 2)
+        by_id_pc2 = {e.entry_id: e for e in merged_pc2}
+        self.assertIn(e1.entry_id, by_id_pc2)
+        self.assertIn(e2.entry_id, by_id_pc2)
+        self.assertTrue(by_id_pc2[e1.entry_id].exists)
+        self.assertEqual(by_id_pc2[e2.entry_id].status, EntryStatus.ARCHIVED_ONLY)
+        self.assertFalse(by_id_pc2[e2.entry_id].exists)
+
+        # Same multi-XUID isolation for Minecraft Bedrock on the same PC
+        x1 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "1111111111" / "games" / "com.mojang" / "resource_packs"
+        x2 = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users" / "2222222222" / "games" / "com.mojang" / "resource_packs"
+        self._make_file(x1 / "x1.json", b"1")
+        self._make_file(x2 / "x2.json", b"2")
+        bx1 = SaveEntry(entry_id=make_entry_id(x1), name="MC X1", source_path=str(x1), source_type=SourceType.OFFICIAL, root_label="Dati", selected=True)
+        bx2 = SaveEntry(entry_id=make_entry_id(x2), name="MC X2", source_path=str(x2), source_type=SourceType.OFFICIAL, root_label="Dati", selected=True)
+        b_dest = self.tmp / "R2BedrockDest"
+        BackupEngine(b_dest).run_backup([bx2])
+        b_man = load_manifest_if_exists(b_dest / CURRENT_DIR_NAME)
+        b_merged = merge_entries([bx1, bx2], BackupConfig(destination_dir=str(b_dest)), b_man)
+        analyze_entries(b_merged, heavy_warning_mb=500, current_manifest=b_man, snapshot_dir=b_dest / CURRENT_DIR_NAME)
+        b_by_src = {os.path.normcase(e.source_path): e for e in b_merged}
+        self.assertFalse(b_by_src[os.path.normcase(str(x1))].in_current_backup)
+        self.assertEqual(b_by_src[os.path.normcase(str(x1))].sync_state, SyncState.LOCAL_ONLY)
+        self.assertTrue(b_by_src[os.path.normcase(str(x2))].in_current_backup)
+
+    def test_r3_load_manifest_during_rotation_does_not_corrupt_snapshots(self) -> None:
+        from game_save_backup.config_store import recover_interrupted_rotation_if_needed
+
+        g_dir = self.tmp / "R3Game"
+        self._make_file(g_dir / "s.sav", b"v1")
+        dest = self.tmp / "R3Dest"
+        e = SaveEntry(
+            entry_id=make_entry_id(g_dir),
+            name="R3Game",
+            source_path=str(g_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        rep1 = BackupEngine(dest).run_backup([e])
+        self.assertTrue(rep1.rotated)
+
+        # Modify file and trigger a second backup; inject concurrent load_manifest_if_exists calls
+        # right after Step 1 (Corrente -> _OldCurrent_Tmp) when Corrente is absent and _InCorso/manifest.json exists!
+        self._make_file(g_dir / "s.sav", b"v2-updated")
+        eng = BackupEngine(dest)
+        orig_rename = eng._rename_resilient
+        probed = {"called": False}
+
+        def _rename_with_mid_rotation_read(src: Path, dst: Path, *args, **kwargs) -> None:
+            orig_rename(src, dst, *args, **kwargs)
+            if src.name == CURRENT_DIR_NAME and dst.name == "_OldCurrent_Tmp":
+                probed["called"] = True
+                # Both read-only AND allow_recovery=True must NOT hijack _InCorso while rotation is active!
+                self.assertIsNone(load_manifest_if_exists(dest / CURRENT_DIR_NAME))
+                self.assertIsNone(load_manifest_if_exists(dest / CURRENT_DIR_NAME, allow_recovery=True))
+                self.assertFalse(recover_interrupted_rotation_if_needed(dest))
+
+        with mock.patch.object(eng, "_rename_resilient", side_effect=_rename_with_mid_rotation_read):
+            rep2 = eng.run_backup([e])
+
+        self.assertTrue(probed["called"])
+        self.assertTrue(rep2.rotated)
+        self.assertEqual(rep2.global_errors, [])
+        self.assertTrue((dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+        self.assertTrue((dest / PREV_1_DIR_NAME / "manifest.json").is_file())
+        self.assertFalse((dest / "_OldCurrent_Tmp").exists())
+
+        # Cold recovery (no active rotation) must recover both _InCorso -> Corrente and _OldCurrent_Tmp -> Precedente_1
+        cold_dest = self.tmp / "R3ColdRecovery"
+        self._make_file(cold_dest / "_InCorso" / "manifest.json", b'{"entries":[]}')
+        self._make_file(cold_dest / "_OldCurrent_Tmp" / "manifest.json", b'{"entries":[]}')
+        self.assertTrue(recover_interrupted_rotation_if_needed(cold_dest))
+        self.assertTrue((cold_dest / CURRENT_DIR_NAME / "manifest.json").is_file())
+        self.assertTrue((cold_dest / PREV_1_DIR_NAME / "manifest.json").is_file())
+        self.assertFalse((cold_dest / "_OldCurrent_Tmp").exists())
+
+    def test_r4_resolve_conflicts_modal_deselects_failed_mc_clone_with_multiple_conflicts(self) -> None:
+        from game_save_backup.ui import GameSaveBackupApp
+
+        mc_w = self.roots.roaming_appdata / ".minecraft" / "saves" / "R4FailWorld"
+        self._make_file(mc_w / "level.dat", b"mc")
+        other_dir = self.tmp / "R4OtherGame"
+        self._make_file(other_dir / "slot.sav", b"other")
+
+        e_mc = SaveEntry(
+            entry_id=make_entry_id(mc_w),
+            name="Minecraft Java (Mondo: R4FailWorld)",
+            source_path=str(mc_w),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Java: R4FailWorld",
+            selected=True,
+            sync_state=SyncState.CONFLICT,
+        )
+        e_other = SaveEntry(
+            entry_id=make_entry_id(other_dir),
+            name="R4OtherGame",
+            source_path=str(other_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+            sync_state=SyncState.CONFLICT,
+        )
+
+        d = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        d.entries = [e_mc, e_other]
+        d._entries_by_id = {e_mc.entry_id: e_mc, e_other.entry_id: e_other}
+        d._show_in_app_modal = mock.Mock(return_value="clone_mc_and_pull")
+        d._render_rows = mock.Mock()
+        d._update_summary = mock.Mock()
+        d._show_result_banner = mock.Mock()
+        d._emit_log = mock.Mock()
+
+        with mock.patch("game_save_backup.ui.clone_local_minecraft_world_for_conflict", side_effect=OSError("locked")):
+            pulls, run_bk, cont = d._resolve_conflicts_modal([e_mc, e_other])
+
+        self.assertTrue(cont)
+        self.assertFalse(run_bk)
+        self.assertEqual([e.entry_id for e in pulls], [e_other.entry_id])
+        self.assertFalse(e_mc.selected, "Failed-clone Minecraft world must be deselected so post-sync backup cannot overwrite Corrente!")
+
+    def test_r5_discovery_no_parent_child_overlap_between_ini_and_my_games_or_seed(self) -> None:
+        resolver = SteamResolver(self.data_dir / "r5_cache.json", steam_roots_override=[self.steam_dir])
+        disc = SaveDiscovery(self.roots, resolver)
+
+        lib = self.tmp / "R5Lib"
+        # INI pointing to a subfolder of Documents\My Games\Skyrim
+        sky_ini_dir = lib / "SkyrimGame"
+        sky_ini_dir.mkdir(parents=True)
+        sky_parent = self.roots.documents / "My Games" / "Skyrim"
+        sky_saves = sky_parent / "Saves"
+        self._make_file(sky_saves / "quicksave.ess", b"sky")
+        (sky_ini_dir / "steam_emu.ini").write_text(f"[Settings]\nSavePath={sky_saves}\n", encoding="utf-8")
+
+        # Sibling game in My Games must STILL be discovered
+        other_mg = self.roots.documents / "My Games" / "Terraria"
+        self._make_file(other_mg / "Worlds" / "w1.wld", b"ter")
+
+        # INI pointing to a subfolder of a SEED_FOLDERS entry (Documents\Teardown\SaveData)
+        td_ini_dir = lib / "TeardownGame"
+        td_ini_dir.mkdir(parents=True)
+        td_parent = self.roots.documents / "Teardown"
+        td_saves = td_parent / "SaveData"
+        self._make_file(td_saves / "savegame.xml", b"<save/>")
+        (td_ini_dir / "ALI213.ini").write_text(f"[Settings]\nSavePath={td_saves}\n", encoding="utf-8")
+
+        found = disc.discover_all([str(lib)], enable_heuristics=True)
+        norm_paths = [os.path.normcase(os.path.normpath(e.source_path)) for e in found]
+
+        self.assertIn(os.path.normcase(os.path.normpath(str(sky_saves))), norm_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(sky_parent))), norm_paths)
+        self.assertIn(os.path.normcase(os.path.normpath(str(td_saves))), norm_paths)
+        self.assertNotIn(os.path.normcase(os.path.normpath(str(td_parent))), norm_paths)
+        self.assertIn(os.path.normcase(os.path.normpath(str(other_mg))), norm_paths)
+
+        # Global invariant: zero parent/child overlaps among all discovered entries
+        for i, p1 in enumerate(norm_paths):
+            for j, p2 in enumerate(norm_paths):
+                if i == j:
+                    continue
+                self.assertFalse(
+                    p2.startswith(p1 + os.sep),
+                    f"Parent/child overlap discovered: {p1} vs {p2}",
+                )
 
 
 if __name__ == "__main__":

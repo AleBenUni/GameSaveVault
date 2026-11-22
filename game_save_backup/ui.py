@@ -3192,7 +3192,7 @@ class GameSaveBackupApp(ctk.CTk):
                     enable_heuristics=scan_heur,
                 )
                 cur_dir = Path(scan_dest_dir) / "Corrente"
-                current_manifest = load_manifest_if_exists(cur_dir)
+                current_manifest = load_manifest_if_exists(cur_dir, allow_recovery=True)
                 merged = merge_entries(discovered, scan_cfg_snapshot, current_manifest, snapshot_dir=cur_dir)
 
                 self._event_queue.put(("SCAN_MERGED", merged))
@@ -6759,14 +6759,17 @@ class GameSaveBackupApp(ctk.CTk):
             return [], False, False
         if choice == "clone_mc_and_pull":
             cloned, failed_clone_ids = self._clone_conflicted_minecraft_worlds(conflicts)
-            self._render_rows(preserve_scroll=True)
-            self._update_summary()
             safe_pulls = [c for c in conflicts if c.entry_id not in failed_clone_ids]
             if failed_clone_ids:
+                for c in conflicts:
+                    if c.entry_id in failed_clone_ids:
+                        c.selected = False
                 self._show_result_banner(
-                    f"⚠ Duplicazione fallita per {len(failed_clone_ids)} mondi Minecraft: esclusi dallo scaricamento per evitare sovrascritture.",
+                    f"⚠ Duplicazione fallita per {len(failed_clone_ids)} mondi Minecraft: esclusi sia dallo scaricamento che dal backup per evitare sovrascritture.",
                     border_color="#EF4444",
                 )
+            self._render_rows(preserve_scroll=True)
+            self._update_summary()
             if not safe_pulls:
                 return [], False, False
             return safe_pulls, cloned > 0, True

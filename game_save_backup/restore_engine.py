@@ -20,8 +20,13 @@ from .backup_engine import (
     sha256_file,
     verify_zip_against_records,
 )
-from .config_store import _cross_pc_match_keys, load_manifest_if_exists
-from .discovery import make_entry_id
+from .config_store import (
+    _cross_pc_match_keys,
+    _exact_match_keys,
+    has_distinct_local_account_conflict,
+    load_manifest_if_exists,
+)
+from .discovery import make_entry_id, normalize_path_key
 from .minecraft_utils import (
     expand_legacy_minecraft_manifest,
     is_ignored_temp_or_safety_dir,
@@ -556,22 +561,56 @@ def sync_pull_entries_from_current(
     )
 
     by_id: Dict[str, dict] = {}
-    by_key: Dict[str, dict] = {}
+    by_exact_key: Dict[str, dict] = {}
+    by_key_items: Dict[str, List[dict]] = {}
     for item in snap.entries:
         eid = str(item.get("entry_id") or "")
         if eid:
             by_id[eid] = item
-            for mk in _cross_pc_match_keys(str(item.get("source_path") or ""), game_library_roots):
-                by_key.setdefault(mk, item)
+            raw_sp = str(item.get("source_path") or "")
+            for exk in _exact_match_keys(raw_sp, game_library_roots):
+                by_exact_key.setdefault(exk, item)
+            for mk in _cross_pc_match_keys(raw_sp, game_library_roots):
+                bucket = by_key_items.setdefault(mk, [])
+                if item not in bucket:
+                    bucket.append(item)
+
+    # Pre-reserve exact manifest IDs among entries_to_pull so fuzzy matching cannot hijack another account's item
+    reserved_ids: Dict[str, str] = {}
+    for e in entries_to_pull:
+        owner_tag = normalize_path_key(e.source_path) if e.source_path else e.entry_id
+        if e.entry_id in by_id:
+            reserved_ids.setdefault(e.entry_id, owner_tag)
+        elif e.source_path:
+            for exk in _exact_match_keys(e.source_path, game_library_roots):
+                if exk in by_exact_key:
+                    mid = str(by_exact_key[exk].get("entry_id") or "")
+                    if mid:
+                        reserved_ids.setdefault(mid, owner_tag)
+                    break
 
     selected_manifest_items: List[dict] = []
     missing_results: List[RestoreItemResult] = []
     for e in entries_to_pull:
+        owner_tag = normalize_path_key(e.source_path) if e.source_path else e.entry_id
         mitem = by_id.get(e.entry_id)
         if mitem is None and e.source_path:
+            for exk in _exact_match_keys(e.source_path, game_library_roots):
+                if exk in by_exact_key:
+                    mitem = by_exact_key[exk]
+                    break
+        if mitem is None and e.source_path:
             for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
-                if ek in by_key:
-                    mitem = by_key[ek]
+                for cand in by_key_items.get(ek, ()):
+                    cand_id = str(cand.get("entry_id") or "")
+                    res_owner = reserved_ids.get(cand_id)
+                    if res_owner is not None and res_owner != owner_tag:
+                        continue
+                    if has_distinct_local_account_conflict(e.source_path, str(cand.get("source_path") or "")):
+                        continue
+                    mitem = cand
+                    break
+                if mitem is not None:
                     break
         if mitem is not None:
             # Attach per-item target override on a shallow copy so two pulled entries cannot overwrite each other's target

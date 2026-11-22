@@ -776,7 +776,7 @@ class SaveDiscovery:
             return
 
         key = normalize_path_key(resolved_str)
-        if key in self._seen_paths:
+        if self._overlaps_seen_path(resolved_str):
             return
         if not _safe_is_dir(Path(resolved_str)):
             return

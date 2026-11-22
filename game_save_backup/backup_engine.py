@@ -17,9 +17,14 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from .config_store import (
     _attach_manifest_metadata,
     _cross_pc_match_keys,
+    _exact_match_keys,
     build_sync_baseline_entry,
     compute_manifest_files_signature,
+    has_distinct_local_account_conflict,
     load_manifest_if_exists,
+    mark_rotation_active,
+    recover_interrupted_rotation_if_needed,
+    unmark_rotation_active,
 )
 from .discovery import normalize_path_key
 from .minecraft_utils import (
@@ -288,7 +293,8 @@ def analyze_entries(
 
     expanded_manifest, _ = expand_legacy_minecraft_manifest(current_manifest, snapshot_dir=snapshot_dir)
     manifest_by_id: Dict[str, dict] = {}
-    manifest_key_to_item: Dict[str, dict] = {}
+    exact_manifest_key_to_id: Dict[str, str] = {}
+    manifest_key_to_ids: Dict[str, List[str]] = {}
     manifest_ts: Optional[str] = None
     manifest_machine: Optional[str] = None
     if expanded_manifest and isinstance(expanded_manifest.get("entries"), list):
@@ -298,8 +304,28 @@ def analyze_entries(
             if isinstance(item, dict) and item.get("entry_id"):
                 eid = str(item["entry_id"])
                 manifest_by_id[eid] = item
-                for mk in _cross_pc_match_keys(str(item.get("source_path", "")), game_library_roots):
-                    manifest_key_to_item.setdefault(mk, item)
+                raw_sp = str(item.get("source_path") or "")
+                for exk in _exact_match_keys(raw_sp, game_library_roots):
+                    exact_manifest_key_to_id.setdefault(exk, eid)
+                for mk in _cross_pc_match_keys(raw_sp, game_library_roots):
+                    bucket = manifest_key_to_ids.setdefault(mk, [])
+                    if eid not in bucket:
+                        bucket.append(eid)
+
+    # Pre-reserve exact manifest IDs so an earlier multi-account entry cannot match another account's manifest item
+    reserved_manifest_ids: Dict[str, str] = {}
+    for e in entries:
+        loc_k = normalize_path_key(e.source_path) if e.source_path else ""
+        owner_tag = loc_k or e.entry_id
+        if e.entry_id in manifest_by_id:
+            reserved_manifest_ids.setdefault(e.entry_id, owner_tag)
+        elif e.source_path:
+            for exk in _exact_match_keys(e.source_path, game_library_roots):
+                if exk in exact_manifest_key_to_id:
+                    reserved_manifest_ids.setdefault(exact_manifest_key_to_id[exk], owner_tag)
+                    break
+
+    claimed_manifest_ids: Set[str] = set()
 
     for idx, entry in enumerate(entries, start=1):
         if cancel_event is not None and cancel_event.is_set():
@@ -317,14 +343,39 @@ def analyze_entries(
                 progress_cb(idx, total, entry)
             continue
 
+        loc_k = normalize_path_key(entry.source_path) if entry.source_path else ""
+        owner_tag = loc_k or entry.entry_id
         mitem = manifest_by_id.get(entry.entry_id)
         if mitem is None and entry.source_path:
+            for exk in _exact_match_keys(entry.source_path, game_library_roots):
+                cand_mid = exact_manifest_key_to_id.get(exk)
+                if cand_mid and cand_mid not in claimed_manifest_ids:
+                    res_owner = reserved_manifest_ids.get(cand_mid)
+                    if res_owner is None or res_owner == owner_tag:
+                        mitem = manifest_by_id.get(cand_mid)
+                        break
+        if mitem is None and entry.source_path:
             for ek in _cross_pc_match_keys(entry.source_path, game_library_roots):
-                if ek in manifest_key_to_item:
-                    mitem = manifest_key_to_item[ek]
+                for cand_mid in manifest_key_to_ids.get(ek, ()):
+                    if cand_mid in claimed_manifest_ids:
+                        continue
+                    res_owner = reserved_manifest_ids.get(cand_mid)
+                    if res_owner is not None and res_owner != owner_tag:
+                        continue
+                    cand_item = manifest_by_id.get(cand_mid)
+                    if cand_item is not None and has_distinct_local_account_conflict(
+                        entry.source_path, str(cand_item.get("source_path") or "")
+                    ):
+                        continue
+                    mitem = cand_item
+                    break
+                if mitem is not None:
                     break
 
         if mitem is not None:
+            mid = str(mitem.get("entry_id") or "")
+            if mid:
+                claimed_manifest_ids.add(mid)
             _attach_manifest_metadata(entry, mitem, manifest_ts, manifest_machine)
         elif expanded_manifest is not None:
             entry.in_current_backup = False
@@ -592,29 +643,24 @@ class BackupEngine:
         )
 
         self.destination_root.mkdir(parents=True, exist_ok=True)
-        # If a previous rotation failed on the final rename (_InCorso -> Corrente) leaving Corrente absent
-        # while _InCorso has a valid manifest.json, recover _InCorso as Corrente before staging a new run!
+        # If a previous rotation failed leaving Corrente absent (or _OldCurrent_Tmp orphaned),
+        # recover cleanly before cleaning up any leftover _InCorso staging directory!
+        recover_interrupted_rotation_if_needed(self.destination_root)
         if self.staging_dir.exists():
-            if not self.current_dir.exists() and load_manifest_if_exists(self.staging_dir) is not None:
-                try:
-                    self._rename_resilient(self.staging_dir, self.current_dir)
-                except OSError:
-                    pass
-            if self.staging_dir.exists():
-                try:
-                    self._rmtree_resilient(self.staging_dir)
-                except OSError as exc:
-                    msg = f"Impossibile ripulire la cartella temporanea '{self.staging_dir}': {exc}"
-                    log("ERROR", msg)
-                    report.global_errors.append(msg)
-                    report.duration_seconds = time.monotonic() - start_time
-                    return report
+            try:
+                self._rmtree_resilient(self.staging_dir)
+            except OSError as exc:
+                msg = f"Impossibile ripulire la cartella temporanea '{self.staging_dir}': {exc}"
+                log("ERROR", msg)
+                report.global_errors.append(msg)
+                report.duration_seconds = time.monotonic() - start_time
+                return report
         self.staging_dir.mkdir(parents=True, exist_ok=True)
 
         prev_manifest = load_manifest_if_exists(self.current_dir)
         prev_manifest, _ = expand_legacy_minecraft_manifest(prev_manifest, snapshot_dir=self.current_dir)
         prev_entries_by_id: Dict[str, dict] = {}
-        prev_key_to_id: Dict[str, str] = {}
+        prev_key_to_ids: Dict[str, List[str]] = {}
         exact_prev_key_to_id: Dict[str, str] = {}
         prev_compression = None
         if prev_manifest and isinstance(prev_manifest.get("entries"), list):
@@ -626,16 +672,12 @@ class BackupEngine:
                 if eid:
                     prev_entries_by_id[eid] = item
                     raw_sp = str(item.get("source_path") or "")
-                    dec_sp = decode_portable_path(raw_sp, game_library_roots=game_library_roots) if raw_sp else ""
-                    for exk in (
-                        normalize_path_key(dec_sp) if dec_sp else "",
-                        canonical_portable_key(raw_sp) if raw_sp else "",
-                        canonical_portable_key(dec_sp) if dec_sp else "",
-                    ):
-                        if exk:
-                            exact_prev_key_to_id.setdefault(exk, eid)
+                    for exk in _exact_match_keys(raw_sp, game_library_roots):
+                        exact_prev_key_to_id.setdefault(exk, eid)
                     for pk in _cross_pc_match_keys(raw_sp, game_library_roots):
-                        prev_key_to_id.setdefault(pk, eid)
+                        bucket = prev_key_to_ids.setdefault(pk, [])
+                        if eid not in bucket:
+                            bucket.append(eid)
 
         # Pre-reserve exact prev_manifest IDs so earlier multi-account entries cannot steal another local entry's ID
         reserved_prev_ids: Dict[str, str] = {}
@@ -646,8 +688,8 @@ class BackupEngine:
             if e.entry_id in prev_entries_by_id:
                 reserved_prev_ids.setdefault(e.entry_id, loc_k)
             elif e.source_path:
-                for exk in (loc_k, canonical_portable_key(e.source_path)):
-                    if exk and exk in exact_prev_key_to_id:
+                for exk in _exact_match_keys(e.source_path, game_library_roots):
+                    if exk in exact_prev_key_to_id:
                         reserved_prev_ids.setdefault(exact_prev_key_to_id[exk], loc_k)
                         break
 
@@ -665,15 +707,35 @@ class BackupEngine:
             loc_k = normalize_path_key(e.source_path) if e.source_path else ""
             # Reconcile cross-PC entry_id if Corrente came from another PC (never stealing another local entry's exact ID)
             if e.entry_id not in prev_entries_by_id and e.source_path:
-                for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
-                    cand_eid = prev_key_to_id.get(ek)
+                adopted_id = None
+                for exk in _exact_match_keys(e.source_path, game_library_roots):
+                    cand_eid = exact_prev_key_to_id.get(exk)
                     if not cand_eid or cand_eid in entry_by_id:
                         continue
                     owner = reserved_prev_ids.get(cand_eid)
                     if owner is not None and owner != loc_k:
                         continue
-                    e.entry_id = cand_eid
+                    adopted_id = cand_eid
                     break
+                if adopted_id is None:
+                    for ek in _cross_pc_match_keys(e.source_path, game_library_roots):
+                        for cand_eid in prev_key_to_ids.get(ek, ()):
+                            if cand_eid in entry_by_id:
+                                continue
+                            owner = reserved_prev_ids.get(cand_eid)
+                            if owner is not None and owner != loc_k:
+                                continue
+                            cand_prev = prev_entries_by_id.get(cand_eid)
+                            if cand_prev is not None and has_distinct_local_account_conflict(
+                                e.source_path, str(cand_prev.get("source_path") or "")
+                            ):
+                                continue
+                            adopted_id = cand_eid
+                            break
+                        if adopted_id is not None:
+                            break
+                if adopted_id:
+                    e.entry_id = adopted_id
             if e.entry_id in entry_by_id:
                 continue
             entry_by_id[e.entry_id] = e
@@ -1282,15 +1344,26 @@ class BackupEngine:
         if read_warnings:
             for w in read_warnings:
                 log("WARNING", f"[{entry.name}] {w}")
-            # Avoid replacing a previously complete Corrente archive with a partial ZIP when files were locked
+            # Avoid replacing a previously complete Corrente archive with a partial ZIP when files were locked;
+            # park the verified partial ZIP safely first so if prev_item is missing/corrupt we restore it cleanly!
             if prev_item is not None and str(prev_item.get("zip_rel_path", "")):
+                partial_bak = dest_zip.with_suffix(".partial.zip")
+                parked_partial = False
                 try:
-                    if dest_zip.exists():
-                        dest_zip.unlink()
+                    if dest_zip.is_file():
+                        if partial_bak.exists():
+                            partial_bak.unlink()
+                        self._rename_resilient(dest_zip, partial_bak)
+                        parked_partial = True
                 except OSError:
-                    pass
+                    parked_partial = False
                 pres_res = self._preserve_and_verify_previous(prev_item, log=log)
                 if pres_res.status != EntryStatus.ERROR:
+                    if parked_partial and partial_bak.exists():
+                        try:
+                            partial_bak.unlink()
+                        except OSError:
+                            pass
                     pres_res.status = EntryStatus.WARNING
                     pres_res.warnings.extend(
                         read_warnings + ["Alcuni file erano bloccati: conservato l'archivio precedente completo."]
@@ -1302,6 +1375,28 @@ class BackupEngine:
                             f"{len(read_warnings)} file bloccati — conservato backup precedente completo",
                         )
                     return pres_res
+                # Previous archive was missing or corrupted: restore our newly verified partial ZIP onto dest_zip
+                if parked_partial and partial_bak.is_file():
+                    try:
+                        if dest_zip.exists():
+                            dest_zip.unlink()
+                        self._rename_resilient(partial_bak, dest_zip)
+                    except OSError as exc:
+                        err_msg = f"Impossibile ripristinare archivio parziale dopo fallback fallito: {exc}"
+                        log("ERROR", f"[{entry.name}] {err_msg}")
+                        if on_entry_status:
+                            on_entry_status(entry, EntryStatus.ERROR, err_msg)
+                        return GameBackupResult(
+                            entry_id=entry.entry_id,
+                            name=entry.name,
+                            source_path=entry.source_path,
+                            root_label=entry.root_label,
+                            source_type=entry.source_type.value,
+                            zip_rel_path="",
+                            status=EntryStatus.ERROR,
+                            warnings=read_warnings,
+                            errors=[err_msg],
+                        )
             detail = f"Verificato {verified_count}/{len(written_records)} file ({len(read_warnings)} saltati)"
             status = EntryStatus.WARNING
         else:
@@ -1501,6 +1596,7 @@ class BackupEngine:
         moves_done: List[Tuple[Path, Path]] = []
         trash_dirs: List[Path] = []
         old_current_tmp = self.destination_root / "_OldCurrent_Tmp"
+        rot_key = mark_rotation_active(self.destination_root)
         try:
             # 1. Move Corrente to a temporary slot FIRST so a locked Corrente never destroys Precedente_N
             if self.current_dir.exists():
@@ -1556,6 +1652,8 @@ class BackupEngine:
                 f"Errore durante la rotazione delle cartelle (possibile file bloccato da OneDrive o Esplora Risorse): {exc}. "
                 f"I nuovi file verificati sono comunque al sicuro in '{self.staging_dir}'.",
             )
+        finally:
+            unmark_rotation_active(rot_key)
 
     @staticmethod
     def _rename_resilient(src: Path, dst: Path, retries: int = 5) -> None:
@@ -1607,6 +1705,7 @@ def remove_entry_from_current_backup(
 
     raw_entries = manifest.get("entries")
     entries = [i for i in raw_entries if isinstance(i, dict)] if isinstance(raw_entries, list) else []
+    target_exact_keys = set(_exact_match_keys(source_path, game_library_roots)) if source_path else set()
     target_keys = set(_cross_pc_match_keys(source_path, game_library_roots)) if source_path else set()
 
     kept: List[dict] = []
@@ -1617,14 +1716,27 @@ def remove_entry_from_current_backup(
         else:
             kept.append(item)
 
+    if removed_item is None and target_exact_keys:
+        new_kept_exact: List[dict] = []
+        for item in kept:
+            if removed_item is None:
+                item_exact_keys = set(_exact_match_keys(str(item.get("source_path") or ""), game_library_roots))
+                if target_exact_keys & item_exact_keys:
+                    removed_item = item
+                    continue
+            new_kept_exact.append(item)
+        kept = new_kept_exact
+
     if removed_item is None and target_keys:
         new_kept_cross: List[dict] = []
         for item in kept:
             if removed_item is None:
-                item_keys = set(_cross_pc_match_keys(str(item.get("source_path") or ""), game_library_roots))
-                if target_keys & item_keys:
-                    removed_item = item
-                    continue
+                raw_isp = str(item.get("source_path") or "")
+                if not (source_path and has_distinct_local_account_conflict(source_path, raw_isp)):
+                    item_keys = set(_cross_pc_match_keys(raw_isp, game_library_roots))
+                    if target_keys & item_keys:
+                        removed_item = item
+                        continue
             new_kept_cross.append(item)
         kept = new_kept_cross
 
@@ -1639,8 +1751,22 @@ def remove_entry_from_current_backup(
                 if str(vitem.get("entry_id") or "") == entry_id:
                     virtual_child = vitem
                     break
-                if target_keys:
-                    vk = set(_cross_pc_match_keys(str(vitem.get("source_path") or ""), game_library_roots))
+            if virtual_child is None and target_exact_keys:
+                for vitem in expanded["entries"]:
+                    if not isinstance(vitem, dict):
+                        continue
+                    vk_ex = set(_exact_match_keys(str(vitem.get("source_path") or ""), game_library_roots))
+                    if target_exact_keys & vk_ex:
+                        virtual_child = vitem
+                        break
+            if virtual_child is None and target_keys:
+                for vitem in expanded["entries"]:
+                    if not isinstance(vitem, dict):
+                        continue
+                    raw_vsp = str(vitem.get("source_path") or "")
+                    if source_path and has_distinct_local_account_conflict(source_path, raw_vsp):
+                        continue
+                    vk = set(_cross_pc_match_keys(raw_vsp, game_library_roots))
                     if target_keys & vk:
                         virtual_child = vitem
                         break
