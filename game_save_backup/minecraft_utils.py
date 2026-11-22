@@ -360,12 +360,17 @@ def clone_local_minecraft_world_for_conflict(world_dir: Path, machine_id: str) -
         candidate = world_dir.parent / f"{base_name}_{counter}"
         counter += 1
 
-    shutil.copytree(
-        world_dir,
-        candidate,
-        ignore=make_copytree_ignore(".__gsv_tmp__*", "*.pre_restore_*"),
-        ignore_dangling_symlinks=True,
-    )
+    try:
+        shutil.copytree(
+            world_dir,
+            candidate,
+            ignore=make_copytree_ignore(".__gsv_tmp__*", "*.pre_restore_*"),
+            ignore_dangling_symlinks=True,
+        )
+    except (OSError, shutil.Error):
+        if candidate.exists():
+            shutil.rmtree(candidate, ignore_errors=True)
+        raise
 
     lvl_file = candidate / "levelname.txt"
     if lvl_file.is_file():

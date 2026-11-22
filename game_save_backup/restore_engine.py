@@ -357,7 +357,9 @@ def restore_snapshot_entries(
                         ignore_dangling_symlinks=True,
                     )
                     safety_path_str = str(safety_dir)
-                except OSError as exc:
+                except (OSError, shutil.Error) as exc:
+                    if safety_dir is not None and safety_dir.exists():
+                        shutil.rmtree(safety_dir, ignore_errors=True)
                     results.append(
                         RestoreItemResult(
                             entry_id=eid,

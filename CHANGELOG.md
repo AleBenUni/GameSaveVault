@@ -4,6 +4,17 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.7.2] - 2026-11-22
+
+### Fix Edge-Case Multi-Account & Cleanup Atomico (`D1–D2`)
+- **Rimappatura Steam Multi-Account (`path_utils.py`)**:
+  - In `remap_steam_userdata_path`, se l'`account_id` esatto esiste già sul PC locale (anche senza ancora la sottocartella `<appid>`), il ripristino e la decodifica puntano sempre a quell'account prima del fallback cross-account, evitando di dirottare il ripristino dell'account B sopra l'account A.
+- **Cleanup Automatico Copie Parziali (`minecraft_utils.py`, `restore_engine.py`)**:
+  - `clone_local_minecraft_world_for_conflict` e la copia di sicurezza `.pre_restore_*` in `restore_snapshot_entries` rimuovono automaticamente la cartella parziale se `shutil.copytree` fallisce a metà (es. `session.lock` bloccato o spazio disco esaurito), evitando mondi corrotti o residui incompleti su disco.
+  - Suite di test estesa a **44/44 test** automatici; aggiunta licenza **MIT** e aggiornata la documentazione pubblica.
+
+---
+
 ## [1.7.1] - 2026-11-22
 
 ### Fix Residui & Regressioni post-audit (`R1–R5`)

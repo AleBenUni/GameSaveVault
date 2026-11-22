@@ -502,6 +502,15 @@ def remap_steam_userdata_path(path_str: str) -> Optional[str]:
                 target = cand / rest if rest else cand
                 return os.path.normpath(str(target))
 
+    # 1b. If the exact Steam account exists on this PC (even without <appid> yet),
+    # always map back to that exact account instead of hijacking a different local Steam account.
+    if acc_id:
+        for udir, a_name, _ in acc_index:
+            if a_name == acc_id:
+                cand = udir / a_name / appid
+                target = cand / rest if rest else cand
+                return os.path.normpath(str(target))
+
     # 2. Prefer any local Steam account on this PC that already has this <appid> folder
     for udir, a_name, appids in acc_index:
         if appid in appids:

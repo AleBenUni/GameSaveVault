@@ -11,7 +11,7 @@
 ## 1. Avvio rapido senza terminale (versione portatile `.exe` o da sorgenti)
 
 ### Opzione A — Versione compilata standalone (consigliata, senza Python)
-1. Scarica l'archivio `GameSaveVault-v1.7.1-win64.zip` dalla pagina [**Latest Release**](https://github.com/AleBenUni/GameSaveVault/releases/latest) ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
+1. Scarica l'archivio `GameSaveVault-v1.7.2-win64.zip` dalla pagina [**Latest Release**](https://github.com/AleBenUni/GameSaveVault/releases/latest) ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
 2. Fai doppio clic su **`GameSaveVault.exe`**: l'app si avvia direttamente senza console e salva configurazione e cache nella cartella locale **`data\`** accanto all'eseguibile.
    > **Nota su Windows SmartScreen**: essendo un eseguibile portatile impacchettato con PyInstaller senza certificato di firma digitale a pagamento, al primo avvio Windows può mostrare *"Windows ha protetto il PC"*. Clicca **Ulteriori informazioni → Esegui comunque**, oppure avvia direttamente dai sorgenti Python qui sotto (tutto il codice è open source e verificabile).
 

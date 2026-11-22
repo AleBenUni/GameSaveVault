@@ -3269,6 +3269,132 @@ class TestGameSaveBackup(unittest.TestCase):
                     f"Parent/child overlap discovered: {p1} vs {p2}",
                 )
 
+    def test_d1_steam_remap_preserves_existing_account_when_appid_missing(self) -> None:
+        from game_save_backup import path_utils as pu
+        from game_save_backup.restore_engine import SnapshotInfo
+
+        pf86 = self.tmp / "PF86_D1"
+        acc1_remote = pf86 / "Steam" / "userdata" / "10001" / "620" / "remote"
+        acc2_root = pf86 / "Steam" / "userdata" / "20002"
+        acc2_remote = acc2_root / "620" / "remote"
+        self._make_file(acc1_remote / "acc1_save.sav", b"acc1-precious")
+        self._make_file(acc2_remote / "acc2_save.sav", b"acc2-data")
+
+        fake_roots = {
+            "PROGRAMFILES_X86": pf86,
+            "PROGRAMFILES": self.tmp / "PF_D1",
+            "LOCALAPPDATA": self.tmp / "OtherLA_D1",
+            "USERPROFILE": self.tmp / "OtherUP_D1",
+        }
+        dest = self.tmp / "D1Dest"
+        with mock.patch.object(pu, "get_windows_roots", return_value=fake_roots):
+            with mock.patch.dict(os.environ, {"ProgramFiles(x86)": str(pf86), "ProgramFiles": str(self.tmp / "PF_D1")}):
+                pu._STEAM_USERDATA_CACHE = None
+                pu._STEAM_ACC_MAP_CACHE = None
+                e2 = SaveEntry(
+                    entry_id=make_entry_id(acc2_remote),
+                    name="Portal 2 (Steam 20002)",
+                    source_path=str(acc2_remote),
+                    source_type=SourceType.OFFICIAL,
+                    root_label="Steam Cloud",
+                    appid="620",
+                    selected=True,
+                )
+                rep = BackupEngine(dest).run_backup([e2])
+                self.assertEqual(rep.error_count, 0)
+
+                # Delete 20002\620 while keeping userdata\20002 account folder intact
+                shutil.rmtree(acc2_root / "620")
+                pu._STEAM_USERDATA_CACHE = None
+                pu._STEAM_ACC_MAP_CACHE = None
+
+                decoded = decode_portable_path(r"%PROGRAMFILES_X86%\Steam\userdata\20002\620\remote")
+                self.assertEqual(os.path.normcase(decoded), os.path.normcase(str(acc2_remote)))
+
+                man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+                snap = SnapshotInfo(
+                    slot_name="Corrente",
+                    slot_dir=dest / CURRENT_DIR_NAME,
+                    timestamp=man["timestamp"],
+                    compression_mode="max",
+                    entries=man["entries"],
+                    total_compressed_bytes=0,
+                    total_uncompressed_bytes=0,
+                )
+                res = restore_snapshot_entries(snap, man["entries"], create_safety_backup=False)
+                self.assertEqual(len(res), 1)
+                self.assertTrue(res[0].success)
+
+        self.assertTrue((acc2_remote / "acc2_save.sav").is_file())
+        self.assertTrue((acc1_remote / "acc1_save.sav").is_file())
+        self.assertEqual((acc1_remote / "acc1_save.sav").read_bytes(), b"acc1-precious")
+        self.assertFalse((acc1_remote / "acc2_save.sav").exists())
+
+    def test_d2_partial_clone_and_partial_safety_backup_cleaned_up_on_copy_error(self) -> None:
+        import ctypes
+        from game_save_backup.restore_engine import SnapshotInfo
+
+        kernel32 = ctypes.windll.kernel32
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        INVALID_HANDLE = ctypes.c_void_p(-1).value
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+
+        def _lock_exclusive(p: Path):
+            h = kernel32.CreateFileW(str(p), GENERIC_WRITE, 0, None, OPEN_EXISTING, 0, None)
+            self.assertNotEqual(h, INVALID_HANDLE)
+            return h
+
+        # 1. Partial Minecraft world clone cleaned up when copytree fails mid-way (real exclusive Windows lock on session.lock)
+        saves_root = self.roots.roaming_appdata / ".minecraft" / "saves"
+        world_dir = saves_root / "LockedWorld"
+        self._make_file(world_dir / "level.dat", b"world-header")
+        locked_file = self._make_file(world_dir / "session.lock", b"lock")
+        h1 = _lock_exclusive(locked_file)
+        try:
+            with self.assertRaises((OSError, shutil.Error)):
+                clone_local_minecraft_world_for_conflict(world_dir, "PC1")
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(h1))
+
+        remaining_dirs = [p.name for p in saves_root.iterdir() if p.is_dir()]
+        self.assertEqual(remaining_dirs, ["LockedWorld"])
+
+        # 2. Partial .pre_restore_* safety backup cleaned up when copytree fails mid-way during restore
+        save_dir = self.tmp / "D2SafetyGame"
+        self._make_file(save_dir / "a_first.sav", b"first")
+        locked_safety = self._make_file(save_dir / "z_locked.sav", b"locked")
+        dest = self.tmp / "D2Dest"
+        e = SaveEntry(
+            entry_id=make_entry_id(save_dir),
+            name="D2SafetyGame",
+            source_path=str(save_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        BackupEngine(dest).run_backup([e])
+        man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        snap = SnapshotInfo(
+            slot_name="Corrente",
+            slot_dir=dest / CURRENT_DIR_NAME,
+            timestamp=man["timestamp"],
+            compression_mode="max",
+            entries=man["entries"],
+            total_compressed_bytes=0,
+            total_uncompressed_bytes=0,
+        )
+
+        h2 = _lock_exclusive(locked_safety)
+        try:
+            res = restore_snapshot_entries(snap, man["entries"], create_safety_backup=True)
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(h2))
+        self.assertEqual(len(res), 1)
+        self.assertFalse(res[0].success)
+        leftovers = [p.name for p in save_dir.parent.iterdir() if ".pre_restore_" in p.name]
+        self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()
