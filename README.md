@@ -1,14 +1,19 @@
 # GameSaveVault — Guida Completa, Impostazioni e Istruzioni
 
-**GameSaveVault** è un'app desktop per Windows pensata per cercare automaticamente i salvataggi dei giochi (sia ufficiali che da emulatori/non comprati o portatili), comprimerli al massimo in una cartella fissa con storico versioni, verificare l'integrità di ogni singolo file tramite **SHA-256**, e ripristinarli facilmente anche su un altro PC.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/AleBenUni/GameSaveVault?label=Download%20Windows)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0078D6.svg)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
+
+**GameSaveVault** è un'app desktop per Windows pensata per cercare automaticamente i salvataggi dei giochi (sia da store ufficiali che da installazioni **Standalone / DRM-Free / SteamEmu**, portatili o emulatori console), comprimerli al massimo in una cartella fissa con storico versioni, verificare l'integrità di ogni singolo file tramite **SHA-256**, e ripristinarli facilmente anche su un altro PC.
 
 ---
 
 ## 1. Avvio rapido senza terminale (versione portatile `.exe` o da sorgenti)
 
 ### Opzione A — Versione compilata standalone (consigliata, senza Python)
-1. Scarica l'archivio `GameSaveVault-v1.7.1-win64.zip` dalle **Releases** di GitHub ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
+1. Scarica l'archivio `GameSaveVault-v1.7.1-win64.zip` dalla pagina [**Latest Release**](https://github.com/AleBenUni/GameSaveVault/releases/latest) ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
 2. Fai doppio clic su **`GameSaveVault.exe`**: l'app si avvia direttamente senza console e salva configurazione e cache nella cartella locale **`data\`** accanto all'eseguibile.
+   > **Nota su Windows SmartScreen**: essendo un eseguibile portatile impacchettato con PyInstaller senza certificato di firma digitale a pagamento, al primo avvio Windows può mostrare *"Windows ha protetto il PC"*. Clicca **Ulteriori informazioni → Esegui comunque**, oppure avvia direttamente dai sorgenti Python qui sotto (tutto il codice è open source e verificabile).
 
 ### Opzione B — Avvio da codice sorgente Python
 1. Apri la cartella `GameSaveVault` e fai doppio clic su **`Avvia GameSaveVault.pyw`**.
@@ -23,14 +28,14 @@
 Ogni volta che premi **Scansiona PC**, l'app cerca i salvataggi in 5 livelli senza copiare file di gioco inutili:
 
 1. **Piattaforme ufficiali**:
-   - **Steam (`userdata`)**: scansiona *tutte* le cartelle numeriche `<AppID>` dentro `Steam\userdata\<account_id>`, inclusi eventuali titoli salvati lì da emulatori pur non essendo comprati su Steam.
+   - **Steam (`userdata`)**: scansiona *tutte* le cartelle numeriche `<AppID>` dentro `Steam\userdata\<account_id>`, inclusi eventuali titoli con profilo locale o salvati lì da wrapper SteamEmu.
    - **Minecraft (isolamento per singolo mondo)**: separa ogni mondo di **`Minecraft Bedrock`** (`AppData\Roaming\Minecraft Bedrock\Users`, inclusi `Shared` e mappatura automatica XUID tra PC diversi), **`2Minecraft Bedrock`**, **Minecraft Java** (`.minecraft\saves`), istanze **PrismLauncher / ModrinthApp / CurseForge** e vecchi percorsi **Legacy UWP**, migrando automaticamente eventuali archivi legacy multi-mondo in salvataggi per singolo mondo.
    - **Ubisoft Connect** (`savegames`), **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` non vuoti), **Ryujinx**, **Godot** (`app_userdata`) e **Ren'Py**.
-2. **Emulatori / Giochi non comprati**:
-   - `AppData\Roaming`: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Steam\CODEX`, `Steam\RUNE`, `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`, `CreamAPI`.
-   - `C:\Users\Public\Documents\Steam` (`CODEX`, `RUNE`, `EMPRESS`, `GOLDBERG`, `FLT`, ecc.) e relative cartelle in `Documents`.
+2. **Giochi Standalone / DRM-Free / SteamEmu & Emulatori Console**:
+   - **Standalone / SteamEmu** in `AppData\Roaming` e `Public\Documents`: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Steam\CODEX`, `Steam\RUNE`, `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`, `CreamAPI` e relative cartelle in `Documents`.
+   - **Emulatori Console**: salvataggi di **Yuzu** / **Ryujinx** (Nintendo Switch) e **Citra** (Nintendo 3DS).
 3. **Cartelle di installazione dei giochi ("percorso dell'app")**:
-   - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `G:\Giochi`).
+   - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `E:\Giochi`).
    - Legge file come `steam_settings\local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini` e controlla sottocartelle note (`ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.) prelevando **solo la cartella dei salvataggi** e mai i GB del gioco.
 4. **Lista base, cartelle dedicate & split studi**:
    - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games` (con split intelligente per cartelle di studio che evita di dividere giochi singoli con sottocartelle `Saved`, `SaveGames` o slot numerici).
@@ -49,9 +54,9 @@ Ogni riga mostra sotto al nome del gioco la **categoria** della sorgente e, nell
 
 #### Categorie Sorgente
 - **`Ufficiale`**: salvataggi gestiti direttamente da store/launcher ufficiali nelle loro cartelle dedicate (es. `Steam\userdata\<id>\<AppID>`, `Minecraft Bedrock`, `Ubisoft Connect`, `Xbox / Microsoft Store`).
-- **`Emulatore`**: salvataggi creati da emulatori Steam/Epic/Uplay per giochi non comprati (`Public\CODEX`, `Public\RUNE`, `Goldberg SteamEmu Saves`, `Goldberg UplayEmu Saves`, `EMPRESS`, `FLT`, `OnlineFix`, `VACE`) oppure da emulatori di console (`Yuzu` per Nintendo Switch e `Citra` per Nintendo 3DS).
-- **`Cartella Gioco`**: salvataggi "portatili" salvati direttamente dentro la cartella di installazione del gioco su `C:\`, `G:\` o `I:\` (es. `Profile\VALVE`, `Saves`, `ALI213`, `3DMGAME` o configurati tramite `local_save.txt` / file `.ini`).
-- **`Sistema`**: salvataggi che il gioco scrive nelle cartelle standard di Windows (`Documents`, `Documents\My Games`, `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming`, `Saved Games`), usate sia dai giochi originali sia da quelli non comprati.
+- **`Emulatore` (Standalone / SteamEmu & Console)**: salvataggi creati da wrapper/installazioni **Standalone / DRM-Free / SteamEmu** (`Public\CODEX`, `Public\RUNE`, `Goldberg SteamEmu Saves`, `Goldberg UplayEmu Saves`, `EMPRESS`, `FLT`, `OnlineFix`, `VACE`) oppure da **emulatori console** (`Yuzu` / `Ryujinx` per Nintendo Switch e `Citra` per Nintendo 3DS).
+- **`Cartella Gioco`**: salvataggi "portatili" salvati direttamente dentro la cartella di installazione del gioco su qualsiasi disco/libreria (es. `Profile\VALVE`, `Saves`, `ALI213`, `3DMGAME` o configurati tramite `local_save.txt` / file `.ini`).
+- **`Sistema`**: salvataggi che il gioco scrive nelle cartelle standard di Windows (`Documents`, `Documents\My Games`, `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming`, `Saved Games`), condivise da tutte le edizioni PC (store ufficiali e standalone/DRM-free).
 - **`Candidato`**: cartelle scoperte automaticamente dalla **scansione euristica** perché contengono file tipici di salvataggio (`.sav`, `.sl2`, sottocartelle `Saves`/`SaveGames`), ma che non appartengono a un gioco già codificato nel catalogo. Per sicurezza partono **deselezionate** (`Candidato (da confermare)`):
   - se riconosci che contengono dati che vuoi salvare, ti basta mettere la spunta `✓` e passano subito a **`Pronto`**;
   - se non ti interessano (es. una cartella generica di mod), clicca **`Ignora`** per nasconderle.
@@ -162,3 +167,9 @@ Per eseguire i test da terminale dentro `GameSaveVault`:
 ```powershell
 python -B -m unittest discover -s tests -v
 ```
+
+---
+
+## 8. Licenza
+
+Distribuito sotto licenza **MIT** — vedi [LICENSE](LICENSE) per i dettagli.

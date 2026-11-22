@@ -199,7 +199,7 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 ### Rilascio iniziale
 - **Motore di ricerca automatica** (`game_save_backup/discovery.py`):
   - Ufficiali: Steam `userdata` (tutti gli AppID presenti), Ubisoft Connect, Xbox/Store (`Packages\...\SystemAppData\wgs`), `Minecraft Bedrock\Users`, `.minecraft\saves`, PrismLauncher, ModrinthApp, CurseForge.
-  - Emulatori / Non comprati: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Public\Documents\Steam` (`CODEX`, `RUNE`, ecc.), `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`.
+  - Standalone / DRM-Free / SteamEmu: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Public\Documents\Steam` (`CODEX`, `RUNE`, ecc.), `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`.
   - Salvataggi portatili nelle cartelle di installazione giochi (`steam_settings/local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini`, sottocartelle `ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.).
   - Lista base iniziale + scansione euristica (`Candidato`) con esclusione automatica delle cartelle di sistema/browser.
 - **Risoluzione nomi Steam AppID** (`game_save_backup/steam_resolver.py`): lettura dei file `appmanifest_*.acf` locali e lookup opzionale online con cache offline (`data/appid_cache.json`).
