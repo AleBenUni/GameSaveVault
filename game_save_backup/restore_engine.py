@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 import os
-import posixpath
+import re
 import shutil
 import stat
 import threading
@@ -41,11 +41,19 @@ from .minecraft_utils import (
 )
 from .models import EntryStatus, GameBackupResult, SaveEntry, SourceType, SyncState, VerifiedFileRecord
 from .path_utils import (
+    _safe_exists,
+    _safe_is_dir,
+    _safe_is_file,
     decode_portable_path,
     get_machine_id,
     get_windows_roots,
+    is_disk_system_junk,
     is_reparse_or_link,
+    is_system_drive_root,
     make_copytree_ignore,
+    normalize_manifest_rel_case_key,
+    normalize_manifest_rel_path,
+    paths_overlap,
 )
 
 
@@ -89,7 +97,7 @@ def _wait_or_check_cancel(
 
 def _cleanup_temp_restore_files(root_dir: Path) -> None:
     """Remove leftover atomic temporary files created during an interrupted restore/sync."""
-    if not root_dir.is_dir():
+    if not _safe_is_dir(root_dir):
         return
     stack = [root_dir]
     while stack:
@@ -98,20 +106,185 @@ def _cleanup_temp_restore_files(root_dir: Path) -> None:
             with os.scandir(cur) as it:
                 for de in it:
                     try:
-                        if is_reparse_or_link(de):
+                        if is_reparse_or_link(de) or is_disk_system_junk(de.name):
                             continue
-                        if de.is_dir(follow_symlinks=False):
-                            stack.append(Path(de.path))
-                        elif de.is_file(follow_symlinks=False) and de.name.startswith(".__gsv_tmp__"):
+                        if de.is_file(follow_symlinks=False) and de.name.startswith(".__gsv_tmp__"):
                             os.unlink(de.path)
+                        elif de.is_dir(follow_symlinks=False):
+                            if is_ignored_temp_or_safety_dir(de.name):
+                                continue
+                            stack.append(Path(de.path))
                     except OSError:
                         pass
         except OSError:
             pass
 
 
-def _is_valid_original_restore_target(orig_source: str) -> Tuple[bool, str]:
-    """Validate that an original-path restore target is non-empty, absolute, and not a drive or OS root."""
+_PF_STEAM_SAVE_RE = re.compile(
+    r"\\steam\\(?:userdata\\\d+\\\d+(?:\\|$)|steamapps\\common\\[^\\]+\\.+)",
+    re.IGNORECASE,
+)
+
+
+def _norm_case_path(path_obj: Path | str) -> str:
+    s = os.path.normcase(os.path.normpath(str(path_obj)))
+    if len(s) > 3:
+        s = s.rstrip("\\/")
+    return s
+
+
+def _is_subtree_of(norm_path: str, prefix_norm: str) -> bool:
+    return bool(prefix_norm) and (norm_path == prefix_norm or norm_path.startswith(prefix_norm + os.sep))
+
+
+def _blocked_restore_containers() -> Tuple[List[str], List[str], Set[str]]:
+    """Return (windir_norms, pf_norms, exact_blocked_norms) for restore target validation."""
+    roots = get_windows_roots()
+    windir_norms: List[str] = []
+    pf_norms: List[str] = []
+    exact_blocked: Set[str] = set()
+
+    def _add_norm(target_set: Set[str], val: object) -> None:
+        s = str(val or "").strip()
+        if s:
+            target_set.add(_norm_case_path(s))
+
+    for env_k in ("WINDIR", "SystemRoot"):
+        ev = os.environ.get(env_k, "").strip()
+        if ev:
+            windir_norms.append(_norm_case_path(ev))
+    sys_drive = (os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/")
+    if os.name == "nt" and sys_drive:
+        windir_norms.append(_norm_case_path(f"{sys_drive}\\Windows"))
+        _add_norm(exact_blocked, f"{sys_drive}\\Users")
+
+    for env_k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
+        ev = os.environ.get(env_k, "").strip()
+        if ev:
+            pf_norms.append(_norm_case_path(ev))
+    for rk in ("PROGRAMFILES", "PROGRAMFILES_X86"):
+        rv = roots.get(rk)
+        if rv:
+            pf_norms.append(_norm_case_path(rv))
+
+    for v in roots.values():
+        _add_norm(exact_blocked, v)
+    for env_k in ("WINDIR", "SystemRoot", "ProgramData", "PUBLIC", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+        _add_norm(exact_blocked, os.environ.get(env_k, ""))
+
+    up_vals: List[Path] = []
+    if roots.get("USERPROFILE"):
+        up_vals.append(roots["USERPROFILE"])
+    if os.environ.get("USERPROFILE", "").strip():
+        up_vals.append(Path(os.environ["USERPROFILE"].strip()))
+    for up in up_vals:
+        _add_norm(exact_blocked, up)
+        _add_norm(exact_blocked, up / "Documents")
+        _add_norm(exact_blocked, up / "Documents" / "My Games")
+        _add_norm(exact_blocked, up / "AppData")
+        _add_norm(exact_blocked, up / "AppData" / "Roaming")
+        _add_norm(exact_blocked, up / "AppData" / "Local")
+        _add_norm(exact_blocked, up / "AppData" / "LocalLow")
+
+    od_vals: List[Path] = []
+    if roots.get("ONEDRIVE"):
+        od_vals.append(roots["ONEDRIVE"])
+    for od_env in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        ov = os.environ.get(od_env, "").strip()
+        if ov:
+            od_vals.append(Path(ov))
+    for od in od_vals:
+        _add_norm(exact_blocked, od)
+        _add_norm(exact_blocked, od / "Documents")
+        _add_norm(exact_blocked, od / "Documents" / "My Games")
+
+    for dk in ("DOCUMENTS",):
+        dv = roots.get(dk)
+        if dv:
+            _add_norm(exact_blocked, dv)
+            _add_norm(exact_blocked, dv / "My Games")
+            _add_norm(exact_blocked, dv / "Steam")
+            _add_norm(exact_blocked, dv / "Electronic Arts")
+            _add_norm(exact_blocked, dv / "Rockstar Games")
+
+    pub_docs_raw = roots.get("PUBLIC_DOCS") or roots.get("PUBLIC_DOCUMENTS")
+    if pub_docs_raw:
+        pub_docs = Path(pub_docs_raw)
+        _add_norm(exact_blocked, pub_docs)
+        _add_norm(exact_blocked, pub_docs / "Steam")
+        _add_norm(exact_blocked, pub_docs / "uPlay")
+    pub_env = os.environ.get("PUBLIC", "").strip()
+    if pub_env:
+        _add_norm(exact_blocked, Path(pub_env) / "Documents")
+        _add_norm(exact_blocked, Path(pub_env) / "Documents" / "Steam")
+        _add_norm(exact_blocked, Path(pub_env) / "Documents" / "uPlay")
+
+    roaming_vals: List[Path] = []
+    if roots.get("APPDATA"):
+        roaming_vals.append(roots["APPDATA"])
+    if os.environ.get("APPDATA", "").strip():
+        roaming_vals.append(Path(os.environ["APPDATA"].strip()))
+    shared_emu_containers = (
+        "Goldberg SteamEmu Saves",
+        "GSE Saves",
+        "Goldberg EOS Emu Saves",
+        "Goldberg UplayEmu Saves",
+        "SmartSteamEmu",
+        "EMPRESS",
+        "FLT",
+        "SKIDROW",
+        "CPY_SAVES",
+        "OnlineFix",
+        "CreamAPI",
+        "VACE",
+        "CODEX",
+        "RUNE",
+        "GOLDBERG",
+        "uPlay",
+        "Socialclub",
+    )
+    for rm in roaming_vals:
+        _add_norm(exact_blocked, rm)
+        _add_norm(exact_blocked, rm / ".minecraft")
+        _add_norm(exact_blocked, rm / ".minecraft" / "saves")
+        _add_norm(exact_blocked, rm / "Minecraft Bedrock")
+        _add_norm(exact_blocked, rm / "Minecraft Bedrock" / "Users")
+        _add_norm(exact_blocked, rm / "Minecraft Bedrock Preview")
+        _add_norm(exact_blocked, rm / "Minecraft Bedrock Preview" / "Users")
+        _add_norm(exact_blocked, rm / "2Minecraft Bedrock")
+        _add_norm(exact_blocked, rm / "2Minecraft Bedrock" / "Users")
+        for sc in shared_emu_containers:
+            _add_norm(exact_blocked, rm / sc)
+
+    local_vals: List[Path] = []
+    if roots.get("LOCALAPPDATA"):
+        local_vals.append(roots["LOCALAPPDATA"])
+    if os.environ.get("LOCALAPPDATA", "").strip():
+        local_vals.append(Path(os.environ["LOCALAPPDATA"].strip()))
+    for la in local_vals:
+        _add_norm(exact_blocked, la)
+        _add_norm(exact_blocked, la / "My Games")
+        uwp_mojang = la / "Packages" / "Microsoft.MinecraftUWP_8wekyb3d8bbwe" / "LocalState" / "games" / "com.mojang"
+        _add_norm(exact_blocked, uwp_mojang)
+        _add_norm(exact_blocked, uwp_mojang / "minecraftWorlds")
+        uwp_beta_mojang = la / "Packages" / "Microsoft.MinecraftWindowsBeta_8wekyb3d8bbwe" / "LocalState" / "games" / "com.mojang"
+        _add_norm(exact_blocked, uwp_beta_mojang)
+        _add_norm(exact_blocked, uwp_beta_mojang / "minecraftWorlds")
+
+    return windir_norms, pf_norms, exact_blocked
+
+
+_BLOCKED_BEDROCK_CONTAINER_RE = re.compile(
+    r"(?:\\games\\com\.mojang(?:\\minecraftworlds)?$|\\minecraft\s+bedrock[^\\]*(?:\\users)?$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_valid_original_restore_target(
+    orig_source: str,
+    vault_root: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Validate that an original-path restore target is non-empty, absolute, and safe."""
     s = (orig_source or "").strip()
     if not s or s in (".", ".."):
         return False, "Percorso di destinazione vuoto o relativo nel manifest."
@@ -122,18 +295,57 @@ def _is_valid_original_restore_target(orig_source: str) -> Tuple[bool, str]:
         resolved = p.resolve()
     except OSError:
         resolved = Path(os.path.abspath(str(p)))
-    if resolved.parent == resolved:
-        return False, f"Ripristino sulla radice di un'unità bloccato per sicurezza: '{resolved}'."
+    if is_system_drive_root(resolved):
+        return False, f"Ripristino sulla radice dell'unità di sistema bloccato per sicurezza: '{resolved}'."
+    if _safe_is_file(resolved):
+        return False, f"La destinazione '{resolved}' è un file esistente."
 
-    norm_res = os.path.normcase(os.path.normpath(str(resolved)))
-    roots = get_windows_roots()
-    forbidden = {os.path.normcase(os.path.normpath(str(v))) for v in roots.values()}
-    for env_k in ("WINDIR", "SystemRoot", "ProgramData"):
-        ev = os.environ.get(env_k, "").strip()
-        if ev:
-            forbidden.add(os.path.normcase(os.path.normpath(ev)))
-    if norm_res in forbidden:
-        return False, f"Ripristino su cartella di sistema bloccato per sicurezza: '{resolved}'."
+    norm_res = _norm_case_path(resolved)
+    windir_norms, pf_norms, exact_blocked = _blocked_restore_containers()
+    if any(_is_subtree_of(norm_res, wn) for wn in windir_norms):
+        return False, f"Ripristino su cartella Windows di sistema bloccato per sicurezza: '{resolved}'."
+    if any(_is_subtree_of(norm_res, pn) for pn in pf_norms):
+        if not _PF_STEAM_SAVE_RE.search(norm_res):
+            return False, f"Ripristino in Programmi bloccato per sicurezza: '{resolved}'."
+    if resolved.parent != resolved and (
+        norm_res in exact_blocked or _BLOCKED_BEDROCK_CONTAINER_RE.search(norm_res)
+    ):
+        return False, f"Ripristino su cartella di sistema o contenitore condiviso bloccato per sicurezza: '{resolved}'."
+    if vault_root is not None and paths_overlap(resolved, vault_root):
+        return False, f"La destinazione '{resolved}' si sovrappone alla cartella dei backup '{vault_root}'."
+    return True, ""
+
+
+def _validate_custom_restore_root(
+    custom_target_root: Path,
+    vault_root: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Validate custom_target_root against relative, system, container, and vault-overlap paths."""
+    s = str(custom_target_root or "").strip()
+    if not s or s in (".", ".."):
+        return False, "Cartella di destinazione personalizzata vuota o relativa."
+    p = Path(os.path.normpath(s))
+    if not p.is_absolute():
+        return False, f"Cartella di destinazione personalizzata non assoluta bloccata: '{s}'."
+    try:
+        resolved = p.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(p)))
+    if _safe_is_file(resolved):
+        return False, f"La destinazione personalizzata '{resolved}' è un file esistente."
+    if is_system_drive_root(resolved):
+        return False, f"Ripristino sulla radice dell'unità di sistema bloccato per sicurezza: '{resolved}'."
+
+    norm_res = _norm_case_path(resolved)
+    windir_norms, pf_norms, exact_blocked = _blocked_restore_containers()
+    if any(_is_subtree_of(norm_res, wn) for wn in windir_norms):
+        return False, f"Ripristino su cartella Windows di sistema bloccato per sicurezza: '{resolved}'."
+    if any(_is_subtree_of(norm_res, pn) for pn in pf_norms):
+        return False, f"Ripristino in Programmi bloccato per sicurezza: '{resolved}'."
+    if resolved.parent != resolved and norm_res in exact_blocked:
+        return False, f"Ripristino su cartella di sistema o contenitore condiviso bloccato per sicurezza: '{resolved}'."
+    if vault_root is not None and paths_overlap(resolved, vault_root):
+        return False, f"La destinazione '{resolved}' si sovrappone alla cartella dei backup '{vault_root}'."
     return True, ""
 
 
@@ -156,7 +368,7 @@ def _replace_readonly_safe(src: Path, dst: Path) -> None:
     try:
         os.replace(src, dst)
     except PermissionError:
-        if dst.exists():
+        if _safe_exists(dst):
             try:
                 os.chmod(dst, stat.S_IWRITE)
             except OSError:
@@ -171,12 +383,12 @@ def _prune_orphaned_target_files(
     allow_full_prune: bool,
 ) -> None:
     """Remove leftover LevelDB/SQLite/chunk files in target_dir not present in the restored snapshot."""
-    if not target_dir.is_dir():
+    if not _safe_is_dir(target_dir):
         return
     is_mc_world = (
         is_minecraft_world_parent(target_dir.parent)
-        or (target_dir / "level.dat").is_file()
-        or (target_dir / "levelname.txt").is_file()
+        or _safe_is_file(target_dir / "level.dat")
+        or _safe_is_file(target_dir / "levelname.txt")
     )
 
     extra_files: List[Tuple[Path, bool]] = []
@@ -188,40 +400,43 @@ def _prune_orphaned_target_files(
         try:
             with os.scandir(cur) as it:
                 for de in it:
-                    if is_reparse_or_link(de):
+                    try:
+                        if is_reparse_or_link(de) or is_disk_system_junk(de.name):
+                            continue
+                        if de.is_dir(follow_symlinks=False):
+                            if is_ignored_temp_or_safety_dir(de.name):
+                                continue
+                            sub_p = Path(de.path)
+                            real_subdirs.append(sub_p)
+                            stack.append(sub_p)
+                        elif de.is_file(follow_symlinks=False):
+                            if de.name.startswith(".__gsv_tmp__"):
+                                continue
+                            fname_low = de.name.lower()
+                            ext_low = Path(fname_low).suffix
+                            if ext_low in (".exe", ".dll", ".sys", ".msi"):
+                                has_executables = True
+                            rel_norm = os.path.normcase(os.path.relpath(de.path, target_dir).replace("\\", "/"))
+                            if rel_norm in restored_rel_norm:
+                                continue
+                            is_volatile_db = (
+                                fname_low in ("current", "lock", "session.lock")
+                                or fname_low.startswith("manifest-")
+                                or ext_low in (".ldb", ".log")
+                                or fname_low.endswith(("-wal", "-shm", "-journal"))
+                            )
+                            extra_files.append((Path(de.path), is_volatile_db))
+                    except OSError:
                         continue
-                    if de.is_dir(follow_symlinks=False):
-                        if is_ignored_temp_or_safety_dir(de.name):
-                            continue
-                        sub_p = Path(de.path)
-                        real_subdirs.append(sub_p)
-                        stack.append(sub_p)
-                    elif de.is_file(follow_symlinks=False):
-                        if de.name.startswith(".__gsv_tmp__"):
-                            continue
-                        fname_low = de.name.lower()
-                        ext_low = Path(fname_low).suffix
-                        if ext_low in (".exe", ".dll", ".sys", ".msi"):
-                            has_executables = True
-                        rel_norm = os.path.normcase(os.path.relpath(de.path, target_dir).replace("\\", "/"))
-                        if rel_norm in restored_rel_norm:
-                            continue
-                        is_volatile_db = (
-                            fname_low in ("current", "lock", "session.lock")
-                            or fname_low.startswith("manifest-")
-                            or ext_low in (".ldb", ".log")
-                            or fname_low.endswith(("-wal", "-shm", "-journal"))
-                        )
-                        extra_files.append((Path(de.path), is_volatile_db))
         except OSError:
             continue
 
     prune_all = allow_full_prune and (is_mc_world or not has_executables)
     for fpath, is_volatile_db in extra_files:
-        if prune_all or is_volatile_db:
+        if allow_full_prune and (prune_all or is_volatile_db):
             _unlink_readonly_safe(fpath)
 
-    if prune_all and real_subdirs:
+    if allow_full_prune and prune_all and real_subdirs:
         for p_root in sorted(real_subdirs, key=lambda p: len(p.parts), reverse=True):
             if p_root == target_dir or is_ignored_temp_or_safety_dir(p_root.name) or is_reparse_or_link(p_root):
                 continue
@@ -234,12 +449,38 @@ def _prune_orphaned_target_files(
                 pass
 
 
+_PRECEDENTE_NUM_RE = re.compile(r"^Precedente_(\d+)$")
+_PRECEDENTE_REC_RE = re.compile(r"^Precedente_Recovered_.+$")
+
+
 def list_available_snapshots(destination_root: Path) -> List[SnapshotInfo]:
     snapshots: List[SnapshotInfo] = []
-    slot_names = [CURRENT_DIR_NAME] + [f"Precedente_{i}" for i in range(1, 11)]
+    numbered_slots: List[Tuple[int, str]] = []
+    recovered_slots: List[str] = []
+    try:
+        if _safe_is_dir(destination_root):
+            with os.scandir(destination_root) as it:
+                for de in it:
+                    try:
+                        if is_reparse_or_link(de) or not de.is_dir(follow_symlinks=False):
+                            continue
+                        m_num = _PRECEDENTE_NUM_RE.match(de.name)
+                        if m_num:
+                            numbered_slots.append((int(m_num.group(1)), de.name))
+                        elif _PRECEDENTE_REC_RE.match(de.name):
+                            recovered_slots.append(de.name)
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+
+    numbered_slots.sort(key=lambda item: item[0])
+    recovered_slots.sort(reverse=True)
+    slot_names = [CURRENT_DIR_NAME] + [name for _, name in numbered_slots] + recovered_slots
+
     for slot in slot_names:
         slot_dir = destination_root / slot
-        manifest = load_manifest_if_exists(slot_dir)
+        manifest = load_manifest_if_exists(slot_dir, allow_recovery=(slot == CURRENT_DIR_NAME))
         if not manifest:
             continue
         manifest, _ = expand_legacy_minecraft_manifest(manifest, snapshot_dir=slot_dir)
@@ -273,6 +514,24 @@ def restore_snapshot_entries(
 ) -> List[RestoreItemResult]:
     """Extract selected games from snapshot and verify every restored file with SHA-256."""
     results: List[RestoreItemResult] = []
+    vault_root = snapshot.slot_dir.parent
+    if custom_target_root is not None:
+        ok_custom, custom_err = _validate_custom_restore_root(custom_target_root, vault_root=vault_root)
+        if not ok_custom:
+            for item in selected_items:
+                eid_c = str(item.get("entry_id") or "")
+                name_c = str(item.get("name") or eid_c)
+                results.append(
+                    RestoreItemResult(
+                        entry_id=eid_c,
+                        name=name_c,
+                        target_path=str(custom_target_root),
+                        success=False,
+                        errors=[custom_err],
+                    )
+                )
+            return results
+
     total = max(1, len(selected_items))
     item_weights = [max(4096, _safe_int(it.get("uncompressed_bytes"), 0, min_v=0)) for it in selected_items]
     total_work_bytes = max(1, sum(item_weights))
@@ -280,6 +539,44 @@ def restore_snapshot_entries(
     ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     last_prog_ts = 0.0
     used_custom_targets: Set[str] = set()
+    used_original_targets: Set[str] = set()
+
+    snapshot_targets: Dict[str, Set[str]] = {}
+    for s_it in list(snapshot.entries) + list(selected_items):
+        if not isinstance(s_it, dict):
+            continue
+        s_eid = str(s_it.get("entry_id") or "")
+        s_raw = str(s_it.get("source_path") or "").strip()
+        if not s_raw:
+            continue
+        s_dec = (
+            decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
+            if s_raw.startswith("%")
+            else s_raw
+        )
+        s_norm = normalize_path_key(s_dec)
+        if s_norm:
+            snapshot_targets.setdefault(s_norm, set()).add(s_eid)
+
+    def _decode_target_with_collision_guard(raw_p: str, eid_cur: str, force_preserve: bool) -> str:
+        s_raw = (raw_p or "").strip()
+        if not s_raw.startswith("%"):
+            return raw_p
+        if force_preserve:
+            return decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
+        dec_default = decode_portable_path(
+            s_raw, game_library_roots=game_library_roots, preserve_explicit_account=False
+        )
+        dec_explicit = decode_portable_path(
+            s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True
+        )
+        dec_norm = normalize_path_key(dec_default)
+        exp_norm = normalize_path_key(dec_explicit)
+        if dec_norm != exp_norm:
+            other_owners = snapshot_targets.get(dec_norm, set()) - {eid_cur}
+            if other_owners or dec_norm in used_original_targets:
+                return dec_explicit
+        return dec_default
 
     for idx, item in enumerate(selected_items, start=1):
         item_weight = item_weights[idx - 1]
@@ -304,22 +601,19 @@ def restore_snapshot_entries(
         zip_subpath = str(item.get("zip_subpath") or "").replace("\\", "/").strip("/")
         sub_prefix = f"{zip_subpath}/" if zip_subpath else ""
         raw_source = str(item.get("source_path") or "")
+        force_preserve_acc = bool(item.get("_gsv_preserve_explicit_account"))
         per_item_override = item.get("_gsv_target_override")
         if isinstance(per_item_override, str) and per_item_override.strip():
-            orig_source = (
-                decode_portable_path(per_item_override, game_library_roots=game_library_roots)
-                if per_item_override.strip().startswith("%")
-                else per_item_override
-            )
+            orig_source = _decode_target_with_collision_guard(per_item_override, eid, force_preserve_acc)
         elif target_path_overrides and eid in target_path_overrides:
             ov = target_path_overrides[eid]
             orig_source = (
-                decode_portable_path(ov, game_library_roots=game_library_roots)
-                if isinstance(ov, str) and ov.strip().startswith("%")
+                _decode_target_with_collision_guard(ov, eid, force_preserve_acc)
+                if isinstance(ov, str)
                 else ov
             )
         else:
-            orig_source = decode_portable_path(raw_source, game_library_roots=game_library_roots)
+            orig_source = _decode_target_with_collision_guard(raw_source, eid, force_preserve_acc)
 
         if custom_target_root is not None:
             base_folder = sanitize_filename(name, eid)
@@ -334,7 +628,7 @@ def restore_snapshot_entries(
             used_custom_targets.add(os.path.normcase(chosen_folder))
             target_dir = custom_target_root / chosen_folder
         else:
-            ok_target, target_err = _is_valid_original_restore_target(orig_source)
+            ok_target, target_err = _is_valid_original_restore_target(orig_source, vault_root=vault_root)
             if not ok_target:
                 results.append(
                     RestoreItemResult(
@@ -347,6 +641,20 @@ def restore_snapshot_entries(
                 )
                 done_work_bytes += item_weight
                 continue
+            norm_target = normalize_path_key(orig_source)
+            if norm_target in used_original_targets:
+                results.append(
+                    RestoreItemResult(
+                        entry_id=eid,
+                        name=name,
+                        target_path=str(orig_source),
+                        success=False,
+                        errors=[f"Collisione di destinazione nello stesso batch di ripristino: '{orig_source}'."],
+                    )
+                )
+                done_work_bytes += item_weight
+                continue
+            used_original_targets.add(norm_target)
             target_dir = Path(orig_source)
 
         if on_progress:
@@ -356,7 +664,7 @@ def restore_snapshot_entries(
             )
 
         zip_path = safe_snapshot_zip_path(snapshot.slot_dir, zip_rel)
-        if zip_path is None or not zip_path.is_file():
+        if zip_path is None or not _safe_is_file(zip_path):
             results.append(
                 RestoreItemResult(
                     entry_id=eid,
@@ -370,37 +678,93 @@ def restore_snapshot_entries(
             continue
 
         raw_files = item.get("files")
-        expected_records = [
-            VerifiedFileRecord.from_dict(f)
-            for f in (raw_files if isinstance(raw_files, list) else [])
-            if isinstance(f, dict) and f.get("rel_path")
-        ]
-        expected_map: Dict[str, VerifiedFileRecord] = {
-            r.rel_path: r for r in expected_records if r.rel_path
-        }
+        manifest_errors: List[str] = []
+        expected_records: List[VerifiedFileRecord] = []
+        expected_map: Dict[str, VerifiedFileRecord] = {}
+        expected_case_keys: Set[str] = set()
+        if raw_files is not None and not isinstance(raw_files, list):
+            manifest_errors.append("Campo 'files' non valido nel manifest: ripristino bloccato.")
+        elif isinstance(raw_files, list):
+            for f in raw_files:
+                if not isinstance(f, dict):
+                    manifest_errors.append("Record file non valido nel manifest.")
+                    continue
+                raw_f_rel = str(f.get("rel_path") or "").strip().replace("\\", "/")
+                if not raw_f_rel or raw_f_rel.startswith("/") or ":" in raw_f_rel:
+                    manifest_errors.append(f"Percorso relativo non valido nel manifest: '{f.get('rel_path')}'")
+                    continue
+                rec = VerifiedFileRecord.from_dict(f)
+                if not rec.rel_path:
+                    manifest_errors.append(f"Percorso relativo non valido nel manifest: '{f.get('rel_path')}'")
+                    continue
+                ck = normalize_manifest_rel_case_key(rec.rel_path)
+                if ck in expected_case_keys:
+                    manifest_errors.append(f"Collisione di percorso nel manifest: '{rec.rel_path}'")
+                    continue
+                expected_case_keys.add(ck)
+                expected_records.append(rec)
+                expected_map[rec.rel_path] = rec
+            if not manifest_errors and not expected_map:
+                manifest_errors.append("Manifest con lista file vuota (files: []): ripristino bloccato per sicurezza.")
+
+        if manifest_errors:
+            results.append(
+                RestoreItemResult(
+                    entry_id=eid,
+                    name=name,
+                    target_path=str(target_dir),
+                    success=False,
+                    errors=manifest_errors,
+                )
+            )
+            done_work_bytes += item_weight
+            continue
+
+        try:
+            resolved_td_check = target_dir.resolve()
+        except OSError:
+            resolved_td_check = Path(os.path.abspath(str(target_dir)))
+        is_drive_root = resolved_td_check.parent == resolved_td_check
 
         # Clean up any stale temporary extraction files left by an abrupt prior exit
         _cleanup_temp_restore_files(target_dir)
 
         safety_path_str: Optional[str] = None
-        if create_safety_backup and target_dir.is_dir():
+        if create_safety_backup and _safe_is_dir(target_dir):
+            has_any = False
             try:
                 with os.scandir(target_dir) as it:
-                    has_any = any(it)
+                    for de in it:
+                        try:
+                            if (
+                                is_reparse_or_link(de)
+                                or is_disk_system_junk(de.name)
+                                or is_ignored_temp_or_safety_dir(de.name)
+                            ):
+                                continue
+                            has_any = True
+                            break
+                        except OSError:
+                            continue
             except OSError:
                 has_any = False
             if has_any:
                 safety_dir: Optional[Path] = None
                 try:
-                    if is_minecraft_world_parent(target_dir.parent):
+                    if is_drive_root:
+                        safety_parent = target_dir / ".pre_restore_saves"
+                        safety_parent.mkdir(parents=True, exist_ok=True)
+                        base_safety_name = f"drive_root_{ts_tag}"
+                    elif is_minecraft_world_parent(target_dir.parent):
                         safety_parent = target_dir.parent.parent / ".pre_restore_saves"
                         safety_parent.mkdir(parents=True, exist_ok=True)
+                        base_safety_name = f"{target_dir.name}.pre_restore_{ts_tag}"
                     else:
                         safety_parent = target_dir.parent
-                    base_safety_name = f"{target_dir.name}.pre_restore_{ts_tag}"
+                        base_safety_name = f"{target_dir.name}.pre_restore_{ts_tag}"
                     safety_dir = safety_parent / base_safety_name
                     suffix_idx = 1
-                    while safety_dir.exists():
+                    while _safe_exists(safety_dir):
                         safety_dir = safety_parent / f"{base_safety_name}_{suffix_idx}"
                         suffix_idx += 1
                     shutil.copytree(
@@ -411,7 +775,7 @@ def restore_snapshot_entries(
                     )
                     safety_path_str = str(safety_dir)
                 except (OSError, shutil.Error) as exc:
-                    if safety_dir is not None and safety_dir.exists():
+                    if safety_dir is not None and _safe_exists(safety_dir):
                         shutil.rmtree(safety_dir, ignore_errors=True)
                     results.append(
                         RestoreItemResult(
@@ -432,136 +796,151 @@ def restore_snapshot_entries(
         seen_zip_names: Set[str] = set()
         restored_rel_norm: set[str] = set()
         was_cancelled = False
+        staged_ops: List[Tuple[Path, Path, Optional[VerifiedFileRecord], str]] = []
+        current_tmp_dest: Optional[Path] = None
 
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
             resolved_target = target_dir.resolve()
 
             with zipfile.ZipFile(zip_path, "r") as zf:
-                bad_crc = None if sub_prefix else zf.testzip()
-                if bad_crc is not None:
-                    errors.append(f"CRC corrotto nell'archivio per '{bad_crc}'")
-                else:
-                    file_infos = [
-                        i
-                        for i in zf.infolist()
-                        if not i.is_dir()
-                        and (not sub_prefix or i.filename.replace("\\", "/").startswith(sub_prefix))
-                    ]
-                    entry_total_uncomp = max(1, sum(max(1, i.file_size) for i in file_infos))
-                    entry_done_uncomp = 0
-                    total_files_in_entry = max(1, len(file_infos))
+                file_infos = [
+                    i
+                    for i in zf.infolist()
+                    if not i.is_dir()
+                    and (not sub_prefix or i.filename.replace("\\", "/").startswith(sub_prefix))
+                ]
+                if not file_infos:
+                    errors.append("Nessun file trovato nell'archivio per questa voce.")
+                entry_total_uncomp = max(1, sum(max(1, i.file_size) for i in file_infos))
+                entry_done_uncomp = 0
+                total_files_in_entry = max(1, len(file_infos))
 
-                    for f_idx, info in enumerate(file_infos, start=1):
-                        if _wait_or_check_cancel(cancel_event, pause_event):
-                            was_cancelled = True
-                            errors.append("Interrotto dall'utente")
-                            break
-                        raw_fn = info.filename.replace("\\", "/")
-                        rel_part = raw_fn[len(sub_prefix) :] if sub_prefix else raw_fn
-                        if not rel_part or rel_part.startswith("/") or ":" in rel_part:
-                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
-                            continue
-                        rel_norm = posixpath.normpath(rel_part)
-                        if rel_norm in ("", ".", "..") or rel_norm.startswith("../") or rel_norm.startswith("/"):
-                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
-                            continue
-                        dest_file = (resolved_target / rel_norm).resolve()
-                        # Strict zip-slip guard (rejects both escapes outside target_dir AND target_dir itself)
-                        if dest_file == resolved_target or resolved_target not in dest_file.parents:
-                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
-                            continue
+                # Phase 1: Stream all members into .__gsv_tmp__* (CRC-32 verified to EOF, size + SHA-256 checked)
+                for f_idx, info in enumerate(file_infos, start=1):
+                    if _wait_or_check_cancel(cancel_event, pause_event):
+                        was_cancelled = True
+                        errors.append("Interrotto dall'utente")
+                        break
+                    raw_fn = info.filename.replace("\\", "/")
+                    rel_part = raw_fn[len(sub_prefix) :] if sub_prefix else raw_fn
+                    if not rel_part or rel_part.startswith("/") or ":" in rel_part:
+                        errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                        break
+                    rel_norm = normalize_manifest_rel_path(rel_part)
+                    if not rel_norm:
+                        errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                        break
+                    dest_file = (resolved_target / rel_norm).resolve()
+                    # Strict zip-slip guard (rejects both escapes outside target_dir AND target_dir itself)
+                    if dest_file == resolved_target or resolved_target not in dest_file.parents:
+                        errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                        break
 
-                        if rel_norm in seen_zip_names:
-                            errors.append(f"File duplicato nell'archivio rispetto al manifest: '{rel_norm}'")
-                            continue
-                        seen_zip_names.add(rel_norm)
+                    rel_case_k = normalize_manifest_rel_case_key(rel_norm)
+                    if rel_case_k in seen_zip_names:
+                        errors.append(
+                            f"File duplicato o collisione maiuscole/minuscole nell'archivio: '{rel_norm}'"
+                        )
+                        break
+                    seen_zip_names.add(rel_case_k)
 
-                        if expected_map and rel_norm not in expected_map:
-                            errors.append(f"File inatteso nell'archivio non dichiarato nel manifest: '{rel_norm}'")
-                            continue
+                    if expected_map and rel_norm not in expected_map:
+                        errors.append(f"File inatteso nell'archivio non dichiarato nel manifest: '{rel_norm}'")
+                        break
 
-                        dest_file.parent.mkdir(parents=True, exist_ok=True)
-                        tmp_dest = dest_file.with_name(f".__gsv_tmp__{dest_file.name}")
-                        aborted_mid_file = False
-                        try:
-                            with zf.open(info, "r") as src_s, open(tmp_dest, "wb") as dst_f:
-                                chunk_cnt = 0
-                                while True:
-                                    if (chunk_cnt & 3) == 0 and _wait_or_check_cancel(cancel_event, pause_event):
-                                        aborted_mid_file = True
-                                        break
-                                    chunk = src_s.read(CHUNK_SIZE)
-                                    if not chunk:
-                                        break
-                                    dst_f.write(chunk)
-                                    entry_done_uncomp += len(chunk)
-                                    chunk_cnt += 1
-                                    if on_progress:
-                                        now_t = time.monotonic()
-                                        if (now_t - last_prog_ts) >= 0.06:
-                                            last_prog_ts = now_t
-                                            sub_frac = min(0.98, entry_done_uncomp / entry_total_uncomp)
-                                            overall_frac = (done_work_bytes + item_weight * sub_frac) / total_work_bytes
-                                            on_progress(
-                                                overall_frac,
-                                                f"[{idx}/{total}] Estrazione {name} ({f_idx}/{total_files_in_entry})...",
-                                            )
-                            if aborted_mid_file:
-                                tmp_dest.unlink(missing_ok=True)
-                                was_cancelled = True
-                                errors.append("Interrotto dall'utente")
+                    dest_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_dest = dest_file.with_name(f".__gsv_tmp__{dest_file.name}")
+                    current_tmp_dest = tmp_dest
+                    aborted_mid_file = False
+                    with zf.open(info, "r") as src_s, open(tmp_dest, "wb") as dst_f:
+                        while True:
+                            if _wait_or_check_cancel(cancel_event, pause_event):
+                                aborted_mid_file = True
                                 break
-                            _replace_readonly_safe(tmp_dest, dest_file)
-                        finally:
-                            if tmp_dest.exists():
-                                try:
-                                    tmp_dest.unlink()
-                                except OSError:
-                                    pass
+                            chunk = src_s.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            dst_f.write(chunk)
+                            entry_done_uncomp += len(chunk)
+                            if on_progress:
+                                now_t = time.monotonic()
+                                if (now_t - last_prog_ts) >= 0.06:
+                                    last_prog_ts = now_t
+                                    sub_frac = min(0.98, entry_done_uncomp / entry_total_uncomp)
+                                    overall_frac = (done_work_bytes + item_weight * sub_frac) / total_work_bytes
+                                    on_progress(
+                                        overall_frac,
+                                        f"[{idx}/{total}] Estrazione {name} ({f_idx}/{total_files_in_entry})...",
+                                    )
+                    if aborted_mid_file:
+                        was_cancelled = True
+                        errors.append("Interrotto dall'utente")
+                        break
 
-                        if info.file_size == 0:
-                            entry_done_uncomp += 1
-                        restored_files += 1
-                        restored_rel_norm.add(os.path.normcase(rel_norm))
+                    if info.file_size == 0:
+                        entry_done_uncomp += 1
 
-                        # Verify restored file on disk against manifest SHA-256
-                        rec = expected_map.get(rel_norm)
-                        if rec is not None:
-                            if rec.mtime_ns and rec.mtime_ns > 0:
-                                try:
-                                    os.utime(dest_file, ns=(rec.mtime_ns, rec.mtime_ns))
-                                except OSError:
-                                    pass
-                            actual_size = dest_file.stat().st_size
-                            actual_hash = sha256_file(dest_file)
-                            if actual_size != rec.size:
-                                errors.append(
-                                    f"Verifica post-ripristino fallita (dimensione) per '{rel_norm}'"
-                                )
-                            elif actual_hash != rec.sha256:
-                                errors.append(
-                                    f"Verifica post-ripristino fallita (SHA-256) per '{rel_norm}'"
-                                )
-                            else:
-                                verified_names.add(rel_norm)
-                                verified_files = len(verified_names)
-                        elif not expected_map:
-                            verified_files += 1
+                    rec = expected_map.get(rel_norm)
+                    if rec is not None:
+                        actual_size = tmp_dest.stat().st_size
+                        actual_hash = sha256_file(tmp_dest)
+                        if actual_size != rec.size:
+                            errors.append(
+                                f"Verifica pre-commit fallita (dimensione) per '{rel_norm}'"
+                            )
+                            staged_ops.append((tmp_dest, dest_file, rec, rel_norm))
+                            current_tmp_dest = None
+                            break
+                        if actual_hash != rec.sha256:
+                            errors.append(
+                                f"Verifica pre-commit fallita (SHA-256) per '{rel_norm}'"
+                            )
+                            staged_ops.append((tmp_dest, dest_file, rec, rel_norm))
+                            current_tmp_dest = None
+                            break
+                        verified_names.add(rel_norm)
+
+                    staged_ops.append((tmp_dest, dest_file, rec, rel_norm))
+                    current_tmp_dest = None
+
+            if expected_map and verified_names != set(expected_map.keys()) and not errors and not was_cancelled:
+                errors.append(
+                    f"Ripristinati {len(verified_names)}/{len(expected_map)} file rispetto al manifest."
+                )
+
+            # Phase 2: Atomic commit onto target_dir ONLY when 100% of Phase 1 succeeded
+            if not errors and not was_cancelled:
+                for tmp_dest, dest_file, rec, rel_norm in staged_ops:
+                    _replace_readonly_safe(tmp_dest, dest_file)
+                    if rec is not None and rec.mtime_ns and rec.mtime_ns > 0:
+                        try:
+                            os.utime(dest_file, ns=(rec.mtime_ns, rec.mtime_ns))
+                        except (OSError, OverflowError, ValueError):
+                            pass
+                    restored_files += 1
+                    restored_rel_norm.add(os.path.normcase(rel_norm))
+                verified_files = len(verified_names) if expected_map else 0
         except ZIP_READ_ERRORS as exc:
             errors.append(f"Errore durante il ripristino: {exc}")
-
-        if expected_map and verified_names != set(expected_map.keys()) and not errors:
-            errors.append(
-                f"Ripristinati {len(verified_names)}/{len(expected_map)} file rispetto al manifest."
-            )
+        finally:
+            if current_tmp_dest is not None and _safe_exists(current_tmp_dest):
+                _unlink_readonly_safe(current_tmp_dest)
+            for tmp_dest, _, _, _ in staged_ops:
+                if _safe_exists(tmp_dest):
+                    _unlink_readonly_safe(tmp_dest)
 
         if not errors and not was_cancelled and restored_rel_norm:
             has_item_warnings = bool(item.get("warnings"))
             _prune_orphaned_target_files(
                 target_dir,
                 restored_rel_norm,
-                allow_full_prune=(custom_target_root is None and not has_item_warnings),
+                allow_full_prune=(
+                    custom_target_root is None
+                    and not has_item_warnings
+                    and bool(expected_map)
+                    and not is_drive_root
+                ),
             )
 
         done_work_bytes += item_weight
@@ -661,6 +1040,20 @@ def sync_pull_entries_from_current(
                         reserved_ids.setdefault(mid, owner_tag)
                     break
 
+    snapshot_targets: Dict[str, Set[str]] = {}
+    for item in snap.entries:
+        s_eid = str(item.get("entry_id") or "")
+        s_raw = str(item.get("source_path") or "").strip()
+        if s_raw:
+            s_dec = (
+                decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
+                if s_raw.startswith("%")
+                else s_raw
+            )
+            s_norm = normalize_path_key(s_dec)
+            if s_norm:
+                snapshot_targets.setdefault(s_norm, set()).add(s_eid)
+
     selected_manifest_items: List[dict] = []
     missing_results: List[RestoreItemResult] = []
     claimed_fuzzy_ids: Set[str] = set()
@@ -681,7 +1074,11 @@ def sync_pull_entries_from_current(
                     res_owner = reserved_ids.get(cand_id)
                     if res_owner is not None and res_owner != owner_tag:
                         continue
-                    if has_distinct_local_account_conflict(e.source_path, str(cand.get("source_path") or "")):
+                    if has_distinct_local_account_conflict(
+                        e.source_path,
+                        str(cand.get("source_path") or ""),
+                        game_library_roots=game_library_roots,
+                    ):
                         continue
                     mitem = cand
                     if cand_id:
@@ -692,13 +1089,35 @@ def sync_pull_entries_from_current(
         if mitem is not None:
             # Attach per-item target override on a shallow copy so two pulled entries cannot overwrite each other's target
             item_copy = dict(mitem)
+            if e.status == EntryStatus.ARCHIVED_ONLY:
+                item_copy["_gsv_preserve_explicit_account"] = True
             if e.source_path:
                 sp_clean = e.source_path.strip()
-                item_copy["_gsv_target_override"] = (
-                    decode_portable_path(sp_clean, game_library_roots=game_library_roots)
-                    if sp_clean.startswith("%")
-                    else e.source_path
-                )
+                if sp_clean.startswith("%"):
+                    if e.status == EntryStatus.ARCHIVED_ONLY:
+                        item_copy["_gsv_target_override"] = decode_portable_path(
+                            sp_clean,
+                            game_library_roots=game_library_roots,
+                            preserve_explicit_account=True,
+                        )
+                    else:
+                        dec_def = decode_portable_path(
+                            sp_clean,
+                            game_library_roots=game_library_roots,
+                            preserve_explicit_account=False,
+                        )
+                        dec_exp = decode_portable_path(
+                            sp_clean,
+                            game_library_roots=game_library_roots,
+                            preserve_explicit_account=True,
+                        )
+                        def_norm = normalize_path_key(dec_def)
+                        exp_norm = normalize_path_key(dec_exp)
+                        mitem_eid = str(mitem.get("entry_id") or "")
+                        collides = def_norm != exp_norm and bool(snapshot_targets.get(def_norm, set()) - {mitem_eid})
+                        item_copy["_gsv_target_override"] = dec_exp if collides else dec_def
+                else:
+                    item_copy["_gsv_target_override"] = e.source_path
             selected_manifest_items.append(item_copy)
         else:
             missing_results.append(
@@ -734,7 +1153,7 @@ def import_legacy_zip_subfolder_to_current(
     entry: SaveEntry,
 ) -> Optional[GameBackupResult]:
     """Import a subfolder from a legacy flat backup ZIP into Corrente with full SHA-256 verification."""
-    if not legacy_zip_path.is_file():
+    if not _safe_is_file(legacy_zip_path):
         return None
 
     import hashlib
@@ -753,9 +1172,14 @@ def import_legacy_zip_subfolder_to_current(
         return None
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = dest_zip.with_suffix(".tmp.zip")
+    prev_zip_bak = dest_zip.with_suffix(".prev.bak.zip")
+    if _safe_exists(prev_zip_bak):
+        _unlink_readonly_safe(prev_zip_bak)
+    had_prev_zip = _safe_is_file(dest_zip)
 
     prefix_norm = zip_prefix.replace("\\", "/").strip("/") + "/"
     records: List[VerifiedFileRecord] = []
+    seen_case_keys: Set[str] = set()
 
     try:
         with zipfile.ZipFile(legacy_zip_path, "r") as src_zf:
@@ -771,10 +1195,14 @@ def import_legacy_zip_subfolder_to_current(
                 for info in sorted(matching, key=lambda x: x.filename):
                     rel_part = info.filename.replace("\\", "/")[len(prefix_norm) :]
                     if not rel_part or rel_part.startswith("/") or ":" in rel_part:
-                        continue
-                    rel_path = posixpath.normpath(rel_part)
-                    if rel_path in ("", ".", "..") or rel_path.startswith("../"):
-                        continue
+                        return None
+                    rel_path = normalize_manifest_rel_path(rel_part)
+                    if not rel_path:
+                        return None
+                    rel_case_k = normalize_manifest_rel_case_key(rel_path)
+                    if rel_case_k in seen_case_keys:
+                        return None
+                    seen_case_keys.add(rel_case_k)
                     dt = info.date_time if (1980 <= info.date_time[0] <= 2107) else (1980, 1, 1, 0, 0, 0)
                     zinfo = zipfile.ZipInfo(filename=rel_path, date_time=dt)
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
@@ -817,17 +1245,43 @@ def import_legacy_zip_subfolder_to_current(
         if manifest_err is not None:
             return None
 
-        BackupEngine._rename_resilient(tmp_zip, dest_zip, retries=5)
+        if had_prev_zip:
+            BackupEngine._rename_resilient(dest_zip, prev_zip_bak, retries=5)
+        try:
+            BackupEngine._rename_resilient(tmp_zip, dest_zip, retries=5)
+        except OSError:
+            if had_prev_zip and _safe_is_file(prev_zip_bak) and not _safe_exists(dest_zip):
+                try:
+                    BackupEngine._rename_resilient(prev_zip_bak, dest_zip, retries=5)
+                except OSError:
+                    pass
+            raise
     except ZIP_READ_ERRORS:
         return None
     finally:
-        if tmp_zip.exists():
+        if _safe_exists(tmp_zip):
             try:
                 tmp_zip.unlink()
             except OSError:
                 pass
 
-    comp_size = dest_zip.stat().st_size
+    def _rollback_dest_zip() -> None:
+        if had_prev_zip and _safe_is_file(prev_zip_bak):
+            try:
+                BackupEngine._rename_resilient(prev_zip_bak, dest_zip, retries=5)
+            except OSError:
+                pass
+        elif not had_prev_zip and _safe_exists(dest_zip):
+            try:
+                dest_zip.unlink()
+            except OSError:
+                pass
+
+    try:
+        comp_size = dest_zip.stat().st_size
+    except OSError:
+        _rollback_dest_zip()
+        return None
     uncomp_size = sum(r.size for r in records)
     result = GameBackupResult(
         entry_id=entry.entry_id,
@@ -873,10 +1327,17 @@ def import_legacy_zip_subfolder_to_current(
         BackupEngine._rename_resilient(tmp_manifest, manifest_path, retries=5)
     except OSError:
         try:
-            if tmp_manifest.exists():
+            if _safe_exists(tmp_manifest):
                 tmp_manifest.unlink()
         except OSError:
             pass
+        _rollback_dest_zip()
         return None
+
+    if _safe_exists(prev_zip_bak):
+        try:
+            prev_zip_bak.unlink()
+        except OSError:
+            pass
     return result
 

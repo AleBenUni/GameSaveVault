@@ -4,6 +4,35 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.8.0] - 2026-12-02
+
+### Multi-Lingua (`i18n`), Nuovi Launcher & Emulatori, Euristiche Strutturali & 45 Bug Fix Post-Audit
+
+- **Supporto Multi-Lingua completo (`i18n.py`, `locales/it.json`, `locales/en.json`, `ui.py`, `models.py`)**:
+  - Introdotto il sistema di traduzione JSON esterno con **Italiano** e **Inglese** integrati (`429` chiavi allineate) e caricamento automatico di eventuali traduzioni community in `data/locales/*.json` (campo `"_lang_name"`), utilizzabili anche con l'`.exe` standalone senza ricompilare.
+  - Nuova impostazione **`Lingua / Language`** (`auto` / `Italiano` / `English` / lingue esterne): in modalità `auto` rileva la lingua UI di Windows (aprendosi in Inglese sui PC non italiani).
+  - I dati persistenti su disco (`manifest.json`, `config.json`, cartelle `Corrente`/`Precedente_*`, valori interni di `SourceType`, `EntryStatus`, `SyncState`) restano **100% invariati e compatibili** tra PC con lingue diverse; i filtri UI usano ID interni fissi e pillole/pulsanti calcolano larghezze adattive sul testo tradotto.
+
+- **Euristiche Strutturali Generalizzate & Minecraft Bedrock Preview (`discovery.py`, `path_utils.py`, `config_store.py`, `backup_engine.py`, `restore_engine.py`, `minecraft_utils.py`, `grouping.py`, `icon_manager.py`)**:
+  - **Minecraft Bedrock Preview & edizioni future (GDK + UWP)**: rilevamento strutturale di qualsiasi contenitore `%APPDATA%` / `%LOCALAPPDATA%` con layout `Users\<XUID|Shared>\games\com.mojang` e di qualsiasi pacchetto `Packages\*\LocalState\games\com.mojang` (incluso `Microsoft.MinecraftWindowsBeta_*` e `Minecraft Education`), con separazione per singolo mondo/dati, card distinte senza collisioni, rimappatura XUID cross-PC generalizzata e filtro di cache/telemetria (`Flighting`, `premium_cache`, `treatments`, `logs`).
+  - **Launcher Minecraft Java non elencati**: riconoscimento strutturale automatico tramite firma `instances|profiles\<istanza>\...\saves\<mondo>\level.dat` (estrae solo i singoli mondi evitando di includere `assets`/`libraries`/`versions`).
+  - **Fork di emulatori console futuri**: rilevamento strutturale automatico di fork non in lista tramite firme univoche (`nand\user\save`, `bis\user\save`, `sdmc\Nintendo 3DS`, `mlc01\usr\save`, `dev_hdd0\home`).
+  - **UWP `LocalState` / `RoamingState` & euristica profonda a 4 livelli**: scansione stretta per giochi Microsoft Store che non usano `wgs`, profondità euristica estesa a 4 livelli (`<Gioco>\Users\<ID>\Saved\SaveGames`), guardia anti-split su cartelle `Users`, nuove estensioni salvataggio ad alta specificità (`.plr`, `.wld`, `.ck3`, `.eu4`, `.hoi4`, `.v3`, `.sii`, `.fch`, `.fwl`, `.celeste`, `.dsv`, `.gci`, `.ps2`, `.mcd`), riconoscimento automatico varianti di giochi noti (`Preview`, `Beta`, `Demo`, `Experimental`, `Playtest`, `PTR`, `PTS`) e guardia anti-falsi positivi per app **Chromium/Electron**.
+
+- **Supporto Ufficiale Nuovi Launcher, Store PC & Emulatori Console (`discovery.py`, `grouping.py`)**:
+  - **Launcher & Store PC**: **Epic Games Launcher** (lettura manifest `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item` + rilevamento librerie e risoluzione nomi), **Rockstar Games Launcher** (`Documents\Rockstar Games` con split per titolo e sottocartelle `Profiles`), **GOG Galaxy** (`config.json`, `galaxy-2.0.db` read-only, Registro Windows e `goggame-*.info`), **Heroic Games Launcher** (`legendary`/`gog_store`/`nile`), **MultiMC**, **ATLauncher**, **GDLauncher**, **Lunar Client**, **Minecraft Dungeons** e **Minecraft Legends**.
+  - **Emulatori Console**: **Azahar**, **Lime3DS** (3DS), **Sudachi**, **Suyu**, **Eden** (fork Switch), **Dolphin Emulator** (GameCube / Wii), **PCSX2** (PS2 `memcards`/`sstates`), **RPCS3** (PS3 `dev_hdd0\home\...\savedata` + portatili), **PPSSPP** (PSP `SAVEDATA` + portatili), **Cemu** (Wii U `mlc01\usr\save` + portatili) e **RetroArch** (`saves`/`states` + portatili).
+  - **Pulizia `SEED_FOLDERS`**: rimosse le cartelle contenenti solo log/cache/benchmark/telemetria; rimossa la discovery attiva del duplicato storico `2Minecraft Bedrock` (mantenendo la piena espansione read-only dei vecchi backup legacy).
+  - > **Nota sui nuovi launcher/emulatori**: i nuovi scanner aggiunti in `v1.8.0` (Epic verificato su manifest reali; Rockstar, GOG, Heroic, MultiMC/ATLauncher/GDLauncher/Lunar, Dungeons/Legends e gli 8 emulatori console) sono stati validati tramite specifiche documentate e test automatici isolati. Se riscontri percorsi diversi sulla tua installazione reale, segnalalo tramite **GitHub Issues**.
+
+- **Hardening Completo Motore & UI (45 bug risolti da audit integrale: `C1–C7`, `A1–A12`, `M1–M8`, `B1–B5`, `UI-A1..A5`, `UI-M1..M5`, `UI-B1..B3`)**:
+  - **Ripristino atomico a due fasi & sicurezza (`restore_engine.py`)**: estrazione in staging + verifica completa SHA-256/dimensione prima di sostituire i file reali sul disco, controllo anti-collisione case-insensitive Windows, blocco ripristino su contenitori di sistema/condivisi (inclusi contenitori Bedrock monolitici) e preserva esplicita dell'account/XUID nelle estrazioni batch multi-account.
+  - **Backup, rotazione, retention & sync Multi-PC (`backup_engine.py`, `config_store.py`, `path_utils.py`, `minecraft_utils.py`)**: retention storica estesa a `1–10` versioni (`Precedente_1..N`) con pulizia automatica slot eccedenti, streaming `levelname.txt` contro file enormi/corrotti, lock atomico su scrittura config, baseline `sync_baselines` aggiornate in modo coerente per destinazione (incluso cambio destinazione), gestione safe di `AppData`/OneDrive KFM e rimozione/ripristino cross-PC impeccabile.
+  - **Interfaccia & concorrenza (`ui.py`)**: bloccato l'avvio di rotazioni a 0 voci locali in presenza di sole voci `Solo in backup`/assenti, annullamento modali sicuro prima di clonare mondi Minecraft, ripristino di `SyncState.CONFLICT` in caso di fallimento/annullamento push, stato `_is_busy` coerente in tutte le modali, anteprima tema ripristinata uscendo da *Impostazioni* senza salvare e chiusura finestra con drenaggio pulito dei worker.
+  - Suite di test automatici estesa da 53 a **187/187 test** (`59` unit/integration in `tests/test_backup_app.py` + `128` test E2E a 4 tier in `tests/test_e2e_requirements.py`).
+
+---
+
 ## [1.7.3] - 2026-11-22
 
 ### Hardening Completo Post-Audit (27 bug risolti: `C1–C6`, `A1–A12`, `M1–M7`, `B1–B2`) & Etichette UI

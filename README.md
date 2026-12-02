@@ -11,7 +11,7 @@
 ## 1. Avvio rapido senza terminale (versione portatile `.exe` o da sorgenti)
 
 ### Opzione A — Versione compilata standalone (consigliata, senza Python)
-1. Scarica l'archivio `GameSaveVault-v1.7.3-win64.zip` dalla pagina [**Latest Release**](https://github.com/AleBenUni/GameSaveVault/releases/latest) ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
+1. Scarica l'archivio `GameSaveVault-v1.8.0-win64.zip` dalla pagina [**Latest Release**](https://github.com/AleBenUni/GameSaveVault/releases/latest) ed estrailo in una cartella a scelta (es. nella tua cartella sincronizzata su OneDrive o su un disco secondario), mantenendo **`GameSaveVault.exe`** e la cartella **`_internal\`** insieme.
 2. Fai doppio clic su **`GameSaveVault.exe`**: l'app si avvia direttamente senza console e salva configurazione e cache nella cartella locale **`data\`** accanto all'eseguibile.
    > **Nota su Windows SmartScreen**: essendo un eseguibile portatile impacchettato con PyInstaller senza certificato di firma digitale a pagamento, al primo avvio Windows può mostrare *"Windows ha protetto il PC"*. Clicca **Ulteriori informazioni → Esegui comunque**, oppure avvia direttamente dai sorgenti Python qui sotto (tutto il codice è open source e verificabile).
 
@@ -29,19 +29,20 @@ Ogni volta che premi **Scansiona PC**, l'app cerca i salvataggi in 5 livelli sen
 
 1. **Piattaforme ufficiali**:
    - **Steam (`userdata`)**: scansiona *tutte* le cartelle numeriche `<AppID>` dentro `Steam\userdata\<account_id>`, inclusi eventuali titoli con profilo locale o salvati lì da wrapper SteamEmu.
-   - **Minecraft (isolamento per singolo mondo)**: separa ogni mondo di **`Minecraft Bedrock`** (`AppData\Roaming\Minecraft Bedrock\Users`, inclusi `Shared` e mappatura automatica XUID tra PC diversi), **`2Minecraft Bedrock`**, **Minecraft Java** (`.minecraft\saves`), istanze **PrismLauncher / ModrinthApp / CurseForge** e vecchi percorsi **Legacy UWP**, migrando automaticamente eventuali archivi legacy multi-mondo in salvataggi per singolo mondo.
-   - **Ubisoft Connect** (`savegames`), **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` non vuoti), **Ryujinx**, **Godot** (`app_userdata`) e **Ren'Py**.
+   - **Epic Games Launcher, GOG Galaxy, Heroic & Rockstar Games**: rileva automaticamente librerie di installazione e giochi da manifest `.item` (Epic), `config.json`/DB/Registro (GOG), `installed.json` (Heroic) e profili in `Documents\Rockstar Games`.
+   - **Minecraft (isolamento per singolo mondo + euristica strutturale)**: separa ogni mondo di **`Minecraft Bedrock`**, **`Minecraft Bedrock Preview`** e qualsiasi futura edizione GDK/UWP (`Users\<XUID|Shared>\games\com.mojang` e `Packages\*\LocalState\games\com.mojang`, con mappatura XUID automatica tra PC diversi), **Minecraft Java** (`.minecraft\saves`), **PrismLauncher / ModrinthApp / CurseForge / MultiMC / ATLauncher / GDLauncher / Lunar Client** (e launcher terzi riconosciuti strutturalmente da `saves\<mondo>\level.dat`), oltre a **Minecraft Dungeons** e **Minecraft Legends**.
+   - **Ubisoft Connect** (`savegames`), **Xbox / Microsoft Store** (`Packages\...\SystemAppData\wgs` e giochi con salvataggi in `LocalState`/`RoamingState`), **Godot** (`app_userdata`) e **Ren'Py**.
 2. **Giochi Standalone / DRM-Free / SteamEmu & Emulatori Console**:
    - **Standalone / SteamEmu** in `AppData\Roaming` e `Public\Documents`: `Goldberg SteamEmu Saves`, `GSE Saves`, `Goldberg EOS Emu Saves`, `Goldberg UplayEmu Saves`, `SmartSteamEmu`, `EMPRESS`, `Steam\CODEX`, `Steam\RUNE`, `OnlineFix`, `FLT`, `SKIDROW`, `CPY_SAVES`, `CreamAPI` e relative cartelle in `Documents`.
-   - **Emulatori Console**: salvataggi di **Yuzu** / **Ryujinx** (Nintendo Switch) e **Citra** (Nintendo 3DS).
+   - **Emulatori Console**: **Yuzu / Sudachi / Suyu / Eden / Ryujinx** (Nintendo Switch), **Citra / Azahar / Lime3DS** (Nintendo 3DS), **Dolphin** (GameCube / Wii), **PCSX2** (PS2), **RPCS3** (PS3), **PPSSPP** (PSP), **Cemu** (Wii U), **RetroArch** e rilevamento strutturale automatico di eventuali fork futuri.
 3. **Cartelle di installazione dei giochi ("percorso dell'app")**:
-   - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `E:\Giochi`).
+   - Configurabili nella schermata **Cartelle Giochi** (es. `D:\Games`, `E:\Giochi`), con rilevamento automatico anche di librerie Steam, Epic, GOG e Heroic.
    - Legge file come `steam_settings\local_save.txt`, `configs.user.ini`, `ALI213.ini`, `3DMGAME.ini`, `SmartSteamEmu.ini`, `steam_emu.ini`, `codex.ini`, `rune.ini`, `flt.ini` e controlla sottocartelle note (`ALI213`, `3DMGAME`, `Profile`, `Saves`, ecc.) prelevando **solo la cartella dei salvataggi** e mai i GB del gioco.
 4. **Lista base, cartelle dedicate & split studi**:
-   - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games` (con split intelligente per cartelle di studio che evita di dividere giochi singoli con sottocartelle `Saved`, `SaveGames` o slot numerici).
-5. **Scansione euristica profonda (`Candidati` e auto-promozione)**:
-   - Esplora in profondità (fino a 3 livelli e 450 elementi per radice) `Documents` e `AppData` filtrando rumore, cache, Sentry/crash dump, log e launcher già gestiti.
-   - Rileva segnali forti (`steam_autocloud.vdf`, ID Steam64, Unreal `Saved/SaveGames`, `ConnectedStorage`) promuovendoli automaticamente o proponendo le cartelle con file di salvataggio come **Candidati** (su un nuovo PC, i candidati già presenti in `Corrente/manifest.json` vengono confermati in automatico).
+   - Tutti i percorsi noti di `Documents`, `AppData\Local`, `LocalLow`, `Roaming`, più i singoli giochi dentro `Documents\My Games` e `Saved Games` (con split intelligente per cartelle di studio che evita di dividere giochi singoli con sottocartelle `Saved`, `SaveGames`, `Users` o slot numerici).
+5. **Scansione euristica strutturale (`Candidati` e auto-promozione)**:
+   - Esplora in profondità (fino a 4 livelli e 450 elementi per radice) `Documents` e `AppData` filtrando rumore, cache, Sentry/crash dump, log, app Chromium/Electron e launcher già gestiti.
+   - Rileva segnali forti (`steam_autocloud.vdf`, ID Steam64, Unreal `Saved/SaveGames`, `ConnectedStorage`, estensioni salvataggio dedicate e varianti `Preview`/`Beta`/`Demo`/`Experimental` di giochi noti) promuovendoli automaticamente o proponendo le cartelle con file di salvataggio come **Candidati** (su un nuovo PC, i candidati già presenti in `Corrente/manifest.json` vengono confermati in automatico).
 
 ### Raggruppamento intelligente, divisione cartelle Studio e nomi reali
 - **Divisione automatica delle cartelle Studio/Publisher**: quando uno sviluppatore raggruppa i salvataggi sotto il nome dello studio (es. `CD Projekt Red\Cyberpunk 2077`, `Colossal Order\Cities_ Skylines` e `Cities Skylines II`, `Red Dot Games\Car Mechanic Simulator 2018` e `2021`, `Frontier Developments\Jurassic World Evolution 2`), GameSaveVault separa automaticamente i singoli giochi figli. Così **`CD Projekt Red` e `Cyberpunk 2077` non sono più separati**, ma tutti i 5 percorsi di `Cyberpunk 2077` sono uniti sotto un'unica scheda.
@@ -106,6 +107,7 @@ Nella cartella di destinazione (default `OneDrive\Data\GameSavesBackup`):
 ## 5. Guida alle Impostazioni
 
 ### Aspetto & Interfaccia
+- **Lingua / Language**: `Automatico (Sistema)`, `Italiano`, `English` o qualsiasi traduzione esterna posizionata in `data/locales/<codice>.json` (con campo `"_lang_name"`).
 - **Tema grafico**: `Dark` (predefinito ad alto contrasto), `Light` o `System`.
 - **Raggruppa salvataggi dello stesso gioco**: unisce più percorsi dello stesso titolo in una scheda espandibile.
 - **Mostra icone e scarica copertine Steam**: mostra badge personalizzati per ogni titolo e scarica nella cache locale (`data/icons_cache/`) le miniature ufficiali dei giochi con Steam AppID.
@@ -118,7 +120,7 @@ Nella cartella di destinazione (default `OneDrive\Data\GameSavesBackup`):
 - **Compressione archivi**:
   - *ZIP Massima (Deflate lv.9)*: ottima compressione e apribile direttamente con doppio clic in Windows senza programmi esterni.
   - *LZMA Ultra-compatta*: comprime ancora di più, ma richiede 7-Zip/WinRAR per aprire i `.zip` manualmente (il ripristino integrato dell'app li legge comunque).
-- **Backup precedenti da conservare**: da `1` a `5` versioni precedenti oltre a `Corrente` (default `2`).
+- **Backup precedenti da conservare**: da `1` a `10` versioni precedenti oltre a `Corrente` (default `2`).
 - **Avviso cartella pesante oltre (MB)**: evidenzia le cartelle che superano questa soglia (default `500 MB`) prima del backup per evitare di copiare per sbaglio GB di mod o replay.
 
 ### Scansione, Cache & Configurazione
@@ -149,7 +151,7 @@ Se tieni `GameSaveVault` e/o la cartella di backup dentro **OneDrive**, su un NA
    - In caso di **Conflitto Multi-PC**, un modal dedicato permette di scegliere per ciascuna voce tra:
      - **Scarica da backup** (sovrascrive il salvataggio locale dopo copia `.pre_restore_*` di sicurezza),
      - **Mantieni questo PC** (aggiorna il backup con la versione locale), oppure
-     - **Tieni entrambi i mondi** per i mondi **Minecraft Java, Bedrock e `2Minecraft Bedrock`**: clona in locale il mondo confliggente in un nuovo slot univoco (preservando nome/prefisso) prima di scaricare la versione remota, evitando ogni perdita di mondi tra PC fisso e portatile;
+     - **Tieni entrambi i mondi** per i mondi **Minecraft Java, Bedrock, Bedrock Preview e launcher terzi**: clona in locale il mondo confliggente in un nuovo slot univoco (preservando nome/prefisso) prima di scaricare la versione remota, evitando ogni perdita di mondi tra PC fisso e portatile;
    - Dopo ogni ripristino o sync pull verificato su cartelle esistenti, l'app rimuove in sicurezza eventuali file obsoleti di database LevelDB/SQLite (`.ldb`, `.log`, `MANIFEST-*`, `CURRENT`, WAL/SHM/journal, lock e file orfani) preservando sempre eventuali `.exe`/`.dll`.
    - Puoi sincronizzare tutto in un clic (**scarica i salvataggi più recenti dall'altro PC + aggiorna il backup con i tuoi progressi locali**) oppure solo scaricare;
    - Se premi `Avvia Backup e Verifica` mentre nel backup `Corrente` ci sono salvataggi più recenti o in conflitto provenienti da un altro PC, l'app ti avvisa prima permettendoti di gestire la sincronizzazione senza sovrascritture accidentali.
@@ -159,9 +161,9 @@ Se tieni `GameSaveVault` e/o la cartella di backup dentro **OneDrive**, su un NA
 ## 7. Struttura e Test
 
 - `Avvia GameSaveVault.pyw` / `app.py` — launcher diretto senza terminale e installazione automatica dipendenze
-- `game_save_backup/` — moduli interni (`discovery.py`, `steam_resolver.py`, `grouping.py`, `icon_manager.py`, `path_utils.py`, `config_store.py`, `backup_engine.py`, `restore_engine.py`, `models.py`, `ui.py`)
-- `data/` — configurazione persistente (`config.json`), cache nomi (`appid_cache.json`) e cache icone (`icons_cache/`)
-- `tests/test_backup_app.py` — suite di test automatici
+- `game_save_backup/` — moduli interni (`discovery.py`, `steam_resolver.py`, `grouping.py`, `icon_manager.py`, `i18n.py`, `minecraft_utils.py`, `path_utils.py`, `config_store.py`, `backup_engine.py`, `restore_engine.py`, `models.py`, `ui.py`, `locales/`)
+- `data/` — configurazione persistente (`config.json`), traduzioni esterne opzionali (`locales/`), cache nomi (`appid_cache.json`) e cache icone (`icons_cache/`)
+- `tests/` — suite di test automatici (`test_backup_app.py`, `test_e2e_requirements.py` — 187 test)
 
 Per eseguire i test da terminale dentro `GameSaveVault`:
 ```powershell

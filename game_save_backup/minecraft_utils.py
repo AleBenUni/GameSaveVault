@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import posixpath
 import re
 import shutil
 import zipfile
@@ -10,10 +11,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from .path_utils import (
+    _safe_exists,
+    _safe_is_file,
     canonical_portable_path,
     decode_portable_path,
     encode_portable_path,
     make_copytree_ignore,
+    normalize_manifest_rel_path,
     stable_entry_id,
 )
 
@@ -59,6 +63,11 @@ def is_minecraft_world_path(raw_path: str) -> bool:
         r"(?:^|\\)prismlauncher\\instances\\[^\\]+\\\.?minecraft\\saves\\[^\\]+$",
         r"(?:^|\\)modrinthapp\\profiles\\[^\\]+\\saves\\[^\\]+$",
         r"(?:^|\\)curseforge\\minecraft\\instances\\[^\\]+\\saves\\[^\\]+$",
+        r"(?:^|\\)multimc\\instances\\[^\\]+\\(?:\.?minecraft\\)?saves\\[^\\]+$",
+        r"(?:^|\\)atlauncher\\instances\\[^\\]+\\(?:\.?minecraft\\)?saves\\[^\\]+$",
+        r"(?:^|\\)gdlauncher(?:_next|_carbon)?(?:\\data)?\\instances\\[^\\]+\\(?:instance\\|\.?minecraft\\)?saves\\[^\\]+$",
+        r"(?:^|\\)\.?lunarclient\\(?:offline|profiles)\\[^\\]+\\(?:\.?minecraft\\)?saves\\[^\\]+$",
+        r"(?:^|\\)(?:instances|profiles)\\[^\\]+\\(?:(?:instance|\.?minecraft)\\)?saves\\[^\\]+$",
     )
     return any(re.search(pat, norm) for pat in patterns)
 
@@ -75,7 +84,7 @@ def read_bedrock_world_name(world_dir: Path) -> str:
     """Read human-readable world title from a Minecraft Bedrock world's levelname.txt."""
     lvl = world_dir / "levelname.txt"
     try:
-        if lvl.is_file():
+        if _safe_is_file(lvl):
             raw_bytes = lvl.read_bytes()[:2048]
             for enc in ("utf-8-sig", "utf-8", "cp1252"):
                 try:
@@ -93,7 +102,8 @@ def read_bedrock_world_name(world_dir: Path) -> str:
 
 def _peek_zip_bedrock_world_name(zf: zipfile.ZipFile, member_name: str, fallback: str) -> str:
     try:
-        data = zf.read(member_name)[:2048]
+        with zf.open(member_name, "r") as fp:
+            data = fp.read(2048)
         for enc in ("utf-8-sig", "utf-8", "cp1252"):
             try:
                 for line in data.decode(enc).splitlines():
@@ -107,6 +117,26 @@ def _peek_zip_bedrock_world_name(zf: zipfile.ZipFile, member_name: str, fallback
     return fallback
 
 
+def _safe_snapshot_zip_path(snapshot_dir: Path, zip_rel: str) -> Optional[Path]:
+    """Resolve a manifest zip_rel_path safely inside snapshot_dir, rejecting traversal or absolute paths."""
+    if not zip_rel or not isinstance(zip_rel, str):
+        return None
+    cleaned = zip_rel.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ":" in cleaned:
+        return None
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    try:
+        base = snapshot_dir.resolve()
+        candidate = (base / norm).resolve()
+        if candidate == base or base not in candidate.parents:
+            return None
+        return candidate
+    except OSError:
+        return None
+
+
 def classify_legacy_minecraft_container(raw_path: str) -> Optional[Tuple[str, str]]:
     """
     If raw_path points to a monolithic Minecraft root folder previously backed up as 1 ZIP,
@@ -117,16 +147,28 @@ def classify_legacy_minecraft_container(raw_path: str) -> Optional[Tuple[str, st
     norm = raw_path.strip().replace("/", "\\").rstrip("\\")
     low = norm.lower()
 
-    if re.search(r"(?:^|\\)\.minecraft\\saves$", low):
-        return ("java_saves", "Minecraft Java")
     if re.search(r"(?:^|\\)2minecraft bedrock\\users$", low):
         return ("bedrock_2users", "Minecraft Bedrock")
     if re.search(r"(?:^|\\)minecraft bedrock\\users$", low):
         return ("bedrock_users", "Minecraft Bedrock")
-    if re.search(
-        r"(?:^|\\)packages\\microsoft\.minecraftuwp_8wekyb3d8bbwe\\localstate\\games\\com\.mojang$",
-        low,
-    ):
+    m_br_variant = re.search(r"(?:^|\\)(minecraft[^\\]+)\\users$", norm, flags=re.IGNORECASE)
+    if m_br_variant:
+        return ("bedrock_users", m_br_variant.group(1).strip())
+    m_uwp = re.search(
+        r"(?:^|\\)packages\\([^\\]+)\\localstate\\games\\com\.mojang$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m_uwp:
+        pkg_low = m_uwp.group(1).lower()
+        if pkg_low.startswith("microsoft.minecraftuwp_"):
+            return ("bedrock_uwp", "Minecraft Bedrock")
+        if pkg_low.startswith("microsoft.minecraftwindowsbeta_") or (
+            "minecraft" in pkg_low and ("beta" in pkg_low or "preview" in pkg_low)
+        ):
+            return ("bedrock_uwp", "Minecraft Bedrock Preview")
+        if "minecraft" in pkg_low and "education" in pkg_low:
+            return ("bedrock_uwp", "Minecraft Education")
         return ("bedrock_uwp", "Minecraft Bedrock")
 
     m_prism = re.search(r"(?:^|\\)prismlauncher\\instances\\([^\\]+)\\\.?minecraft\\saves$", norm, flags=re.IGNORECASE)
@@ -141,6 +183,33 @@ def classify_legacy_minecraft_container(raw_path: str) -> Optional[Tuple[str, st
     if m_curse:
         return ("launcher_saves", f"Minecraft (CurseForge: {m_curse.group(1)})")
 
+    m_multimc = re.search(r"(?:^|\\)multimc\\instances\\([^\\]+)\\(?:\.?minecraft\\)?saves$", norm, flags=re.IGNORECASE)
+    if m_multimc:
+        return ("launcher_saves", f"Minecraft (MultiMC: {m_multimc.group(1)})")
+
+    m_at = re.search(r"(?:^|\\)atlauncher\\instances\\([^\\]+)\\(?:\.?minecraft\\)?saves$", norm, flags=re.IGNORECASE)
+    if m_at:
+        return ("launcher_saves", f"Minecraft (ATLauncher: {m_at.group(1)})")
+
+    m_gd = re.search(
+        r"(?:^|\\)gdlauncher(?:_next|_carbon)?(?:\\data)?\\instances\\([^\\]+)\\(?:instance\\|\.?minecraft\\)?saves$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m_gd:
+        return ("launcher_saves", f"Minecraft (GDLauncher: {m_gd.group(1)})")
+
+    m_lunar = re.search(
+        r"(?:^|\\)\.?lunarclient\\(?:offline|profiles)\\([^\\]+)\\(?:\.?minecraft\\)?saves$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m_lunar:
+        return ("launcher_saves", f"Minecraft (Lunar Client: {m_lunar.group(1)})")
+
+    if re.search(r"(?:^|\\)\.minecraft\\saves$", low):
+        return ("java_saves", "Minecraft Java")
+
     return None
 
 
@@ -154,7 +223,13 @@ def _bucket_legacy_member(container_kind: str, rel_path: str) -> Optional[Tuple[
     Map a normalized relative file path inside a monolithic Minecraft archive
     into (subpath, bucket_kind, folder_title).
     """
-    parts = [p for p in rel_path.replace("\\", "/").split("/") if p]
+    raw_rel = (rel_path or "").strip().replace("\\", "/")
+    if not raw_rel or raw_rel.startswith("/") or ":" in raw_rel:
+        return None
+    norm_rel = normalize_manifest_rel_path(raw_rel)
+    if not norm_rel:
+        return None
+    parts = [p for p in norm_rel.split("/") if p]
     if len(parts) < 2:
         return None
 
@@ -284,7 +359,12 @@ def expand_legacy_minecraft_manifest(
         for fdict in files:
             if not isinstance(fdict, dict):
                 continue
-            rel = str(fdict.get("rel_path", "")).replace("\\", "/")
+            raw_rel = str(fdict.get("rel_path", "")).strip().replace("\\", "/")
+            if not raw_rel or raw_rel.startswith("/") or ":" in raw_rel:
+                continue
+            rel = normalize_manifest_rel_path(raw_rel)
+            if not rel:
+                continue
             mapped = _bucket_legacy_member(container_kind, rel)
             if mapped is None:
                 continue
@@ -318,16 +398,24 @@ def expand_legacy_minecraft_manifest(
         # Optionally peek Bedrock levelname.txt inside the legacy ZIP so archived worlds keep real titles
         bedrock_titles: Dict[str, str] = {}
         if snapshot_dir is not None and zip_rel and any(bk == "bedrock_world" for bk, _, _ in buckets.values()):
-            zpath = snapshot_dir / zip_rel
-            if zpath.is_file():
+            zpath = _safe_snapshot_zip_path(snapshot_dir, zip_rel)
+            if zpath is not None and _safe_is_file(zpath):
                 try:
                     with zipfile.ZipFile(zpath, "r") as zf:
-                        names_set = set(zf.namelist())
+                        names_map: Dict[str, str] = {}
+                        for member_raw in zf.namelist():
+                            cleaned_m = member_raw.replace("\\", "/")
+                            if cleaned_m.startswith("/") or ":" in cleaned_m:
+                                continue
+                            norm_m = normalize_manifest_rel_path(cleaned_m)
+                            if norm_m:
+                                names_map.setdefault(norm_m, member_raw)
                         for sp, (bk, ftitle, _) in buckets.items():
                             if bk == "bedrock_world":
                                 lvl_member = f"{sp}/levelname.txt"
-                                if lvl_member in names_set:
-                                    bedrock_titles[sp] = _peek_zip_bedrock_world_name(zf, lvl_member, ftitle)
+                                orig_member = names_map.get(lvl_member)
+                                if orig_member is not None:
+                                    bedrock_titles[sp] = _peek_zip_bedrock_world_name(zf, orig_member, ftitle)
                 except Exception:
                     pass
 
@@ -393,7 +481,7 @@ def clone_local_minecraft_world_for_conflict(world_dir: Path, machine_id: str) -
     base_name = f"{world_dir.name}__copia_{safe_pc}_{ts_tag}"
     candidate = world_dir.parent / base_name
     counter = 2
-    while candidate.exists():
+    while _safe_exists(candidate):
         candidate = world_dir.parent / f"{base_name}_{counter}"
         counter += 1
 
@@ -405,12 +493,12 @@ def clone_local_minecraft_world_for_conflict(world_dir: Path, machine_id: str) -
             ignore_dangling_symlinks=True,
         )
     except (OSError, shutil.Error):
-        if candidate.exists():
+        if _safe_exists(candidate):
             shutil.rmtree(candidate, ignore_errors=True)
         raise
 
     lvl_file = candidate / "levelname.txt"
-    if lvl_file.is_file():
+    if _safe_is_file(lvl_file):
         orig_title = read_bedrock_world_name(candidate)
         time_lbl = datetime.datetime.now().strftime("%d/%m %H:%M")
         new_title = f"{orig_title} (Copia {safe_pc} {time_lbl})"

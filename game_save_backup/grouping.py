@@ -97,12 +97,29 @@ KNOWN_GAME_CATALOG: Dict[str, Tuple[str, Optional[str]]] = {
     "fortnite": ("Fortnite", None),
     "thegameoflife2": ("The Game of Life 2", "1455630"),
     "monopolyplus": ("Monopoly Plus", "562810"),
+    "gtav": ("Grand Theft Auto V", "271590"),
+    "gta5": ("Grand Theft Auto V", "271590"),
+    "grandtheftautov": ("Grand Theft Auto V", "271590"),
+    "reddeadredemption2": ("Red Dead Redemption 2", "1174180"),
+    "rdr2": ("Red Dead Redemption 2", "1174180"),
+    "gtaiv": ("Grand Theft Auto IV", "12210"),
+    "gta4": ("Grand Theft Auto IV", "12210"),
+    "grandtheftautoiv": ("Grand Theft Auto IV", "12210"),
+    "maxpayne3": ("Max Payne 3", "204100"),
+    "lanoire": ("L.A. Noire", "110800"),
+    "reddeadredemption": ("Red Dead Redemption", "2668510"),
+    "bully": ("Bully: Scholarship Edition", "12200"),
+    "bullyscholarshipedition": ("Bully: Scholarship Edition", "12200"),
+    "minecraftdungeons": ("Minecraft Dungeons", "1672970"),
+    "minecraftlegends": ("Minecraft Legends", "1928870"),
     # Console Emulators (Switch / 3DS)
     "mariokart8deluxe": ("Mario Kart 8 Deluxe (Switch / Yuzu)", None),
     "0100152000022000": ("Mario Kart 8 Deluxe (Switch / Yuzu)", None),
     "littlefriendspuppyisland": ("Little Friends: Puppy Island (Switch / Yuzu)", "2172900"),
     "010023801a52a000": ("Little Friends: Puppy Island (Switch / Yuzu)", "2172900"),
     "supermario3dland": ("Super Mario 3D Land (3DS / Citra)", None),
+    "00031600": ("Super Mario 3D Land (3DS / Citra)", None),
+    "0004000000031600": ("Super Mario 3D Land (3DS / Citra)", None),
 }
 
 # Reverse lookup by Steam AppID -> Official Display Title
@@ -113,13 +130,16 @@ APPID_TO_CANONICAL_NAME: Dict[str, str] = {
 # Trailing location/emulator suffixes appended by discovery.py
 _TRAILING_TAG_RE = re.compile(
     r"\s*\(("
-    r"Documents[^)]*|AppData/[^)]*|Saved Games[^)]*|"
+    r"Documents[^)]*|AppData/[^)]*|Saved Games[^)]*|Rockstar[^)]*|Epic[^)]*|GOG[^)]*|Heroic[^)]*|"
     r"Steam userdata/[^)]+|Public/[^)]+|Docs/[^)]+|"
     r"Goldberg[^)]*|GSE[^)]*|SmartSteamEmu[^)]*|EMPRESS[^)]*|"
     r"FLT[^)]*|SKIDROW[^)]*|CPY[^)]*|OnlineFix[^)]*|CreamAPI[^)]*|"
     r"RUNE[^)]*|CODEX[^)]*|ALI213[^)]*|3DMGAME[^)]*|SteamEmu[^)]*|VACE[^)]*|"
-    r"Cartella Gioco[^)]*|Xbox/Store|Ubisoft Connect|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"
-    r"Yuzu[^)]*|Citra[^)]*|Ryujinx[^)]*|Godot|Ren'Py|Vecchi Backup[^)]*|"
+    r"Cartella Gioco[^)]*|Xbox/Store[^)]*|Ubisoft Connect|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"
+    r"Yuzu[^)]*|Sudachi[^)]*|Suyu[^)]*|Eden[^)]*|Citra[^)]*|Azahar[^)]*|Lime3DS[^)]*|Ryujinx[^)]*|"
+    r"Dolphin[^)]*|PCSX2[^)]*|RPCS3[^)]*|PPSSPP[^)]*|Cemu[^)]*|RetroArch[^)]*|"
+    r"(?:Switch|3DS|Wii U|PS3|PSP):[^)]*|"
+    r"Godot|Ren'Py|Vecchi Backup[^)]*|"
     r"[^)]*portatile|Saves|SaveGames|SaveData|Save|Profile|OfflineStorage|userdata|GhostLap"
     r")\)\s*$",
     flags=re.IGNORECASE,
@@ -169,6 +189,7 @@ _STOP_STEMS: set[str] = {
     "common",
     "system",
     "backup",
+    "minecraft",
 }
 
 _RUNTIME_GAME_ALIASES: Dict[str, Tuple[str, Optional[str]]] = {}
@@ -263,6 +284,8 @@ def humanize_folder_name(raw_name: str) -> str:
     """Convert raw folder names (e.g. 'CarDealerSimulator', 'motogp20') into clean titles."""
     cleaned = _SAVE_BACKUP_SUFFIX_RE.sub("", raw_name.strip())
     cleaned = _VERSION_SUFFIX_RE.sub("", cleaned).strip()
+    if re.match(r"^AppID\s+\d+$", cleaned, flags=re.IGNORECASE):
+        return cleaned
     hit = _lookup_catalog_entry(normalize_alnum_key(cleaned))
     if hit is not None:
         return hit[0]
@@ -294,11 +317,62 @@ def resolve_canonical_game_info(
     return humanize_folder_name(raw_name), existing_appid
 
 
+_VARIANT_EDITION_SUFFIXES: Tuple[str, ...] = (
+    "publictest",
+    "experimental",
+    "definitive",
+    "remastered",
+    "education",
+    "playtest",
+    "enhanced",
+    "prologue",
+    "complete",
+    "preview",
+    "insider",
+    "edition",
+    "backup",
+    "trial",
+    "alpha",
+    "beta",
+    "demo",
+    "goty",
+    "test",
+    "ptr",
+    "pts",
+)
+
+
 def is_recognized_known_game(raw_name: str, existing_appid: Optional[str] = None) -> bool:
     """Return True if raw_name or appid resolves directly to a known or Steam-installed game."""
     if existing_appid and existing_appid in APPID_TO_CANONICAL_NAME:
         return True
     return _lookup_catalog_entry(normalize_alnum_key(raw_name)) is not None
+
+
+def is_recognized_game_variant(raw_name: str, existing_appid: Optional[str] = None) -> bool:
+    """Return True if raw_name is a known game or a recognizable edition/variant (Preview, Beta, Demo, PTR, etc.)."""
+    if is_recognized_known_game(raw_name, existing_appid):
+        return True
+    key = normalize_alnum_key(raw_name)
+    if not key:
+        return False
+    # Iteratively strip trailing edition/variant suffixes (e.g. 'ForzaHorizon5Preview' -> 'forzahorizon5')
+    cur = key
+    for _ in range(2):
+        matched_suffix = False
+        for suf in _VARIANT_EDITION_SUFFIXES:
+            if cur.endswith(suf) and len(cur) - len(suf) >= 4:
+                stem = cur[: -len(suf)]
+                if stem in _STOP_STEMS:
+                    continue
+                if _lookup_catalog_entry(stem) is not None:
+                    return True
+                cur = stem
+                matched_suffix = True
+                break
+        if not matched_suffix:
+            break
+    return False
 
 
 _MINECRAFT_WORLD_TAG_RE = re.compile(

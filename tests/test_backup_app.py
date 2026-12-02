@@ -4137,6 +4137,856 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertFalse(d4._cancel_event.is_set())
         self.assertFalse(d4._pause_event.is_set())
 
+    def test_v18_regression_critical_and_high_engine_fixes(self) -> None:
+        from game_save_backup.config_store import (
+            compute_files_meta_signature,
+            has_distinct_local_account_conflict,
+            switch_config_destination,
+        )
+        from game_save_backup.path_utils import (
+            is_forbidden_library_or_dest_root,
+            normalize_manifest_rel_path,
+        )
+        from game_save_backup.restore_engine import _validate_custom_restore_root
+
+        # [C3] Manifest path normalization + case-insensitive ZIP collision detection
+        self.assertEqual(normalize_manifest_rel_path("./Saves\\Slot1//save.dat"), "Saves/Slot1/save.dat")
+        self.assertEqual(normalize_manifest_rel_path("../escape.sav"), "")
+        self.assertEqual(normalize_manifest_rel_path("a/../../escape.sav"), "")
+        self.assertEqual(normalize_manifest_rel_path("a/../b.sav"), "b.sav")
+
+        coll_zip = self.tmp / "case_collision.zip"
+        with zipfile.ZipFile(coll_zip, "w") as zf:
+            zf.writestr("Save.dat", b"one")
+            zf.writestr("save.dat", b"two")
+        rec_one = VerifiedFileRecord(rel_path="Save.dat", size=3, mtime_ns=1, sha256="")
+        ok_zip, _, errs = verify_zip_against_records(coll_zip, [rec_one])
+        self.assertFalse(ok_zip)
+        self.assertTrue(any("collision" in e.lower() or "duplicat" in e.lower() for e in errs))
+
+        # [C4] Distinct local Steam accounts must not collide cross-PC
+        acc_a = self.roots.program_files_x86 / "Steam" / "userdata" / "111111" / "244210" / "remote"
+        acc_b = self.roots.program_files_x86 / "Steam" / "userdata" / "222222" / "244210" / "remote"
+        self._make_file(acc_a / "a.sav", b"a")
+        self._make_file(acc_b / "b.sav", b"b")
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ProgramFiles(x86)": str(self.roots.program_files_x86),
+                "ProgramFiles": str(self.roots.program_files),
+            },
+        ):
+            self.assertTrue(has_distinct_local_account_conflict(str(acc_a), str(acc_b)))
+
+        # [C5] BackupRunReport exposes committed_manifest after successful rotation
+        dest = self.tmp / "Vault_V18_Reg"
+        src = self.tmp / "Game_V18_Reg"
+        self._make_file(src / "slot0.sav", b"payload-v1")
+        e1 = SaveEntry(
+            entry_id=make_entry_id(src),
+            name="RegGame",
+            source_path=str(src),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            is_custom=True,
+        )
+        rep = BackupEngine(dest).run_backup([e1])
+        self.assertTrue(rep.rotated)
+        self.assertIsInstance(rep.committed_manifest, dict)
+        assert rep.committed_manifest is not None
+        self.assertEqual(rep.committed_manifest["entries"][0]["entry_id"], e1.entry_id)
+
+        # [C7] Custom restore root rejects backup destination and OS roots
+        ok_root, err_root = _validate_custom_restore_root(dest / "Corrente", dest)
+        self.assertFalse(ok_root)
+        self.assertTrue(bool(err_root))
+        if os.name == "nt":
+            sys_drive = (os.environ.get("SystemDrive") or "C:").rstrip("\\/") + "\\"
+            forb_sys, _ = is_forbidden_library_or_dest_root(Path(sys_drive), allow_secondary_drive_root=False)
+            self.assertTrue(forb_sys)
+
+        # [A1] Destination switch swaps isolated sync_baselines_by_dest buckets
+        cfg = BackupConfig(destination_dir=str(dest))
+        cfg.sync_baselines["e1"] = {"backup_sig": "sig_vault1"}
+        dest2 = self.tmp / "Vault_V18_Other"
+        switch_config_destination(cfg, str(dest2))
+        self.assertEqual(cfg.sync_baselines, {})
+        cfg.sync_baselines["e2"] = {"backup_sig": "sig_vault2"}
+        switch_config_destination(cfg, str(dest))
+        self.assertEqual(cfg.sync_baselines.get("e1", {}).get("backup_sig"), "sig_vault1")
+        self.assertNotIn("e2", cfg.sync_baselines)
+
+        # [A2] Same-size same-mtime file rename changes local_meta_sig
+        sig1 = compute_files_meta_signature([("slot1.sav", 10, 1000)])
+        sig2 = compute_files_meta_signature([("slot2.sav", 10, 1000)])
+        self.assertNotEqual(sig1, sig2)
+
+        # [A8] ConfigStore refuses silent overwrite when load failed due to lock
+        locked_store = ConfigStore(self.data_dir / "locked_cfg.json")
+        locked_store.config_path.write_text('{"destination_dir": "D:/KeepMe"}', encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("locked by sync")):
+            locked_store.load()
+        self.assertEqual(locked_store.load_failed_reason, "locked")
+        locked_store.save(BackupConfig(destination_dir=str(dest2)))
+        self.assertIn("KeepMe", locked_store.config_path.read_text(encoding="utf-8"))
+
+    def test_v18_seed_cleanup_launchers_and_emulators_roundtrip(self) -> None:
+        import sqlite3
+        from game_save_backup.discovery import SEED_FOLDERS, suggest_default_game_roots
+
+        # Section 1: SEED_FOLDERS log/cache cleanup + keep MOD + drop active 2Minecraft Bedrock
+        doc_seeds = set(SEED_FOLDERS.get("Documents", ()))
+        local_seeds = set(SEED_FOLDERS.get("Local", ()))
+        locallow_seeds = set(SEED_FOLDERS.get("LocalLow", ()))
+        self.assertIn("MOD", doc_seeds)
+        self.assertNotIn("Cyberpunk 2077", doc_seeds)
+        for dropped_local in ("Children of Silentown", "TT Isle Of Man 3", "Epic Games Publishing"):
+            self.assertNotIn(dropped_local, local_seeds)
+        for dropped_ll in ("Bennett Foddy", "Squad", "The Irregular Corp", "TDR"):
+            self.assertNotIn(dropped_ll, locallow_seeds)
+
+        prog_data = self.tmp / "ProgramData"
+        roots = SystemRoots(
+            user_profile=self.roots.user_profile,
+            documents=self.roots.documents,
+            local_appdata=self.roots.local_appdata,
+            locallow_appdata=self.roots.locallow_appdata,
+            roaming_appdata=self.roots.roaming_appdata,
+            saved_games=self.roots.saved_games,
+            public_documents=self.roots.public_documents,
+            program_files_x86=self.roots.program_files_x86,
+            program_files=self.roots.program_files,
+            program_data=prog_data,
+        )
+
+        # Active discovery must ignore legacy 2Minecraft Bedrock folder
+        self._make_file(
+            roots.roaming_appdata
+            / "2Minecraft Bedrock"
+            / "Users"
+            / "12345"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "old_w"
+            / "level.dat",
+            b"legacy2mc",
+        )
+
+        # Section 2: Launchers (Epic .item, Rockstar Profiles, GOG config+DB, Heroic, alt MC launchers, Dungeons/Legends)
+        epic_install = self.tmp / "EpicGames" / "HadesEpic"
+        self._make_file(epic_install / "Saves" / "Profile1.sav", b"epic-save")
+        epic_manifest_dir = prog_data / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+        epic_manifest_dir.mkdir(parents=True, exist_ok=True)
+        (epic_manifest_dir / "hades.item").write_text(
+            json.dumps(
+                {
+                    "DisplayName": "Hades",
+                    "InstallLocation": str(epic_install),
+                    "CatalogNamespace": "hades_ns",
+                    "AppName": "HadesApp",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self._make_file(
+            roots.documents / "Rockstar Games" / "GTA V" / "Profiles" / "ABC12345" / "SGTA50000",
+            b"gtav-profile",
+        )
+        self._make_file(
+            roots.documents / "Rockstar Games" / "Red Dead Redemption 2" / "Profiles" / "DEF67890" / "SRDR30000",
+            b"rdr2-profile",
+        )
+
+        gog_install = self.tmp / "GOGGames" / "Witcher3GOG"
+        self._make_file(gog_install / "Saves" / "manual.sav", b"gog-save")
+        gog_dir = prog_data / "GOG.com" / "Galaxy"
+        (gog_dir / "storage").mkdir(parents=True, exist_ok=True)
+        (gog_dir / "config.json").write_text(
+            json.dumps({"libraryPath": str(gog_install.parent)}),
+            encoding="utf-8",
+        )
+        db_path = gog_dir / "storage" / "galaxy-2.0.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE InstalledBaseProducts (productId TEXT, installationPath TEXT)")
+            conn.execute("INSERT INTO InstalledBaseProducts VALUES (?, ?)", ("1207664643", str(gog_install)))
+            conn.commit()
+
+        heroic_install = self.tmp / "HeroicGames" / "CelesteHeroic"
+        self._make_file(heroic_install / "Saves" / "0.celeste", b"heroic-save")
+        heroic_leg = roots.roaming_appdata / "heroic" / "legendaryConfig" / "legendary"
+        heroic_leg.mkdir(parents=True, exist_ok=True)
+        (heroic_leg / "installed.json").write_text(
+            json.dumps({"celeste": {"title": "Celeste", "install_path": str(heroic_install)}}),
+            encoding="utf-8",
+        )
+
+        self._make_file(
+            roots.roaming_appdata / "MultiMC" / "instances" / "Pack1" / ".minecraft" / "saves" / "MMCWorld" / "level.dat",
+            b"mmc",
+        )
+        self._make_file(
+            roots.roaming_appdata / "ATLauncher" / "instances" / "Pack2" / "saves" / "ATLWorld" / "level.dat",
+            b"atl",
+        )
+        self._make_file(
+            roots.roaming_appdata / "gdlauncher_next" / "instances" / "Pack3" / "saves" / "GDLWorld" / "level.dat",
+            b"gdl",
+        )
+        self._make_file(
+            roots.user_profile / ".lunarclient" / "profiles" / "lunar" / "saves" / "LunarWorld" / "level.dat",
+            b"lunar",
+        )
+        self._make_file(
+            roots.saved_games / "Mojang Studios" / "Dungeons" / "112233" / "Characters" / "hero.dat",
+            b"dungeons",
+        )
+        self._make_file(
+            roots.local_appdata / "Mojang" / "Legends" / "Saves" / "campaign.sav",
+            b"legends",
+        )
+
+        # Section 3: All 8 console emulators
+        self._make_file(
+            roots.roaming_appdata
+            / "Azahar"
+            / "sdmc"
+            / "Nintendo 3DS"
+            / "00000000"
+            / "00000000"
+            / "title"
+            / "00040000"
+            / "00055d00"
+            / "data"
+            / "00000001"
+            / "main",
+            b"azahar-3ds",
+        )
+        for yfork in ("Sudachi", "Suyu", "Eden"):
+            self._make_file(
+                roots.roaming_appdata
+                / yfork
+                / "nand"
+                / "user"
+                / "save"
+                / "0000000000000000"
+                / "1111111111111111"
+                / "0100152000022000"
+                / "save.bin",
+                f"{yfork}-save".encode("utf-8"),
+            )
+        self._make_file(roots.documents / "Dolphin Emulator" / "GC" / "MemoryCardA.USA.raw", b"dolphin-gc")
+        self._make_file(roots.documents / "PCSX2" / "memcards" / "Mcd001.ps2", b"pcsx2-mc")
+        self._make_file(
+            roots.roaming_appdata / "rpcs3" / "dev_hdd0" / "home" / "00000001" / "savedata" / "BLUS30443" / "PARAM.SFO",
+            b"rpcs3-ps3",
+        )
+        self._make_file(roots.documents / "PPSSPP" / "PSP" / "SAVEDATA" / "ULUS10566" / "DATA.BIN", b"ppsspp-psp")
+        self._make_file(
+            roots.roaming_appdata / "Cemu" / "mlc01" / "usr" / "save" / "00050000" / "101c9400" / "user" / "80000001" / "game_data.sav",
+            b"cemu-wiiu",
+        )
+        self._make_file(roots.roaming_appdata / "RetroArch" / "saves" / "ChronoTrigger.srm", b"retroarch-srm")
+
+        env_map = {
+            "USERPROFILE": str(roots.user_profile),
+            "APPDATA": str(roots.roaming_appdata),
+            "LOCALAPPDATA": str(roots.local_appdata),
+            "PUBLIC": str(roots.public_documents.parent),
+            "ProgramFiles": str(roots.program_files),
+            "ProgramFiles(x86)": str(roots.program_files_x86),
+            "ProgramData": str(prog_data),
+        }
+        resolver = SteamResolver(self.data_dir / "v18_appid_cache.json", steam_roots_override=[self.steam_dir])
+        with mock.patch.dict(os.environ, env_map):
+            suggested_roots = suggest_default_game_roots(resolver, roots=roots)
+            suggested_norm = {os.path.normcase(os.path.normpath(r)) for r in suggested_roots}
+            self.assertIn(os.path.normcase(os.path.normpath(str(epic_install.parent))), suggested_norm)
+            self.assertIn(os.path.normcase(os.path.normpath(str(gog_install.parent))), suggested_norm)
+
+            disc = SaveDiscovery(roots, resolver)
+            found = disc.discover_all(suggested_roots, enable_heuristics=False)
+            found_paths_low = [e.source_path.lower() for e in found]
+            found_names_low = " | ".join(e.name.lower() for e in found)
+
+            # Confirm 2Minecraft Bedrock is NOT discovered
+            self.assertFalse(any("2minecraft bedrock" in p for p in found_paths_low))
+
+            # Confirm key launchers & emulators discovered
+            for token in (
+                "hades",
+                "gta v",
+                "red dead redemption 2",
+                "witcher3gog",
+                "celeste",
+                "mmcworld",
+                "atlworld",
+                "gdlworld",
+                "lunarworld",
+                "dungeons",
+                "legends",
+                "azahar",
+                "sudachi",
+                "suyu",
+                "eden",
+                "dolphin",
+                "pcsx2",
+                "rpcs3",
+                "ppsspp",
+                "cemu",
+                "retroarch",
+            ):
+                self.assertTrue(
+                    token in found_names_low or any(token in p for p in found_paths_low),
+                    f"Missing discovered launcher/emulator entry for token '{token}'",
+                )
+
+            # Cross-PC encode/decode + full ZIP/SHA-256 backup + byte-exact restore roundtrip
+            for entry in found:
+                enc = encode_portable_path(entry.source_path)
+                dec = decode_portable_path(enc, game_library_roots=suggested_roots)
+                self.assertTrue(bool(dec))
+
+            dest = self.tmp / "Vault_LaunchersEmus"
+            rep = BackupEngine(dest).run_backup(found, game_library_roots=suggested_roots)
+            self.assertTrue(rep.rotated)
+            self.assertEqual(rep.error_count, 0)
+            self.assertGreaterEqual(rep.ok_count, 18)
+
+            snaps = list_available_snapshots(dest)
+            self.assertEqual(len(snaps), 1)
+            restore_out = self.tmp / "Restored_LaunchersEmus"
+            res = restore_snapshot_entries(
+                snaps[0],
+                snaps[0].entries,
+                custom_target_root=restore_out,
+                create_safety_backup=False,
+                game_library_roots=suggested_roots,
+            )
+            self.assertTrue(all(r.success for r in res))
+            self.assertGreaterEqual(sum(r.verified_files for r in res), 18)
+
+    def test_v18_i18n_parity_external_locales_and_disk_invariance(self) -> None:
+        import re
+        from game_save_backup import i18n
+        from game_save_backup.ui import ALL_FILTER_TAGS, GameSaveBackupApp
+
+        locales_dir = Path(__file__).resolve().parent.parent / "game_save_backup" / "locales"
+        it_data = json.loads((locales_dir / "it.json").read_text(encoding="utf-8"))
+        en_data = json.loads((locales_dir / "en.json").read_text(encoding="utf-8"))
+
+        # Exact key parity and non-empty strings
+        self.assertEqual(set(it_data.keys()), set(en_data.keys()))
+        self.assertGreaterEqual(len(it_data), 400)
+        ph_re = re.compile(r"\{([a-zA-Z0-9_]+)(?::[^}]*)?\}")
+        for k in it_data:
+            self.assertTrue(isinstance(it_data[k], str) and len(it_data[k].strip()) > 0, f"Empty IT value for {k}")
+            self.assertTrue(isinstance(en_data[k], str) and len(en_data[k].strip()) > 0, f"Empty EN value for {k}")
+            it_ph = sorted(ph_re.findall(it_data[k]))
+            en_ph = sorted(ph_re.findall(en_data[k]))
+            self.assertEqual(it_ph, en_ph, f"Placeholder mismatch on key '{k}': IT={it_ph} EN={en_ph}")
+
+        prev_lang = i18n.get_language()
+        try:
+            # External community translation loading from data/locales/*.json
+            ext_data_dir = self.tmp / "ExtLocaleData"
+            ext_loc_dir = ext_data_dir / "locales"
+            ext_loc_dir.mkdir(parents=True, exist_ok=True)
+            (ext_loc_dir / "fr.json").write_text(
+                json.dumps({"_lang_name": "Français", "nav.backup": "Sauvegardes"}),
+                encoding="utf-8",
+            )
+            langs = dict(i18n.list_available_languages(ext_data_dir))
+            self.assertEqual(langs.get("fr"), "Français")
+            self.assertEqual(i18n.set_language("fr", data_dir=ext_data_dir), "fr")
+            self.assertEqual(i18n.tr("nav.backup"), "Sauvegardes")
+            # Missing key in partial external locale falls back cleanly to EN/IT
+            self.assertEqual(i18n.tr("nav.settings"), en_data["nav.settings"])
+
+            # Windows auto language detection
+            fake_k32 = mock.Mock()
+            fake_k32.GetUserDefaultUILanguage.return_value = 0x0410  # it-IT
+            with mock.patch.object(i18n.ctypes, "windll", mock.Mock(kernel32=fake_k32)):
+                self.assertEqual(i18n.resolve_auto_language(), "it")
+            fake_k32.GetUserDefaultUILanguage.return_value = 0x0409  # en-US
+            with mock.patch.object(i18n.ctypes, "windll", mock.Mock(kernel32=fake_k32)):
+                self.assertEqual(i18n.resolve_auto_language(), "en")
+
+            # Disk serialization invariance under English locale
+            i18n.set_language("en")
+            self.assertEqual(SourceType.OFFICIAL.value, "Ufficiale")
+            self.assertEqual(SourceType.OFFICIAL.display_label(), "Official")
+            self.assertEqual(EntryStatus.READY.value, "Pronto")
+            self.assertEqual(EntryStatus.READY.display_label(), "Ready")
+            self.assertEqual(SyncState.IN_SYNC.value, "Sincronizzato ✓")
+            self.assertEqual(SyncState.IN_SYNC.display_label(), "In sync ✓")
+
+            # Filter IDs are language-independent while preserving legacy Italian compatibility
+            self.assertIn("official", ALL_FILTER_TAGS)
+            self.assertIn("issues", ALL_FILTER_TAGS)
+            sample = SaveEntry(
+                entry_id="f1",
+                name="Sample",
+                source_path=str(self.tmp / "Sample"),
+                source_type=SourceType.OFFICIAL,
+                root_label="Steam",
+            )
+            self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(sample, "official"))
+            self.assertTrue(GameSaveBackupApp._entry_matches_single_filter_tag(sample, "Ufficiali"))
+        finally:
+            i18n.set_language(prev_lang or "it")
+
+    def test_v18_real_app_ui_smoke_multilang_and_adaptive_widths(self) -> None:
+        from game_save_backup import i18n
+        from game_save_backup.ui import GameSaveBackupApp
+
+        prev_lang = i18n.get_language()
+        try:
+            for lang_code in ("it", "en"):
+                run_root = self.tmp / f"Smoke_{lang_code}"
+                data_dir = run_root / "data"
+                dest_dir = run_root / "Vault"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                ConfigStore(data_dir / "config.json").save(
+                    BackupConfig(destination_dir=str(dest_dir), theme_mode="Dark", language=lang_code)
+                )
+
+                env_map = {
+                    "USERPROFILE": str(self.roots.user_profile),
+                    "APPDATA": str(self.roots.roaming_appdata),
+                    "LOCALAPPDATA": str(self.roots.local_appdata),
+                    "PUBLIC": str(self.roots.public_documents.parent),
+                    "ProgramFiles": str(self.roots.program_files),
+                    "ProgramFiles(x86)": str(self.roots.program_files_x86),
+                }
+                app = None
+                try:
+                    with mock.patch.dict(os.environ, env_map), mock.patch(
+                        "game_save_backup.ui.SystemRoots.from_environment", return_value=self.roots
+                    ), mock.patch(
+                        "game_save_backup.ui.SteamResolver",
+                        side_effect=lambda cache_p, *_a, **_kw: SteamResolver(
+                            cache_p, steam_roots_override=[self.steam_dir]
+                        ),
+                    ), mock.patch(
+                        "game_save_backup.config_store.suggest_default_game_roots", return_value=[]
+                    ):
+                        app = GameSaveBackupApp(data_dir=data_dir, app_dir=run_root)
+                        app.withdraw()
+                        app.update()
+
+                        # Wait for initial scan to settle
+                        deadline = time.monotonic() + 1.0
+                        while app.__dict__.get("_worker_thread") is None and time.monotonic() < deadline:
+                            app.update()
+                            time.sleep(0.02)
+                        wt = app.__dict__.get("_worker_thread")
+                        if wt is not None and wt.is_alive():
+                            wt.join(timeout=5.0)
+                        for _ in range(40):
+                            app._poll_events()
+                            if app._event_queue.empty():
+                                break
+                        app.update()
+                        self.assertFalse(app._is_busy)
+
+                        # Visit all 5 pages cleanly (UI_SMOKE_OK)
+                        for pkey in ("backup", "add", "restore", "libraries", "settings", "backup"):
+                            app.show_page(pkey)
+                            app.update()
+
+                        # Adaptive pill widths strictly fit localized labels
+                        pf = app._pill_font
+                        self.assertGreater(app._pill_w_open, pf.measure(i18n.tr("common.open")))
+                        self.assertGreater(app._pill_w_info, pf.measure(i18n.tr("table.pill_info_open")))
+                        self.assertGreater(app._pill_w_del, pf.measure(i18n.tr("common.delete")))
+                        self.assertGreater(app._pill_group_w, pf.measure(i18n.tr("table.expand_group", count=99)))
+
+                        # Nav buttons fit localized text
+                        for nav_k, nav_btn in app._nav_buttons.items():
+                            lbl = str(nav_btn.cget("text"))
+                            self.assertEqual(lbl, i18n.tr(f"nav.{nav_k}"))
+                            self.assertGreater(int(nav_btn.cget("width")), app._measure_text_px(lbl))
+
+                        # [UI-A1] Backup with only ARCHIVED_ONLY entry must NOT start worker
+                        arch_only = SaveEntry(
+                            entry_id="arch_ui_a1",
+                            name="OtherPCGame",
+                            source_path=str(run_root / "MissingLocal"),
+                            source_type=SourceType.CUSTOM,
+                            root_label="Personalizzato",
+                            status=EntryStatus.ARCHIVED_ONLY,
+                            exists=False,
+                            in_current_backup=True,
+                        )
+                        app.entries = [arch_only]
+                        app._entries_by_id = {arch_only.entry_id: arch_only}
+                        with mock.patch.object(app, "_start_backup_worker") as start_spy:
+                            app._on_backup_or_cancel()
+                            start_spy.assert_not_called()
+
+                        # [UI-B2] Unsaved theme preview reverts on leaving Settings
+                        app.show_page("settings")
+                        app._preview_theme("Light")
+                        app._set_theme_var.set("Light")
+                        app.show_page("backup")
+                        self.assertEqual(app._set_theme_var.get(), "Dark")
+
+                        # Live language switch test on Italian run
+                        if lang_code == "it":
+                            app.show_page("settings")
+                            app._set_lang_var.set(app._lang_code_to_label["en"])
+                            app._apply_settings()
+                            app.update()
+                            self.assertEqual(i18n.get_language(), "en")
+                            self.assertEqual(str(app._nav_buttons["backup"].cget("text")), "Saves")
+                            self.assertEqual(str(app._nav_buttons["settings"].cget("text")), "Settings")
+
+                        app._on_close()
+                        self.assertFalse(app._is_ui_alive())
+                        app = None
+                finally:
+                    if app is not None:
+                        try:
+                            app._on_close()
+                        except Exception:
+                            pass
+        finally:
+            i18n.set_language(prev_lang or "it")
+
+    def test_structural_bedrock_preview_and_future_editions_roundtrip(self) -> None:
+        from game_save_backup.config_store import has_distinct_local_account_conflict
+        from game_save_backup.minecraft_utils import is_minecraft_world_path
+        from game_save_backup.restore_engine import _is_valid_original_restore_target
+
+        fake_appdata = str(self.roots.roaming_appdata)
+        no_steam = [self.tmp / "no_steam_br_heur"]
+
+        # 1. Stable Minecraft Bedrock world (same folder slug 'same_world_id' to prove zero cross-edition collision!)
+        stable_world = (
+            self.roots.roaming_appdata
+            / "Minecraft Bedrock"
+            / "Users"
+            / "253549999"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "same_world_id"
+        )
+        self._make_file(stable_world / "level.dat", b"stable-data")
+        self._make_file(stable_world / "levelname.txt", b"Mondo Stabile")
+
+        # 2. Minecraft Bedrock Preview (GDK) with realistic cache/Flighting/treatments noise + world + Shared packs
+        prev_root = self.roots.roaming_appdata / "Minecraft Bedrock Preview"
+        prev_world = (
+            prev_root
+            / "Users"
+            / "253549999"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "same_world_id"
+        )
+        prev_shared = prev_root / "Users" / "Shared" / "games" / "com.mojang" / "resource_packs"
+        self._make_file(prev_world / "level.dat", b"preview-data-v2")
+        self._make_file(prev_world / "levelname.txt", b"Mondo Preview")
+        self._make_file(prev_shared / "pack.mcpack", b"pack-bytes")
+        self._make_file(prev_root / "Flighting" / "currentTreatments", b"noise")
+        self._make_file(prev_root / "premium_cache" / "persona" / "p.json", b"{}")
+        self._make_file(prev_root / "logs" / "latest.log", b"log")
+        self._make_file(prev_root / "games" / "com.mojang" / "stub.dat", b"stub")
+
+        # 3. Completely unlisted synthetic future Bedrock GDK edition (proves structural heuristic, zero hardcoding)
+        canary_world = (
+            self.roots.roaming_appdata
+            / "Minecraft Custom Canary"
+            / "Users"
+            / "777000111"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "canary_w1"
+        )
+        self._make_file(canary_world / "level.dat", b"canary-data")
+        self._make_file(canary_world / "levelname.txt", b"Canary World")
+
+        # 4. Legacy UWP Preview / Beta package
+        uwp_beta_world = (
+            self.roots.local_appdata
+            / "Packages"
+            / "Microsoft.MinecraftWindowsBeta_8wekyb3d8bbwe"
+            / "LocalState"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "beta_uwp_w1"
+        )
+        self._make_file(uwp_beta_world / "level.dat", b"uwp-beta")
+        self._make_file(uwp_beta_world / "levelname.txt", b"Legacy Beta World")
+
+        # 5. Legacy manual duplicate '2Minecraft Bedrock' MUST remain excluded even with heuristics enabled
+        self._make_file(
+            self.roots.roaming_appdata
+            / "2Minecraft Bedrock"
+            / "Users"
+            / "999111"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "old_dup"
+            / "level.dat",
+            b"ignore-me",
+        )
+
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "br_prev.json", steam_roots_override=no_steam))
+        entries = disc.discover_all(enable_heuristics=True)
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in entries}
+
+        def k(p: Path) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        self.assertIn(k(stable_world), by_path)
+        self.assertIn(k(prev_world), by_path)
+        self.assertIn(k(prev_shared), by_path)
+        self.assertIn(k(canary_world), by_path)
+        self.assertIn(k(uwp_beta_world), by_path)
+
+        # No monolithic parent candidates and zero 2Minecraft Bedrock entries
+        self.assertNotIn(k(prev_root), by_path)
+        self.assertNotIn(k(prev_root / "Users"), by_path)
+        self.assertNotIn(k(self.roots.roaming_appdata / "Minecraft Custom Canary"), by_path)
+        self.assertFalse(any("2minecraft bedrock" in p for p in by_path))
+
+        # Distinct groups (Stable vs Preview vs Canary) with UWP Beta joining Preview cleanly
+        groups = {g.display_name: g for g in group_save_entries(entries, enabled=True)}
+        self.assertIn("Minecraft Bedrock", groups)
+        self.assertIn("Minecraft Bedrock Preview", groups)
+        self.assertIn("Minecraft Custom Canary", groups)
+        preview_paths = {os.path.normcase(os.path.normpath(e.source_path)) for e in groups["Minecraft Bedrock Preview"].entries}
+        self.assertEqual(preview_paths, {k(prev_world), k(prev_shared), k(uwp_beta_world)})
+        self.assertNotIn(k(stable_world), preview_paths)
+
+        # World path recognition & restore container guards
+        self.assertTrue(is_minecraft_world_path(str(prev_world)))
+        self.assertTrue(is_minecraft_world_path(str(canary_world)))
+        self.assertTrue(is_minecraft_world_path(str(uwp_beta_world)))
+        self.assertFalse(_is_valid_original_restore_target(str(prev_root))[0])
+        self.assertFalse(_is_valid_original_restore_target(str(prev_root / "Users"))[0])
+        self.assertFalse(_is_valid_original_restore_target(str(prev_world.parent))[0])
+        self.assertTrue(_is_valid_original_restore_target(str(prev_world))[0])
+
+        # Cross-PC XUID remapping, merge isolation & distinct-account conflict guard for Preview
+        with mock.patch.dict(os.environ, {"APPDATA": fake_appdata}):
+            remapped_prev = remap_minecraft_bedrock_path(
+                "%APPDATA%/Minecraft Bedrock Preview/Users/11112222/games/com.mojang/minecraftWorlds/same_world_id"
+            )
+            self.assertIsNotNone(remapped_prev)
+            self.assertEqual(os.path.normcase(os.path.normpath(remapped_prev)), k(prev_world))
+
+            # Cross-edition must be treated as distinct conflict (Stable vs Preview never mix)
+            self.assertTrue(
+                has_distinct_local_account_conflict(
+                    str(stable_world),
+                    "%APPDATA%/Minecraft Bedrock Preview/Users/11112222/games/com.mojang/minecraftWorlds/same_world_id",
+                )
+            )
+            # Same-edition foreign XUID remaps cleanly onto local Preview world (no orphan duplicate!)
+            cfg = BackupConfig(destination_dir=str(self.tmp / "preview_vault"))
+            remote_manifest = {
+                "version": 1,
+                "entries": [
+                    {
+                        "entry_id": "remote_prev_xuid",
+                        "name": "Minecraft Bedrock Preview (Mondo: Mondo Preview)",
+                        "source_type": "Ufficiale",
+                        "root_label": "Mondo Bedrock: Mondo Preview",
+                        "source_path": "%APPDATA%/Minecraft Bedrock Preview/Users/11112222/games/com.mojang/minecraftWorlds/same_world_id",
+                        "zip_rel_path": "archives/prev_w.zip",
+                        "source_mtime_ns": 5000,
+                        "verified_count": 2,
+                    }
+                ],
+            }
+            merged = merge_entries(entries, cfg, current_manifest=remote_manifest)
+            self.assertEqual(len(merged), len(entries))
+            matched_prev = [e for e in merged if os.path.normcase(os.path.normpath(e.source_path)) == k(prev_world)]
+            self.assertEqual(len(matched_prev), 1)
+            self.assertTrue(matched_prev[0].in_current_backup)
+
+            # Backup + Restore SHA-256 roundtrip for Minecraft Bedrock Preview world
+            vault_dir = self.tmp / "preview_roundtrip_vault"
+            engine = BackupEngine(vault_dir, keep_previous_count=1)
+            target_entry = by_path[k(prev_world)]
+            summary = engine.run_backup([target_entry])
+            self.assertEqual(summary.error_count, 0)
+            self.assertEqual(summary.ok_count, 1)
+
+            # Mutate local world and restore from Corrente
+            (prev_world / "level.dat").write_bytes(b"corrupted-local")
+            snaps = list_available_snapshots(vault_dir)
+            self.assertEqual(len(snaps), 1)
+            res = restore_snapshot_entries(snaps[0], snaps[0].entries, create_safety_backup=True)
+            self.assertEqual(len(res), 1)
+            self.assertTrue(res[0].success, res[0].errors)
+            self.assertEqual((prev_world / "level.dat").read_bytes(), b"preview-data-v2")
+
+    def test_generalized_structural_heuristics_launchers_emulators_uwp_and_fp_guards(self) -> None:
+        from game_save_backup.minecraft_utils import is_minecraft_world_path
+
+        no_steam = [self.tmp / "no_steam_gen_heur"]
+
+        # 1. Unlisted third-party Minecraft Java launcher (structural saves/<world>/level.dat detection)
+        mc_launcher_world = (
+            self.roots.roaming_appdata
+            / "PolyMCFork"
+            / "instances"
+            / "TechPack"
+            / ".minecraft"
+            / "saves"
+            / "SkyFactory"
+        )
+        self._make_file(mc_launcher_world / "level.dat", b"nbt")
+        self._make_file(self.roots.roaming_appdata / "PolyMCFork" / "assets" / "big.jar", b"jar-bloat")
+
+        # 2. Unlisted console emulator forks (Switch Yuzu-fork, Ryujinx-fork, 3DS Citra-fork, Wii U, PS3)
+        citron_mk8 = (
+            self.roots.roaming_appdata
+            / "Citron"
+            / "nand"
+            / "user"
+            / "save"
+            / "0000000000000000"
+            / "ABCDEF0123456789"
+            / "0100152000022000"
+        )
+        self._make_file(citron_mk8 / "userdata.dat", b"mk8-citron")
+
+        ryubing_slot = (
+            self.roots.roaming_appdata
+            / "Ryubing"
+            / "bis"
+            / "user"
+            / "save"
+            / "0000000000000002"
+        )
+        self._make_file(ryubing_slot / "save.bin", b"ryubing")
+
+        mandarine_3ds = (
+            self.roots.roaming_appdata
+            / "Mandarine"
+            / "sdmc"
+            / "Nintendo 3DS"
+            / "00000000"
+            / "00000000"
+            / "title"
+            / "00040000"
+            / "00031600"
+        )
+        self._make_file(mandarine_3ds / "data" / "00000001" / "GameData.bin", b"3ds-mandarine")
+
+        future_ps3 = (
+            self.roots.roaming_appdata
+            / "FuturePS3Emu"
+            / "dev_hdd0"
+            / "home"
+            / "00000001"
+            / "savedata"
+            / "BLES01234"
+        )
+        self._make_file(future_ps3 / "PARAM.SFO", b"ps3")
+
+        future_wiiu = (
+            self.roots.roaming_appdata
+            / "FutureWiiUEmu"
+            / "mlc01"
+            / "usr"
+            / "save"
+            / "00050000"
+            / "101c9400"
+            / "user"
+            / "80000001"
+        )
+        self._make_file(future_wiiu / "game_data.sav", b"wiiu")
+
+        # 3. UWP non-WGS LocalState game save vs non-game UWP apps
+        uwp_game_ls = (
+            self.roots.local_appdata
+            / "Packages"
+            / "IndieStudio.StarDrifter_9abc123def"
+            / "LocalState"
+        )
+        self._make_file(uwp_game_ls / "Saved" / "SaveGames" / "Slot1.sav", b"uwp-unreal")
+
+        # UWP false-positive traps
+        self._make_file(
+            self.roots.local_appdata / "Packages" / "Clipchamp.Clipchamp_yxz" / "LocalState" / "settings.json",
+            b"{}",
+        )
+        self._make_file(
+            self.roots.local_appdata / "Packages" / "SomeVendor.UtilityApp_111" / "LocalState" / "nondb.dat",
+            b"app-data",
+        )
+
+        # 4. Depth-4 nested game save under Users/<id>/Saved/SaveGames (must NOT split 'Users' as title)
+        deep_game = self.roots.roaming_appdata / "DeepQuestGame"
+        self._make_file(deep_game / "Users" / "998877" / "Saved" / "SaveGames" / "hero.sav", b"deep")
+
+        # 5. Known-game edition variant auto-promotion + new game-save extension (.plr)
+        fh5_preview = self.roots.local_appdata / "Forza Horizon 5 Preview"
+        self._make_file(fh5_preview / "settings.json", b'{"hdr": true}')
+
+        terraria_beta = self.roots.roaming_appdata / "Terraria Beta"
+        self._make_file(terraria_beta / "Players" / "Hero.plr", b"plr-data")
+
+        # 6. Chromium / Electron desktop app false-positive guard
+        electron_app = self.roots.roaming_appdata / "RandomDesktopApp"
+        self._make_file(electron_app / "Local Storage" / "leveldb" / "0001.ldb", b"ldb")
+        self._make_file(electron_app / "GPUCache" / "data_0", b"gpu")
+        self._make_file(electron_app / "Network" / "Cookies", b"ck")
+        self._make_file(electron_app / "Profile" / "prefs.json", b"{}")
+
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "gen_heur.json", steam_roots_override=no_steam))
+        entries = disc.discover_all(enable_heuristics=True)
+        by_path = {os.path.normcase(os.path.normpath(e.source_path)): e for e in entries}
+
+        def k(p: Path) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        # Unlisted Minecraft Java launcher split per-world, no giant parent container
+        self.assertIn(k(mc_launcher_world), by_path)
+        self.assertNotIn(k(self.roots.roaming_appdata / "PolyMCFork"), by_path)
+        self.assertTrue(is_minecraft_world_path(str(mc_launcher_world)))
+
+        # Unlisted console emulator forks discovered cleanly with zero parent duplicates
+        for emu_p in (citron_mk8, ryubing_slot, mandarine_3ds, future_ps3, future_wiiu):
+            self.assertIn(k(emu_p), by_path)
+        for emu_root_name in ("Citron", "Ryubing", "Mandarine", "FuturePS3Emu", "FutureWiiUEmu"):
+            self.assertNotIn(k(self.roots.roaming_appdata / emu_root_name), by_path)
+        # Known Switch TitleID on unknown fork still resolves to canonical title
+        self.assertEqual(extract_base_game_name(by_path[k(citron_mk8)]), "Mario Kart 8 Deluxe (Switch / Yuzu)")
+        self.assertEqual(extract_base_game_name(by_path[k(mandarine_3ds)]), "Super Mario 3D Land (3DS / Citra)")
+
+        # UWP LocalState game found, non-game UWP apps excluded
+        self.assertIn(k(uwp_game_ls), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "Packages" / "Clipchamp.Clipchamp_yxz" / "LocalState"), by_path)
+        self.assertNotIn(k(self.roots.local_appdata / "Packages" / "SomeVendor.UtilityApp_111" / "LocalState"), by_path)
+
+        # Depth-4 nested Users/<id> kept as single game (not split into 'Users')
+        self.assertIn(k(deep_game), by_path)
+        self.assertNotIn(k(deep_game / "Users"), by_path)
+
+        # Known-game variant promoted cleanly & .plr recognized
+        self.assertIn(k(fh5_preview), by_path)
+        self.assertEqual(by_path[k(fh5_preview)].source_type, SourceType.SYSTEM)
+        self.assertFalse(by_path[k(fh5_preview)].is_candidate)
+        self.assertEqual(extract_base_game_name(by_path[k(fh5_preview)]), "Forza Horizon 5 Preview")
+        self.assertIn(k(terraria_beta), by_path)
+
+        # Chromium/Electron desktop app rejected cleanly
+        self.assertNotIn(k(electron_app), by_path)
+
 
 if __name__ == "__main__":
     unittest.main()

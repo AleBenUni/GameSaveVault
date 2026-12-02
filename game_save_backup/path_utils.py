@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import re
 import socket
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+DISK_SYSTEM_JUNK_NAMES = frozenset(
+    {
+        "$recycle.bin",
+        "system volume information",
+        "found.000",
+        "pagefile.sys",
+        "swapfile.sys",
+        "hiberfil.sys",
+    }
+)
 
 
 _CONTAINER_DIR_NAMES = {
@@ -30,6 +43,105 @@ _STEAM_ACC_MAP_CACHE: Optional[Tuple[Tuple[str, str], float, List[Tuple[Path, st
 _STD_LIB_ROOTS_CACHE: Optional[Tuple[float, List[Path]]] = None
 _DIR_CHILD_MAP_CACHE: Dict[str, Tuple[int, float, Dict[str, str]]] = {}
 _WIN_ROOTS_CACHE: Optional[Tuple[Tuple[str, ...], float, dict[str, Path]]] = None
+
+
+def normalize_manifest_rel_path(raw: str) -> str:
+    """Normalize a manifest/ZIP relative path using forward slashes without leading slashes."""
+    if not raw:
+        return ""
+    s = str(raw).strip()
+    if not s or "\x00" in s:
+        return ""
+    cleaned = s.replace("\\", "/").lstrip("/")
+    if not cleaned or ":" in cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        return ""
+    return norm
+
+
+def normalize_manifest_rel_case_key(rel_norm: str) -> str:
+    """Return case-folded manifest relative path key on Windows (nt) for deduplication."""
+    norm = normalize_manifest_rel_path(rel_norm)
+    return os.path.normcase(norm) if os.name == "nt" else norm
+
+
+def _safe_is_dir(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Optional[Path]) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def is_disk_system_junk(name: str) -> bool:
+    """Return True for OS volume-root junk files/folders that must never be backed up or discovered."""
+    return (name or "").strip().lower() in DISK_SYSTEM_JUNK_NAMES
+
+
+def is_system_drive_root(folder: Path) -> bool:
+    """Return True only when `folder` is the OS system drive root (e.g. C:\\)."""
+    try:
+        resolved = folder.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(folder)))
+    if resolved.parent != resolved:
+        return False
+    if os.name == "nt":
+        sys_drive = (os.environ.get("SystemDrive") or "").strip().rstrip("\\/").upper()
+        if not sys_drive:
+            win_dir = (os.environ.get("WINDIR") or "").strip()
+            if win_dir:
+                sys_drive = Path(win_dir).drive.upper()
+        if not sys_drive:
+            sys_drive = "C:"
+        cand_drive = (resolved.drive or "").strip().rstrip("\\/").upper()
+        return bool(sys_drive and cand_drive == sys_drive)
+    return str(resolved) == "/"
+
+
+_is_system_drive_root = is_system_drive_root
+
+
+def paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
+    """Return True if path_a and path_b are equal or one is an ancestor/descendant of the other."""
+    try:
+        a_norm = os.path.normcase(os.path.normpath(str(path_a))).rstrip("\\/")
+        b_norm = os.path.normcase(os.path.normpath(str(path_b))).rstrip("\\/")
+        if not a_norm or not b_norm:
+            return False
+        if a_norm == b_norm or a_norm.startswith(b_norm + os.sep) or b_norm.startswith(a_norm + os.sep):
+            return True
+        a_real = os.path.normcase(os.path.realpath(str(path_a))).rstrip("\\/")
+        b_real = os.path.normcase(os.path.realpath(str(path_b))).rstrip("\\/")
+        if not a_real or not b_real:
+            return False
+        return a_real == b_real or a_real.startswith(b_real + os.sep) or b_real.startswith(a_real + os.sep)
+    except OSError:
+        return False
+
+
+_paths_overlap = paths_overlap
 
 
 def is_reparse_or_link(entry_or_path: object) -> bool:
@@ -56,12 +168,15 @@ def is_reparse_or_link(entry_or_path: object) -> bool:
 
 
 def make_copytree_ignore(*patterns: str):
-    """Return a shutil.copytree ignore callable that skips matching patterns AND symlinks/NTFS junctions."""
+    """Return a shutil.copytree ignore callable that skips disk junk, safety backups, patterns, AND symlinks/NTFS junctions."""
     import fnmatch
 
     def _ignore(src_dir: str, names: List[str]) -> set[str]:
         ignored: set[str] = set()
         for name in names:
+            if is_disk_system_junk(name) or (name or "").strip().lower() == ".pre_restore_saves":
+                ignored.add(name)
+                continue
             if any(fnmatch.fnmatch(name, pat) for pat in patterns):
                 ignored.add(name)
                 continue
@@ -103,11 +218,8 @@ def get_local_drives() -> List[Path]:
     if not drives:
         for code in range(ord("C"), ord("Z") + 1):
             p = Path(f"{chr(code)}:\\")
-            try:
-                if p.is_dir():
-                    drives.append(p)
-            except OSError:
-                continue
+            if _safe_is_dir(p):
+                drives.append(p)
 
     _LOCAL_DRIVES_CACHE = (now, drives)
     return list(drives)
@@ -128,11 +240,11 @@ def detect_onedrive_root() -> Optional[Path]:
         val = os.environ.get(var, "").strip()
         if val:
             p = Path(val)
-            if p.is_dir():
+            if _safe_is_dir(p):
                 return p
     user_profile = Path(os.environ.get("USERPROFILE", str(Path.home())))
     fallback = user_profile / "OneDrive"
-    if fallback.is_dir():
+    if _safe_is_dir(fallback):
         return fallback
     return None
 
@@ -195,8 +307,8 @@ def resolve_known_documents_dir(user_profile: Optional[Path] = None) -> Path:
         if os.path.normcase(os.path.normpath(str(up))) != os.path.normcase(os.path.normpath(str(real_profile))):
             return fallback
         known_docs = _get_windows_known_folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
-        if known_docs is not None and known_docs.is_dir():
-            return known_docs
+        if _safe_is_dir(known_docs):
+            return known_docs  # type: ignore[return-value]
     except OSError:
         return fallback
     return fallback
@@ -344,6 +456,115 @@ def canonical_portable_key(raw_path: str) -> str:
     return os.path.normcase(os.path.normpath(canonical_portable_path(raw_path)))
 
 
+def is_forbidden_library_or_dest_root(
+    path: Path,
+    extra_forbidden: Sequence[Path] = (),
+    allow_temp: bool = True,
+    allow_secondary_drive_root: bool = True,
+) -> Tuple[bool, str]:
+    """
+    Validate a library root or backup destination folder.
+    Subtree-blocks WINDIR/SystemRoot, exact-root-blocks OS/profile/AppData/Documents/OneDrive roots
+    (unless inside \\Temp\\ when allow_temp=True), blocks system drive root C:\\, optionally blocks
+    secondary drive roots (allow_secondary_drive_root=False), blocks regular files, and blocks
+    overlaps with extra_forbidden.
+    """
+    raw_str = str(path or "").strip()
+    if not raw_str or raw_str in (".", ".."):
+        return True, "Percorso non valido o relativo."
+    norm_p = Path(os.path.normpath(raw_str))
+    if not norm_p.is_absolute():
+        return True, "Il percorso deve essere assoluto."
+    if _safe_is_file(norm_p):
+        return True, "Il percorso selezionato è un file, non una cartella."
+
+    try:
+        resolved = norm_p.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(norm_p)))
+
+    if resolved.parent == resolved:
+        if is_system_drive_root(resolved):
+            return True, "Non puoi usare la radice del disco di sistema."
+        if not allow_secondary_drive_root:
+            return True, "Non puoi usare l'intera radice di un disco come cartella di destinazione."
+
+    norm_raw = os.path.normcase(os.path.normpath(str(norm_p))).rstrip("\\/")
+    norm_res = os.path.normcase(os.path.normpath(str(resolved))).rstrip("\\/")
+
+    sys_drive = (os.environ.get("SystemDrive") or "").strip().rstrip("\\/").upper()
+    if not sys_drive:
+        win_env = (os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "").strip()
+        if win_env:
+            sys_drive = Path(win_env).drive.upper()
+    if not sys_drive:
+        sys_drive = "C:"
+
+    def _norm_forms(cand: object) -> List[str]:
+        s = str(cand or "").strip()
+        if not s:
+            return []
+        out: List[str] = []
+        p_norm = os.path.normcase(os.path.normpath(s)).rstrip("\\/")
+        if p_norm:
+            out.append(p_norm)
+        try:
+            r_norm = os.path.normcase(os.path.normpath(str(Path(s).resolve()))).rstrip("\\/")
+            if r_norm and r_norm not in out:
+                out.append(r_norm)
+        except OSError:
+            pass
+        return out
+
+    # Subtree-blocked: WINDIR / SystemRoot / <SystemDrive>\Windows
+    windir_cands = [
+        os.environ.get("WINDIR", ""),
+        os.environ.get("SystemRoot", ""),
+        f"{sys_drive}\\Windows" if os.name == "nt" else "",
+    ]
+    for wc in windir_cands:
+        for w_norm in _norm_forms(wc):
+            for cand_norm in (norm_raw, norm_res):
+                if cand_norm == w_norm or cand_norm.startswith(w_norm + os.sep):
+                    return True, "Cartella di sistema Windows non consentita."
+
+    roots = get_windows_roots()
+    exact_blocked_cands: List[object] = [
+        f"{sys_drive}\\Users" if os.name == "nt" else "",
+        f"{sys_drive}\\ProgramData" if os.name == "nt" else "",
+        os.environ.get("ProgramData", ""),
+        roots.get("USERPROFILE"),
+        roots["USERPROFILE"].parent if roots.get("USERPROFILE") else None,
+        roots["LOCALAPPDATA"].parent if roots.get("LOCALAPPDATA") else None,
+        roots.get("APPDATA"),
+        roots.get("LOCALAPPDATA"),
+        roots.get("LOCALLOW"),
+        roots.get("DOCUMENTS"),
+        (roots["USERPROFILE"] / "Documents") if roots.get("USERPROFILE") else None,
+        roots.get("SAVED_GAMES"),
+        roots.get("ONEDRIVE"),
+        os.environ.get("OneDrive", ""),
+        os.environ.get("OneDriveConsumer", ""),
+        os.environ.get("OneDriveCommercial", ""),
+        roots.get("PUBLIC"),
+        roots.get("PUBLIC_DOCS"),
+        roots.get("PROGRAMFILES"),
+        roots.get("PROGRAMFILES_X86"),
+    ]
+    exact_blocked_norms: set[str] = set()
+    for c in exact_blocked_cands:
+        for nf in _norm_forms(c):
+            exact_blocked_norms.add(nf)
+    if norm_raw in exact_blocked_norms or norm_res in exact_blocked_norms:
+        return True, "Non puoi usare una cartella radice di sistema o del profilo utente."
+
+    for forb in extra_forbidden:
+        if forb and paths_overlap(resolved, forb):
+            return True, "Il percorso si sovrappone a una cartella riservata o di backup."
+
+    return False, ""
+
+
 def extract_game_dir_relative_tail(
     raw_path: str,
     game_library_roots: Optional[Iterable[str]] = None,
@@ -370,7 +591,12 @@ def extract_game_dir_relative_tail(
             if not lib:
                 continue
             for cand_lib in (str(lib), decode_portable_path(str(lib))):
-                lib_norm = os.path.normpath(cand_lib.replace("/", "\\"))
+                lib_s = cand_lib.strip().replace("/", "\\")
+                if not lib_s:
+                    continue
+                lib_norm = os.path.normpath(lib_s)
+                if is_forbidden_library_or_dest_root(Path(lib_norm), allow_temp=True)[0]:
+                    continue
                 lib_clean = lib_norm.rstrip("\\")
                 if not lib_clean:
                     continue
@@ -385,6 +611,8 @@ def extract_game_dir_relative_tail(
                 rel = norm[len(lib_clean) + 1 :]
                 rel_parts = [p for p in rel.split("\\") if p]
                 if len(rel_parts) >= 2:
+                    if any(is_disk_system_junk(p) or p.lower() == ".pre_restore_saves" for p in rel_parts):
+                        return None
                     return "\\".join(rel_parts)
 
     # Exclude user-profile save locations (AppData, Documents, Saved Games, OneDrive, Steam userdata)
@@ -410,7 +638,10 @@ def extract_game_dir_relative_tail(
     parts = [p for p in norm.split("\\") if p and not p.endswith(":")]
     if len(parts) < 2:
         return None
-    if parts[0].lower() in ("windows", "programdata"):
+    if (
+        parts[0].lower() in ("windows", "programdata")
+        or any(is_disk_system_junk(p) or p.lower() == ".pre_restore_saves" for p in parts)
+    ):
         return None
     if parts[0].lower() == "users":
         # Allow Temp-hosted library fixtures in tests, reject real user profile save trees
@@ -457,10 +688,7 @@ def _find_local_steam_userdata_dirs() -> List[Path]:
         return list(_STEAM_USERDATA_CACHE[2])
 
     roots = get_windows_roots()
-    candidates: List[Path] = [
-        roots["PROGRAMFILES_X86"] / "Steam" / "userdata",
-        roots["PROGRAMFILES"] / "Steam" / "userdata",
-    ]
+    candidates: List[Path] = []
     if os.name == "nt":
         try:
             import winreg
@@ -479,6 +707,12 @@ def _find_local_steam_userdata_dirs() -> List[Path]:
                     continue
         except Exception:
             pass
+    candidates.extend(
+        [
+            roots["PROGRAMFILES_X86"] / "Steam" / "userdata",
+            roots["PROGRAMFILES"] / "Steam" / "userdata",
+        ]
+    )
     for drv in get_local_drives():
         try:
             candidates.append(drv / "Steam" / "userdata")
@@ -488,14 +722,11 @@ def _find_local_steam_userdata_dirs() -> List[Path]:
     found: List[Path] = []
     seen: set[str] = set()
     for c in candidates:
-        try:
-            if c.is_dir():
-                k = os.path.normcase(os.path.normpath(str(c)))
-                if k not in seen:
-                    seen.add(k)
-                    found.append(c)
-        except OSError:
-            continue
+        if _safe_is_dir(c):
+            k = os.path.normcase(os.path.normpath(str(c)))
+            if k not in seen:
+                seen.add(k)
+                found.append(c)
     _STEAM_USERDATA_CACHE = (env_sig, now, found)
     return list(found)
 
@@ -521,18 +752,28 @@ def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
         try:
             with os.scandir(udir) as it:
                 for acc in it:
-                    if is_reparse_or_link(acc):
+                    try:
+                        if is_reparse_or_link(acc):
+                            continue
+                        if acc.is_dir(follow_symlinks=False) and acc.name.isdigit():
+                            appids: set[str] = set()
+                            try:
+                                with os.scandir(acc.path) as app_it:
+                                    for app_entry in app_it:
+                                        try:
+                                            if (
+                                                not is_reparse_or_link(app_entry)
+                                                and app_entry.is_dir(follow_symlinks=False)
+                                                and app_entry.name.isdigit()
+                                            ):
+                                                appids.add(app_entry.name)
+                                        except OSError:
+                                            continue
+                            except OSError:
+                                pass
+                            entries.append((udir, acc.name, appids))
+                    except OSError:
                         continue
-                    if acc.is_dir(follow_symlinks=False) and acc.name.isdigit():
-                        appids: set[str] = set()
-                        try:
-                            with os.scandir(acc.path) as app_it:
-                                for app_entry in app_it:
-                                    if app_entry.is_dir(follow_symlinks=False) and app_entry.name.isdigit():
-                                        appids.add(app_entry.name)
-                        except OSError:
-                            pass
-                        entries.append((udir, acc.name, appids))
         except OSError:
             continue
     # Keep real Steam accounts (!= "0") ahead of anonymous/shared userdata\0 across all directories
@@ -541,7 +782,10 @@ def _get_steam_accounts_index() -> List[Tuple[Path, str, set[str]]]:
     return entries
 
 
-def remap_steam_userdata_path(path_str: str) -> Optional[str]:
+def remap_steam_userdata_path(
+    path_str: str,
+    preserve_explicit_account: bool = False,
+) -> Optional[str]:
     """
     Remap '%STEAM_USERDATA%\\<appid>...' or '<OtherDrive>:\\...\\Steam\\userdata\\<acc>\\<appid>...'
     to the current PC's active Steam userdata folder.
@@ -582,14 +826,24 @@ def remap_steam_userdata_path(path_str: str) -> Optional[str]:
                 target = cand / rest if rest else cand
                 return os.path.normpath(str(target))
 
-    # 1b. If the exact Steam account exists on this PC (even without <appid> yet),
+    # 1b. If the exact non-zero Steam account exists on this PC (even without <appid> yet),
     # always map back to that exact account instead of hijacking a different local Steam account.
-    if acc_id:
+    if acc_id and acc_id != "0":
         for udir, a_name, _ in acc_index:
             if a_name == acc_id:
                 cand = udir / a_name / appid
                 target = cand / rest if rest else cand
                 return os.path.normpath(str(target))
+
+    if preserve_explicit_account and acc_id:
+        target_udir = userdata_dirs[0]
+        for udir, a_name, _ in acc_index:
+            if a_name == acc_id:
+                target_udir = udir
+                break
+        cand = target_udir / acc_id / appid
+        target = cand / rest if rest else cand
+        return os.path.normpath(str(target))
 
     # 2. Prefer any non-zero local Steam account on this PC that already has this <appid> folder
     for udir, a_name, appids in acc_index:
@@ -633,7 +887,7 @@ def _get_standard_drive_library_roots() -> List[Path]:
         try:
             for sub in ("Games", "Giochi", "Game", "XboxGames", "SteamLibrary\\steamapps\\common"):
                 cand_root = drv / sub
-                if cand_root.is_dir():
+                if _safe_is_dir(cand_root):
                     roots.append(cand_root)
             if drv.drive.upper() != "C:":
                 roots.append(drv)
@@ -662,8 +916,13 @@ def _get_cached_dir_children_map(root: Path, rk: str) -> Dict[str, str]:
     try:
         with os.scandir(root) as it:
             for item in it:
-                if item.is_dir(follow_symlinks=False):
-                    children[item.name.lower()] = item.path
+                try:
+                    if is_reparse_or_link(item) or is_disk_system_junk(item.name):
+                        continue
+                    if item.is_dir(follow_symlinks=False):
+                        children[item.name.lower()] = item.path
+                except OSError:
+                    continue
     except OSError:
         return {}
     _DIR_CHILD_MAP_CACHE[rk] = (st_mtime, now, children)
@@ -711,9 +970,43 @@ def remap_game_library_path(
     return None
 
 
+def _kfm_documents_fallback(candidate_path: str, roots: dict[str, Path]) -> Optional[str]:
+    """Bidirectional OneDrive KFM fallback between %DOCUMENTS%, %USERPROFILE%\\Documents, and %ONEDRIVE%\\Documents."""
+    if not candidate_path:
+        return None
+    norm = os.path.normpath(candidate_path)
+    norm_lower = os.path.normcase(norm)
+
+    docs_base = roots.get("DOCUMENTS")
+    up_base = roots.get("USERPROFILE")
+    od_base = roots.get("ONEDRIVE")
+
+    up_docs = (up_base / "Documents") if up_base is not None else None
+    od_docs = (od_base / "Documents") if od_base is not None else None
+
+    bases = [b for b in (docs_base, up_docs, od_docs) if b is not None]
+    for src_base in bases:
+        src_norm = os.path.normpath(str(src_base))
+        src_lower = os.path.normcase(src_norm)
+        if not norm_lower.startswith(src_lower + os.sep):
+            continue
+        rel = norm[len(src_norm) + 1 :]
+        if not rel:
+            continue
+        for alt_base in bases:
+            alt_norm = os.path.normpath(str(alt_base))
+            if os.path.normcase(alt_norm) == src_lower:
+                continue
+            cand = Path(alt_norm) / rel
+            if _safe_exists(cand):
+                return os.path.normpath(str(cand))
+    return None
+
+
 def decode_portable_path(
     stored_path: str,
     game_library_roots: Optional[Iterable[str]] = None,
+    preserve_explicit_account: bool = False,
 ) -> str:
     """
     Resolve %TOKEN% placeholders and automatically remap another PC's user profile,
@@ -725,7 +1018,7 @@ def decode_portable_path(
     roots = get_windows_roots()
 
     if s.upper().startswith("%STEAM_USERDATA%"):
-        remapped_steam = remap_steam_userdata_path(s)
+        remapped_steam = remap_steam_userdata_path(s, preserve_explicit_account=preserve_explicit_account)
         if remapped_steam is not None:
             return remapped_steam
 
@@ -736,47 +1029,59 @@ def decode_portable_path(
         base = roots.get(tok)
         if base is not None:
             resolved = os.path.normpath(str(base / rest)) if rest else os.path.normpath(str(base))
-            try:
-                if not Path(resolved).exists():
-                    remapped_br = remap_minecraft_bedrock_path(resolved, roots)
-                    if remapped_br is not None:
-                        return remapped_br
-                    remapped_steam = remap_steam_userdata_path(resolved)
-                    if remapped_steam is not None:
-                        return remapped_steam
-                    if tok in ("PROGRAMFILES", "PROGRAMFILES_X86"):
-                        remapped_lib = remap_game_library_path(resolved, game_library_roots=game_library_roots)
-                        if remapped_lib is not None:
-                            return remapped_lib
-            except OSError:
-                pass
+            if not _safe_exists(Path(resolved)):
+                if tok in ("DOCUMENTS", "USERPROFILE", "ONEDRIVE"):
+                    kfm_alt = _kfm_documents_fallback(resolved, roots)
+                    if kfm_alt is not None:
+                        return kfm_alt
+                remapped_br = remap_minecraft_bedrock_path(
+                    resolved, roots, preserve_explicit_account=preserve_explicit_account
+                )
+                if remapped_br is not None:
+                    return remapped_br
+                remapped_steam = remap_steam_userdata_path(
+                    resolved, preserve_explicit_account=preserve_explicit_account
+                )
+                if remapped_steam is not None:
+                    return remapped_steam
+                if tok in ("PROGRAMFILES", "PROGRAMFILES_X86"):
+                    remapped_lib = remap_game_library_path(resolved, game_library_roots=game_library_roots)
+                    if remapped_lib is not None:
+                        return remapped_lib
             return resolved
 
     expanded = os.path.normpath(os.path.expandvars(s))
 
-    try:
-        if Path(expanded).exists():
-            return expanded
-    except OSError:
-        pass
+    if _safe_exists(Path(expanded)):
+        return expanded
+
+    kfm_expanded = _kfm_documents_fallback(expanded, roots)
+    if kfm_expanded is not None:
+        return kfm_expanded
 
     remapped_user = remap_foreign_user_path(expanded, roots)
     if remapped_user is not None:
-        try:
-            if Path(remapped_user).exists():
-                return remapped_user
-        except OSError:
-            pass
-        remapped_br = remap_minecraft_bedrock_path(remapped_user, roots)
+        if _safe_exists(Path(remapped_user)):
+            return remapped_user
+        kfm_remapped = _kfm_documents_fallback(remapped_user, roots)
+        if kfm_remapped is not None:
+            return kfm_remapped
+        remapped_br = remap_minecraft_bedrock_path(
+            remapped_user, roots, preserve_explicit_account=preserve_explicit_account
+        )
         if remapped_br is not None:
             return remapped_br
         return remapped_user
 
-    remapped_br = remap_minecraft_bedrock_path(expanded, roots)
+    remapped_br = remap_minecraft_bedrock_path(
+        expanded, roots, preserve_explicit_account=preserve_explicit_account
+    )
     if remapped_br is not None:
         return remapped_br
 
-    remapped_steam = remap_steam_userdata_path(expanded)
+    remapped_steam = remap_steam_userdata_path(
+        expanded, preserve_explicit_account=preserve_explicit_account
+    )
     if remapped_steam is not None:
         return remapped_steam
 
@@ -794,7 +1099,7 @@ def stable_entry_id(source_path: Path | str) -> str:
 
 
 _BEDROCK_XUID_RE = re.compile(
-    r"^(.*?\\(?:2?minecraft bedrock)\\users)\\(\d+)\\(games\\com\.mojang(?:\\.*)?)$",
+    r"^(.*?\\[^\\]+\\users)\\(\d+)\\(games\\com\.mojang(?:\\.*)?)$",
     flags=re.IGNORECASE,
 )
 
@@ -802,6 +1107,7 @@ _BEDROCK_XUID_RE = re.compile(
 def remap_minecraft_bedrock_path(
     path_str: str,
     roots: Optional[dict[str, Path]] = None,
+    preserve_explicit_account: bool = False,
 ) -> Optional[str]:
     """Remap a Bedrock XUID folder to this PC's active numeric XUID when exact XUID is absent."""
     if not path_str:
@@ -815,25 +1121,33 @@ def remap_minecraft_bedrock_path(
     orig_xuid = m.group(2)
     tail = m.group(3)
 
-    # Re-anchor users_dir under this PC's roaming APPDATA if path came from another machine/drive
-    if not users_dir.is_dir():
+    # Re-anchor users_dir under this PC's roaming/local AppData if path came from another machine/drive
+    if not _safe_is_dir(users_dir):
         r = roots or get_windows_roots()
         base_name = users_dir.parent.name
-        cand_users = r["APPDATA"] / base_name / "Users"
-        if cand_users.is_dir():
-            users_dir = cand_users
+        for root_key in ("APPDATA", "LOCALAPPDATA"):
+            base_root = r.get(root_key)
+            if base_root is None:
+                continue
+            cand_users = base_root / base_name / "Users"
+            if _safe_is_dir(cand_users):
+                users_dir = cand_users
+                break
 
-    if not users_dir.is_dir():
+    if not _safe_is_dir(users_dir):
         return None
 
     exact_user_dir = users_dir / orig_xuid
-    if exact_user_dir.is_dir():
+    if _safe_is_dir(exact_user_dir):
         cand = exact_user_dir / tail
         return os.path.normpath(str(cand))
 
+    if preserve_explicit_account and orig_xuid:
+        return os.path.normpath(str(users_dir / orig_xuid / tail))
+
     try:
         numeric_users = sorted(
-            d.name for d in users_dir.iterdir() if d.is_dir() and not d.is_symlink() and d.name.isdigit()
+            d.name for d in users_dir.iterdir() if _safe_is_dir(d) and not is_reparse_or_link(d) and d.name.isdigit()
         )
     except OSError:
         numeric_users = []
@@ -842,7 +1156,7 @@ def remap_minecraft_bedrock_path(
         # Prefer numeric XUID account that already has this exact world/subfolder
         for uid in numeric_users:
             cand = users_dir / uid / tail
-            if cand.exists():
+            if _safe_exists(cand):
                 return os.path.normpath(str(cand))
         return os.path.normpath(str(users_dir / numeric_users[0] / tail))
     return None
@@ -854,7 +1168,7 @@ def extract_bedrock_xuid_agnostic_key(raw_path: str) -> Optional[str]:
         return None
     norm = os.path.normcase(os.path.normpath(raw_path.replace("/", "\\")))
     m = re.search(
-        r"(?:^|\\)((?:2?minecraft bedrock)\\users)\\(\d+)\\(games\\com\.mojang(?:\\.*)?)$",
+        r"(?:^|\\)([^\\]+\\users)\\(\d+)\\(games\\com\.mojang(?:\\.*)?)$",
         norm,
         flags=re.IGNORECASE,
     )

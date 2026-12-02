@@ -4,10 +4,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-import posixpath
 from typing import Dict, List, Optional
 
-from .path_utils import decode_portable_path, encode_portable_path, get_machine_id
+from .path_utils import (
+    decode_portable_path,
+    encode_portable_path,
+    get_machine_id,
+    normalize_manifest_rel_path,
+)
+
+
+def _tr_label(key: str, default: str) -> str:
+    """Lazy i18n lookup with safe fallback when i18n module is unavailable."""
+    try:
+        from .i18n import tr
+
+        val = tr(key)
+        if val and val != key:
+            return val
+    except Exception:
+        pass
+    return default
 
 
 class SourceType(str, Enum):
@@ -20,9 +37,8 @@ class SourceType(str, Enum):
 
     def display_label(self) -> str:
         """Human-friendly UI label (decoupled from serialized manifest/config value for backward compatibility)."""
-        if self is SourceType.EMULATOR:
-            return "Standalone / SteamEmu"
-        return self.value
+        default = "Standalone / SteamEmu" if self is SourceType.EMULATOR else self.value
+        return _tr_label(f"enum.source_type.{self.name.lower()}", default)
 
     @classmethod
     def from_any(cls, raw: object, default: "SourceType" = None) -> "SourceType":  # type: ignore[assignment]
@@ -44,10 +60,36 @@ class SourceType(str, Enum):
             pass
         low = txt.lower()
         for member in cls:
-            if member.display_label().lower() == low or member.value.lower() == low:
+            if (
+                member.name.lower() == low
+                or member.display_label().lower() == low
+                or member.value.lower() == low
+            ):
                 return member
-        if low in ("standalone / drm-free", "standalone / drm-free / steamemu", "emulatori"):
-            return cls.EMULATOR
+        aliases = {
+            "official": cls.OFFICIAL,
+            "ufficiale": cls.OFFICIAL,
+            "ufficiali": cls.OFFICIAL,
+            "emulator": cls.EMULATOR,
+            "emulatore": cls.EMULATOR,
+            "emulatori": cls.EMULATOR,
+            "standalone / steamemu": cls.EMULATOR,
+            "standalone / drm-free": cls.EMULATOR,
+            "standalone / drm-free / steamemu": cls.EMULATOR,
+            "game_dir": cls.GAME_DIR,
+            "game folder": cls.GAME_DIR,
+            "cartella gioco": cls.GAME_DIR,
+            "system": cls.SYSTEM,
+            "sistema": cls.SYSTEM,
+            "candidate": cls.CANDIDATE,
+            "candidato": cls.CANDIDATE,
+            "candidati": cls.CANDIDATE,
+            "custom": cls.CUSTOM,
+            "personalizzato": cls.CUSTOM,
+            "personalizzati": cls.CUSTOM,
+        }
+        if low in aliases:
+            return aliases[low]
         return fallback
 
 
@@ -66,6 +108,9 @@ class EntryStatus(str, Enum):
     WARNING = "Avviso"
     ERROR = "Errore"
 
+    def display_label(self) -> str:
+        return _tr_label(f"enum.entry_status.{self.name.lower()}", self.value)
+
 
 class SyncState(str, Enum):
     UNKNOWN = "Non verificato"
@@ -75,6 +120,9 @@ class SyncState(str, Enum):
     LOCAL_ONLY = "Solo su questo PC (Nuovo ⬆)"
     BACKUP_ONLY = "Solo nel backup (Da altro PC)"
     CONFLICT = "Conflitto Multi-PC (Modificato su entrambi ⚠)"
+
+    def display_label(self) -> str:
+        return _tr_label(f"enum.sync_state.{self.name.lower()}", self.value)
 
 
 @dataclass
@@ -180,6 +228,8 @@ class BackupConfig:
     entries: Dict[str, dict] = field(default_factory=dict)
     machine_overrides: Dict[str, dict] = field(default_factory=dict)
     sync_baselines: Dict[str, dict] = field(default_factory=dict)
+    sync_baselines_by_dest: Dict[str, Dict[str, dict]] = field(default_factory=dict)
+    language: str = "auto"
 
 
 @dataclass
@@ -210,13 +260,7 @@ class VerifiedFileRecord:
             except (TypeError, ValueError):
                 return 0
 
-        raw_rel = str(data.get("rel_path") or "").replace("\\", "/")
-        if raw_rel:
-            norm_rel = posixpath.normpath(raw_rel)
-            if norm_rel == ".":
-                norm_rel = ""
-        else:
-            norm_rel = ""
+        norm_rel = normalize_manifest_rel_path(str(data.get("rel_path") or ""))
 
         return cls(
             rel_path=norm_rel,
@@ -295,3 +339,4 @@ class BackupRunReport:
     duration_seconds: float = 0.0
     results: List[GameBackupResult] = field(default_factory=list)
     global_errors: List[str] = field(default_factory=list)
+    committed_manifest: Optional[dict] = None

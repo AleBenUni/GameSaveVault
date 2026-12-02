@@ -17,6 +17,7 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 from .models import SourceType
+from .path_utils import _safe_is_dir, _safe_is_file
 from .steam_resolver import SteamResolver
 
 ICON_SIZE = (68, 40)  # Larger, crisp 17:10 capsule aspect ratio
@@ -67,6 +68,8 @@ _WIKIPEDIA_TITLES: Dict[str, str] = {
     "supermario3dland": "Super_Mario_3D_Land",
     "pcbuildingsimulator2": "PC_Building_Simulator_2",
     "minecraftbedrock": "Minecraft",
+    "minecraftbedrockpreview": "Minecraft",
+    "minecrafteducation": "Minecraft",
     "minecraftjava": "Minecraft",
 }
 
@@ -527,7 +530,7 @@ class IconManager:
         candidates.append(self.cache_dir / f"title_{norm_title}.png")
 
         for cached_png in candidates:
-            if cached_png.is_file():
+            if _safe_is_file(cached_png):
                 try:
                     with Image.open(cached_png) as raw_img:
                         thumb = _make_opaque_rounded_thumbnail(raw_img, ICON_SIZE, bg_rgb=bg_rgb, border_rgb=border_rgb)
@@ -604,7 +607,7 @@ class IconManager:
         target_png = self.cache_dir / (f"steam_{appid}.png" if (appid and appid.isdigit()) else f"title_{norm_title}.png")
 
         # Re-fetch if missing OR if cached icon is from the older smaller (42, 32) size
-        if target_png.is_file():
+        if _safe_is_file(target_png):
             try:
                 with Image.open(target_png) as existing:
                     if existing.size == ICON_SIZE:
@@ -673,6 +676,8 @@ class IconManager:
 
         # Next: Try Wikipedia REST media-list API for non-Steam / console titles (Fortnite, Mario Kart 8, Super Mario 3D Land, PCBS2)
         wiki_page = _WIKIPEDIA_TITLES.get(norm_title)
+        if not wiki_page and norm_title.startswith("minecraft") and not appid:
+            wiki_page = "Minecraft"
         if not wiki_page and clean_title and not appid:
             wiki_page = clean_title.replace(" ", "_")
         if wiki_page:
@@ -721,7 +726,7 @@ class IconManager:
     def _find_local_steam_art(self, appid: str) -> Optional[Path]:
         for steam_root in self.steam_resolver.steam_roots:
             libcache = steam_root / "appcache" / "librarycache"
-            if not libcache.is_dir():
+            if not _safe_is_dir(libcache):
                 continue
             candidates = (
                 libcache / f"{appid}_header.jpg",
@@ -732,11 +737,8 @@ class IconManager:
                 libcache / appid / "library_600x900.jpg",
             )
             for c in candidates:
-                try:
-                    if c.is_file():
-                        return c
-                except OSError:
-                    continue
+                if _safe_is_file(c):
+                    return c
         return None
 
     def _find_local_game_dir_art(self, display_name: str, norm_title: str) -> Optional[Path]:
@@ -751,18 +753,6 @@ class IconManager:
                 seen_roots.add(rk)
                 roots_to_check.append(r_item)
 
-        def _safe_is_dir(p: Path) -> bool:
-            try:
-                return p.is_dir()
-            except OSError:
-                return False
-
-        def _safe_is_file(p: Path) -> bool:
-            try:
-                return p.is_file()
-            except OSError:
-                return False
-
         # Direct known high-res splash paths for common games
         for r_str in roots_to_check:
             r = Path(r_str)
@@ -776,11 +766,20 @@ class IconManager:
                     if _safe_is_file(p):
                         return p
             if "minecraft" in norm_title:
-                for p in (
+                mc_candidates = (
+                    (
+                        r / "Minecraft Preview for Windows" / "Content" / "MCSplashScreen.png",
+                        r / "Minecraft Preview for Windows" / "Content" / "LargeLogo.png",
+                        r / "XboxGames" / "Minecraft Preview for Windows" / "Content" / "MCSplashScreen.png",
+                    )
+                    if "preview" in norm_title
+                    else ()
+                ) + (
                     r / "Minecraft for Windows" / "Content" / "MCSplashScreen.png",
                     r / "Minecraft for Windows" / "Content" / "LargeLogo.png",
                     r / "XboxGames" / "Minecraft for Windows" / "Content" / "MCSplashScreen.png",
-                ):
+                )
+                for p in mc_candidates:
                     if _safe_is_file(p):
                         return p
             if "forzahorizon6" in norm_title:

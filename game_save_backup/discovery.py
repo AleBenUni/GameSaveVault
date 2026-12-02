@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .grouping import (
     APPID_TO_CANONICAL_NAME,
     KNOWN_GAME_CATALOG,
+    humanize_folder_name,
+    is_recognized_game_variant,
     is_recognized_known_game,
     normalize_alnum_key,
     resolve_canonical_game_info,
@@ -23,8 +27,13 @@ from .minecraft_utils import (
 )
 from .models import EntryStatus, SaveEntry, SourceType
 from .path_utils import (
+    _safe_is_dir,
+    _safe_is_file,
+    detect_onedrive_root,
     get_local_drives,
+    is_forbidden_library_or_dest_root,
     is_reparse_or_link,
+    paths_overlap,
     resolve_known_documents_dir,
     stable_entry_id,
 )
@@ -44,6 +53,8 @@ class SystemRoots:
     public_documents: Path
     program_files_x86: Path
     program_files: Path
+    program_data: Optional[Path] = None
+    use_system_registry: bool = False
 
     @classmethod
     def from_environment(cls) -> "SystemRoots":
@@ -54,6 +65,7 @@ class SystemRoots:
         public = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
         pf86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
         pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
         documents = resolve_known_documents_dir(user_profile)
 
         return cls(
@@ -66,6 +78,8 @@ class SystemRoots:
             public_documents=public / "Documents",
             program_files_x86=pf86,
             program_files=pf,
+            program_data=prog_data,
+            use_system_registry=True,
         )
 
     def document_roots(self) -> List[Path]:
@@ -75,7 +89,11 @@ class SystemRoots:
         try:
             real_primary = os.path.normcase(os.path.realpath(str(self.documents)))
             real_fallback = os.path.normcase(os.path.realpath(str(fallback_docs)))
-            if real_fallback != real_primary and _safe_is_dir(fallback_docs):
+            if (
+                real_fallback != real_primary
+                and _safe_is_dir(fallback_docs)
+                and not is_reparse_or_link(fallback_docs)
+            ):
                 roots.append(fallback_docs)
         except OSError:
             pass
@@ -86,7 +104,6 @@ class SystemRoots:
 SEED_FOLDERS: Dict[str, List[str]] = {
     "Documents": [
         "Assetto Corsa",
-        "CD Projekt Red",
         "MOD",
         "Teardown",
         "TheLongDrive",
@@ -99,7 +116,6 @@ SEED_FOLDERS: Dict[str, List[str]] = {
         "CarDealerSimulator",
         "CD Projekt Red",
         "Colossal Order",
-        "Daedalic Entertainment GmbH",
         "F1Manager24",
         "FortniteGame",
         "ForzaHorizon5",
@@ -119,17 +135,14 @@ SEED_FOLDERS: Dict[str, List[str]] = {
         "ride5",
         "ride6",
         "Teardown",
-        "TT Isle of Man Ride on the Edge 3",
     ],
     "LocalLow": [
         "Abyte Entertainment",
         "Animal Shelter Team",
-        "Bennett Foddy",
         "Colossal Order",
         "Daedalic Entertainment GmbH",
         "Dream Parable",
         "Dry Cactus",
-        "Epic Games Publishing",
         "Flashbulb",
         "Genesz",
         "mkarpenko",
@@ -137,10 +150,7 @@ SEED_FOLDERS: Dict[str, List[str]] = {
         "Playsport Games",
         "Red Dot Games",
         "Redbeet Interactive",
-        "Squad",
         "Studio14b",
-        "TDR",
-        "The Irregular Corp",
     ],
     "Roaming": [
         "RiMS Racing",
@@ -176,6 +186,7 @@ STUDIO_CONTAINER_FOLDERS: Set[str] = {
     "mkarpenko",
     "studio14b",
     "marmalade game studio",
+    "mojang studios",
 }
 
 #Subfolders inside studio/LocalLow directories that are NOT game titles
@@ -200,6 +211,9 @@ NON_GAME_STUDIO_SUBFOLDERS: Set[str] = {
     "benchmarkresults",
     "backups",
     ".sentry-native",
+    "flighting",
+    "premium_cache",
+    "treatments",
 }
 
 # Non-game subtrees skipped during heuristic traversal so cache/crash dirs don't consume scan budget or trigger hits
@@ -208,7 +222,10 @@ NON_GAME_SUBTREE_DIRS: Set[str] = {
     "caches",
     "shadercache",
     "shader cache",
+    "shader_cache",
     "d3dscache",
+    "dx12cache",
+    "pipelinecache",
     "gpucache",
     "grshadercache",
     "code cache",
@@ -220,6 +237,11 @@ NON_GAME_SUBTREE_DIRS: Set[str] = {
     "crashdumps",
     "crashreports",
     "crashreportclient",
+    "crashpad",
+    "minidumps",
+    "dumps",
+    "diagnostics",
+    "diagoutputdir",
     ".sentry-native",
     "temp",
     "tmp",
@@ -235,6 +257,14 @@ NON_GAME_SUBTREE_DIRS: Set[str] = {
     "node_modules",
     "dlss",
     "benchmarkresults",
+    "flighting",
+    "premium_cache",
+    "treatments",
+    "blob_storage",
+    "service worker",
+    "indexeddb",
+    "local storage",
+    "session storage",
 }
 
 # Known non-game folders ignored by the heuristic scanner
@@ -453,20 +483,69 @@ IGNORED_VENDOR_NAMES: Set[str] = {
     "vscode-beggar",
     "cloud-code",
     "unmined",
-    "dolphin emulator",
     "rstudio",
     "godot",
     "renpy",
     "ryujinx",
     "citra-emu",
-    "azahar",
     "prismlauncher",
     "modrinthapp",
+    "heroic",
+    "legendary",
+    "gog galaxy",
+    "multimc",
+    "atlauncher",
+    "gdlauncher",
+    "gdlauncher_next",
+    "gdlauncher_carbon",
+    ".lunarclient",
+    "lunarclient",
+}
+
+# Roots handled by dedicated scanners (skipped in top-level heuristic candidate scanning)
+DEDICATED_SCANNER_ROOTS: Set[str] = {
+    "my games",
+    "steam",
+    "minecraft bedrock",
+    "minecraft bedrock preview",
+    "rockstar games",
+    "yuzu",
+    "sudachi",
+    "suyu",
+    "eden",
+    "citra",
+    "citra-emu",
+    "azahar",
+    "lime3ds",
+    "ryujinx",
+    "dolphin emulator",
+    "pcsx2",
+    "rpcs3",
+    "ppsspp",
+    "cemu",
+    "retroarch",
+    "multimc",
+    "atlauncher",
+    "gdlauncher",
+    "gdlauncher_next",
+    "gdlauncher_carbon",
+    ".lunarclient",
+    "mojang",
+    "dungeons",
+    "legends",
+}
+
+# Obsolete manual Bedrock duplicate containers explicitly excluded from active discovery
+# (historical manifests continue to expand read-only via minecraft_utils.py)
+_IGNORED_BEDROCK_CONTAINERS: Set[str] = {
+    "2minecraft bedrock",
 }
 
 # Known Windows Store / System packages that are NOT games
 IGNORED_UWP_PREFIXES: Tuple[str, ...] = (
     "microsoft.windows",
+    "microsoftwindows.",
+    "microsoft.aad",
     "microsoft.ui.",
     "microsoft.vclibs",
     "microsoft.net",
@@ -475,6 +554,7 @@ IGNORED_UWP_PREFIXES: Tuple[str, ...] = (
     "microsoft.vp9",
     "microsoft.av1",
     "microsoft.desktopappinstaller",
+    "microsoft.store",
     "microsoft.storepurchaseapp",
     "microsoft.windowscalculator",
     "microsoft.windowsnotepad",
@@ -483,6 +563,7 @@ IGNORED_UWP_PREFIXES: Tuple[str, ...] = (
     "microsoft.windowsterminal",
     "microsoft.yourphone",
     "microsoft.xboxgamingoverlay",
+    "microsoft.xboxgameoverlay",
     "microsoft.gamingapp",
     "microsoft.gamingservices",
     "microsoft.xboxidentityprovider",
@@ -492,9 +573,43 @@ IGNORED_UWP_PREFIXES: Tuple[str, ...] = (
     "microsoft.todos",
     "microsoft.outlookforwindows",
     "microsoft.office",
+    "microsoft.gethelp",
+    "microsoft.getstarted",
+    "microsoft.people",
+    "microsoft.photos",
+    "microsoft.sec",
+    "microsoft.winget",
+    "microsoft.powerautomate",
+    "microsoft.rawimage",
+    "microsoft.mpeg2",
+    "microsoft.webmedia",
+    "microsoft.services",
+    "microsoft.copilot",
+    "microsoft.teams",
+    "microsoft.6365217ce6eb4",
     "windows.",
     "nvidiacorp.",
     "appup.",
+    "clipchamp.",
+    "activesync",
+    "b9eced6f.",
+    "5319275a.",
+    "realtek",
+    "dolby",
+    "intel",
+    "amd",
+    "synaptics",
+    "elan",
+    "appleinc.",
+    "spotifyab.",
+    "whatsapp",
+    "telegram",
+    "discord",
+    "hp.",
+    "dell.",
+    "lenovo.",
+    "asus.",
+    "acer.",
 )
 
 # Heuristic markers indicating a folder likely holds game saves
@@ -570,6 +685,64 @@ SAVE_FILE_EXTENSIONS: Set[str] = {
     ".rgd",
     ".profile",
     ".binary",
+    ".plr",
+    ".wld",
+    ".ck3",
+    ".eu4",
+    ".hoi4",
+    ".v3",
+    ".sii",
+    ".fch",
+    ".fwl",
+    ".celeste",
+    ".dsv",
+    ".gci",
+    ".ps2",
+    ".mcd",
+}
+
+_CHROMIUM_DIR_MARKERS: Set[str] = {
+    "local storage",
+    "session storage",
+    "indexeddb",
+    "blob_storage",
+    "service worker",
+    "gpucache",
+    "code cache",
+    "dawncache",
+}
+
+_CHROMIUM_FILE_MARKERS: Set[str] = {
+    "cookies",
+    "cookies-journal",
+    "network persistent state",
+    "transportsecurity",
+    "local state",
+}
+
+_WEAK_PROFILE_DIR_NAMES: Set[str] = {
+    "profile",
+    "profiles",
+    "userprofiles",
+    "localprofile",
+}
+
+_UWP_STRICT_SAVE_DIRS: Set[str] = {
+    "save",
+    "saves",
+    "savegame",
+    "savegames",
+    "save_games",
+    "savedata",
+    "save_data",
+    "autosave",
+    "autosaves",
+    "quicksave",
+    "quicksaves",
+    "manualsave",
+    "manualsaves",
+    "savefiles",
+    "connectedstorage",
 }
 
 _DATA_FILE_EXTENSIONS: Set[str] = {
@@ -649,30 +822,388 @@ def normalize_path_key(path: Path | str) -> str:
     return os.path.normcase(os.path.normpath(str(path)))
 
 
-def _safe_is_dir(path: Path) -> bool:
+def _entry_is_dir(entry: os.DirEntry) -> bool:
     try:
-        return path.is_dir()
+        return entry.is_dir(follow_symlinks=False)
     except OSError:
         return False
 
 
-def _safe_is_file(path: Path) -> bool:
+def _entry_is_file(entry: os.DirEntry) -> bool:
     try:
-        return path.is_file()
+        return entry.is_file(follow_symlinks=False)
     except OSError:
         return False
 
 
-def suggest_default_game_roots(steam_resolver: Optional[SteamResolver] = None) -> List[str]:
-    """Return existing common game installation root directories on mounted local drives."""
-    candidates: List[Path] = []
-    for drive in get_local_drives():
-        drive_letter = drive.drive[:1].upper()
-        if not _safe_is_dir(drive):
+def _is_safe_real_dir(path: Path, anchor: Optional[Path] = None) -> bool:
+    """Return True if path is a real directory and no segment from anchor to path is a link/junction."""
+    if not _safe_is_dir(path) or is_reparse_or_link(path):
+        return False
+    if anchor is None:
+        return True
+    try:
+        norm_path = Path(os.path.normpath(str(path)))
+        norm_anchor = Path(os.path.normpath(str(anchor)))
+        rel = norm_path.relative_to(norm_anchor)
+    except ValueError:
+        return True
+    cur = norm_anchor
+    if is_reparse_or_link(cur):
+        return False
+    for part in rel.parts:
+        cur = cur / part
+        if is_reparse_or_link(cur):
+            return False
+    return True
+
+
+def _resolve_console_title_name(
+    raw_keys: Sequence[str],
+    fallback_name: str,
+) -> Tuple[str, Optional[str]]:
+    """Resolve a console TitleID/Serial against known & runtime catalogs, keeping fallback_name if unrecognized."""
+    for raw_key in raw_keys:
+        key = str(raw_key or "").strip()
+        if not key:
             continue
-        for sub in ("Games", "Giochi", "Game", "XboxGames", "Repacks"):
+        if is_recognized_known_game(key):
+            pretty, appid = resolve_canonical_game_info(key)
+            if pretty:
+                return pretty, appid
+    return fallback_name, None
+
+
+def _clean_launcher_title(raw: object) -> str:
+    txt = str(raw or "").replace("\u00a0", " ")
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def _collect_epic_manifests(program_data: Optional[Path]) -> List[Tuple[str, Path]]:
+    """Collect (DisplayName, InstallLocation) pairs from Epic Games Launcher .item manifests."""
+    if program_data is None:
+        return []
+    manifests_dir = program_data / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
+    if not _is_safe_real_dir(manifests_dir, program_data):
+        return []
+
+    results: List[Tuple[str, Path]] = []
+    seen: Set[str] = set()
+    try:
+        entries = sorted(os.scandir(manifests_dir), key=lambda x: x.name.lower())
+    except OSError:
+        return []
+
+    for item in entries:
+        if not _entry_is_file(item) or is_reparse_or_link(item):
+            continue
+        if not item.name.lower().endswith(".item"):
+            continue
+        try:
+            data = json.loads(Path(item.path).read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if bool(data.get("bIsIncompleteInstall", False)):
+            continue
+        if data.get("bIsApplication") is False:
+            continue
+
+        cats = data.get("AppCategories")
+        if isinstance(cats, list):
+            cats_low = {str(c).strip().lower() for c in cats if str(c).strip()}
+            if cats_low & {"engines", "plugins", "addons", "dlc"} and "games" not in cats_low:
+                continue
+
+        main_app = str(data.get("MainGameAppName") or "").strip()
+        app_name = str(data.get("AppName") or "").strip()
+        if main_app and app_name and main_app != app_name:
+            continue
+
+        display_name = _clean_launcher_title(data.get("DisplayName"))
+        install_raw = str(data.get("InstallLocation") or "").strip()
+        if not display_name or not install_raw:
+            continue
+        install_dir = Path(install_raw)
+        if not _safe_is_dir(install_dir) or is_reparse_or_link(install_dir):
+            continue
+        key = normalize_path_key(install_dir)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append((display_name, install_dir))
+
+    return results
+
+
+def _collect_gog_installs(roots: SystemRoots) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect GOG Galaxy library roots and (title, install_dir) pairs from config/DB/registry/files."""
+    candidate_roots: List[Tuple[Path, Optional[Path]]] = []
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_game(raw_title: object, p: Path) -> None:
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        key = normalize_path_key(p)
+        if key in seen_games:
+            return
+        seen_games.add(key)
+        games.append((title, p))
+
+    if roots.program_data is not None:
+        galaxy_dir = roots.program_data / "GOG.com" / "Galaxy"
+        if _is_safe_real_dir(galaxy_dir, roots.program_data):
+            cfg_path = galaxy_dir / "config.json"
+            if _safe_is_file(cfg_path) and not is_reparse_or_link(cfg_path):
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                    if isinstance(cfg, dict):
+                        lp = cfg.get("libraryPath")
+                        if isinstance(lp, str) and lp.strip():
+                            candidate_roots.append((Path(lp.strip()), None))
+                        ips = cfg.get("installationPaths")
+                        if isinstance(ips, list):
+                            for item in ips:
+                                if isinstance(item, str) and item.strip():
+                                    candidate_roots.append((Path(item.strip()), None))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+
+            db_path = galaxy_dir / "storage" / "galaxy-2.0.db"
+            if (
+                _is_safe_real_dir(db_path.parent, galaxy_dir)
+                and _safe_is_file(db_path)
+                and not is_reparse_or_link(db_path)
+            ):
+                conn: Optional[sqlite3.Connection] = None
+                try:
+                    db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+                    conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+                    cur = conn.cursor()
+                    ibp_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(InstalledBaseProducts)").fetchall()}
+                    if {"productId", "installationPath"}.issubset(ibp_cols):
+                        ld_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(LimitedDetails)").fetchall()}
+                        titles_by_pid: Dict[str, str] = {}
+                        if {"productId", "title"}.issubset(ld_cols):
+                            for pid, tval in cur.execute("SELECT productId, title FROM LimitedDetails").fetchall():
+                                if pid is not None and tval:
+                                    titles_by_pid[str(pid)] = str(tval)
+                        for pid, ipath in cur.execute(
+                            "SELECT productId, installationPath FROM InstalledBaseProducts"
+                        ).fetchall():
+                            if ipath:
+                                p_dir = Path(str(ipath).strip())
+                                t_str = titles_by_pid.get(str(pid), "") if pid is not None else ""
+                                _add_game(t_str or p_dir.name, p_dir)
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:
+                            pass
+
+    if roots.use_system_registry and os.name == "nt":
+        try:
+            import winreg
+
+            for reg_sub in (r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_sub) as parent_k:
+                        idx = 0
+                        while True:
+                            try:
+                                sub_name = winreg.EnumKey(parent_k, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(parent_k, sub_name) as game_k:
+                                    g_path = ""
+                                    for val_k in ("path", "PATH"):
+                                        try:
+                                            v, _ = winreg.QueryValueEx(game_k, val_k)
+                                            if v:
+                                                g_path = str(v).strip()
+                                                break
+                                        except OSError:
+                                            continue
+                                    if not g_path:
+                                        continue
+                                    g_name = ""
+                                    for name_k in ("gameName", "GAMENAME", "GameName"):
+                                        try:
+                                            v, _ = winreg.QueryValueEx(game_k, name_k)
+                                            if v:
+                                                g_name = str(v).strip()
+                                                break
+                                        except OSError:
+                                            continue
+                                    _add_game(g_name or Path(g_path).name, Path(g_path))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+
+            for paths_sub in (
+                r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths",
+                r"SOFTWARE\GOG.com\GalaxyClient\paths",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, paths_sub) as pk:
+                        lp_val, _ = winreg.QueryValueEx(pk, "libraryPath")
+                        if lp_val:
+                            candidate_roots.append((Path(str(lp_val).strip()), None))
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    for drv in get_local_drives():
+        candidate_roots.append((drv / "GOG Games", drv))
+        candidate_roots.append((drv / "GOG Galaxy" / "Games", drv))
+    candidate_roots.append((roots.program_files_x86 / "GOG Galaxy" / "Games", roots.program_files_x86))
+    candidate_roots.append((roots.program_files / "GOG Galaxy" / "Games", roots.program_files))
+
+    existing_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    for r, anchor in candidate_roots:
+        if not _is_safe_real_dir(r, anchor):
+            continue
+        rk = normalize_path_key(r)
+        if rk in seen_roots:
+            continue
+        seen_roots.add(rk)
+        existing_roots.append(r)
+
+    for lib_root in existing_roots:
+        try:
+            with os.scandir(lib_root) as it:
+                for sub_de in it:
+                    if not _entry_is_dir(sub_de) or is_reparse_or_link(sub_de):
+                        continue
+                    sub_dir = Path(sub_de.path)
+                    try:
+                        with os.scandir(sub_dir) as sub_it:
+                            for f_de in sub_it:
+                                if (
+                                    _entry_is_file(f_de)
+                                    and not is_reparse_or_link(f_de)
+                                    and f_de.name.lower().startswith("goggame-")
+                                    and f_de.name.lower().endswith(".info")
+                                ):
+                                    try:
+                                        info = json.loads(Path(f_de.path).read_text(encoding="utf-8-sig"))
+                                        if isinstance(info, dict) and info.get("name"):
+                                            _add_game(info["name"], sub_dir)
+                                            break
+                                    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                                        continue
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+    return existing_roots, games
+
+
+def _collect_heroic_installs(roaming_appdata: Path) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect Heroic Games Launcher library roots and (title, install_dir) pairs."""
+    heroic_dir = roaming_appdata / "heroic"
+    if not _is_safe_real_dir(heroic_dir, roaming_appdata):
+        return [], []
+
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(raw: object) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        p = Path(raw.strip())
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, raw_path: object) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        p = Path(raw_path.strip())
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+
+    cfg_path = heroic_dir / "config.json"
+    if _safe_is_file(cfg_path) and not is_reparse_or_link(cfg_path):
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                ds = cfg.get("defaultSettings")
+                if isinstance(ds, dict):
+                    _add_lib(ds.get("defaultInstallPath"))
+                _add_lib(cfg.get("defaultInstallPath"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            pass
+
+    store_files = (
+        heroic_dir / "legendaryConfig" / "legendary" / "installed.json",
+        heroic_dir / "gog_store" / "installed.json",
+        heroic_dir / "nile_config" / "nile" / "installed.json",
+    )
+    for sf in store_files:
+        if not _is_safe_real_dir(sf.parent, heroic_dir) or not _safe_is_file(sf) or is_reparse_or_link(sf):
+            continue
+        try:
+            data = json.loads(sf.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+
+        items: List[dict] = []
+        if isinstance(data, list):
+            items = [x for x in data if isinstance(x, dict)]
+        elif isinstance(data, dict):
+            if isinstance(data.get("installed"), list):
+                items = [x for x in data["installed"] if isinstance(x, dict)]
+            else:
+                items = [v for v in data.values() if isinstance(v, dict)]
+
+        for item in items:
+            if bool(item.get("is_dlc", False)):
+                continue
+            install_raw = item.get("install_path") or item.get("installPath") or item.get("path")
+            title_raw = item.get("title") or item.get("app_title") or item.get("name")
+            _add_game(title_raw, install_raw)
+
+    return lib_roots, games
+
+
+def suggest_default_game_roots(
+    steam_resolver: Optional[SteamResolver] = None,
+    roots: Optional[SystemRoots] = None,
+) -> List[str]:
+    """Return existing common game installation root directories on mounted local drives."""
+    roots = roots or SystemRoots.from_environment()
+    candidates: List[Path] = []
+    local_drives = get_local_drives()
+    for drive in local_drives:
+        drive_letter = drive.drive[:1].upper()
+        if not _safe_is_dir(drive) or is_reparse_or_link(drive):
+            continue
+        for sub in ("Games", "Giochi", "Game", "XboxGames", "Repacks", "Epic Games"):
             p = drive / sub
-            if _safe_is_dir(p):
+            if _safe_is_dir(p) and not is_reparse_or_link(p):
                 candidates.append(p)
 
         # On secondary drives (D:..Z:), check if games are stored directly in the drive root (e.g. G:\ and I:\)
@@ -682,7 +1213,7 @@ def suggest_default_game_roots(steam_resolver: Optional[SteamResolver] = None) -
                 known_hits = 0
                 with os.scandir(drive) as it:
                     for item in it:
-                        if not item.is_dir(follow_symlinks=False):
+                        if not _entry_is_dir(item) or is_reparse_or_link(item):
                             continue
                         if normalize_alnum_key(item.name) in KNOWN_GAME_CATALOG:
                             known_hits += 1
@@ -695,12 +1226,36 @@ def suggest_default_game_roots(steam_resolver: Optional[SteamResolver] = None) -
 
     if steam_resolver is not None:
         for common in steam_resolver.steam_common_dirs:
-            if _safe_is_dir(common):
-                candidates.append(common)
+            candidates.append(common)
+
+    for pf_base in (roots.program_files, roots.program_files_x86):
+        candidates.append(pf_base / "Epic Games")
+
+    for _, install_dir in _collect_epic_manifests(roots.program_data):
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    gog_roots, gog_installs = _collect_gog_installs(roots)
+    candidates.extend(gog_roots)
+    for _, install_dir in gog_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    heroic_roots, heroic_installs = _collect_heroic_installs(roots.roaming_appdata)
+    candidates.extend(heroic_roots)
+    for _, install_dir in heroic_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
 
     seen: Set[str] = set()
     result: List[str] = []
     for p in candidates:
+        if (
+            not _safe_is_dir(p)
+            or is_reparse_or_link(p)
+            or is_forbidden_library_or_dest_root(p, allow_temp=True, allow_secondary_drive_root=True)[0]
+        ):
+            continue
         key = normalize_path_key(p)
         if key not in seen:
             seen.add(key)
@@ -723,6 +1278,7 @@ class SaveDiscovery:
         self._excluded_keys: Set[str] = set()
         self._seen_paths: Set[str] = set()
         self._seen_realpaths: Set[str] = set()
+        self._dynamic_dedicated_roots: Set[str] = set()
         self._entries: List[SaveEntry] = []
 
     def _set_excluded_roots(self, extra_roots: Optional[Iterable[str | Path]] = None) -> None:
@@ -812,37 +1368,72 @@ class SaveDiscovery:
     ) -> List[SaveEntry]:
         self._seen_paths.clear()
         self._seen_realpaths.clear()
+        self._dynamic_dedicated_roots.clear()
         self._entries.clear()
         self._set_excluded_roots(excluded_roots)
 
+        epic_installs = _collect_epic_manifests(self.roots.program_data)
+        _, gog_installs = _collect_gog_installs(self.roots)
+        _, heroic_installs = _collect_heroic_installs(self.roots.roaming_appdata)
+
         # 1. Dedicated & official platforms
-        self._discover_minecraft()
+        self._discover_minecraft(game_library_roots=game_library_roots)
         self._discover_steam_userdata()
         self._discover_ubisoft()
-        self._discover_uwp_xbox()
+        self._discover_rockstar_games()
+        self._discover_uwp_xbox(enable_heuristics=enable_heuristics)
 
-        # 2. Standalone / DRM-Free / SteamEmu in Roaming & Public\Documents & Documents + Console Emulators (Yuzu/Ryujinx/Citra)
+        # 2. Standalone / DRM-Free / SteamEmu in Roaming & Public\Documents & Documents + Console Emulators
         self._discover_roaming_emulators()
         self._discover_public_and_docs_emulators()
-        self._discover_console_emulators()
+        self._discover_console_emulators(game_library_roots=game_library_roots)
 
-        # 3. Portable emulators inside game installation folders ("percorso dell'app")
+        # Seed dynamic aliases from Steam, Epic, GOG, Heroic, and discovered entries BEFORE Step 3/4/5
+        pre_step3_pairs: List[Tuple[str, Optional[str]]] = []
+        for aid, sname in self.steam_resolver._local_names.items():
+            pre_step3_pairs.append((sname, aid))
+        for aid, sname in self.steam_resolver._cache.items():
+            pre_step3_pairs.append((sname, aid))
+        for title, _ in epic_installs:
+            pre_step3_pairs.append((title, None))
+        for title, _ in gog_installs:
+            pre_step3_pairs.append((title, None))
+        for title, _ in heroic_installs:
+            pre_step3_pairs.append((title, None))
+        for ent in self._entries:
+            pre_step3_pairs.append((ent.name, ent.appid))
+        set_runtime_game_aliases(pre_step3_pairs)
+
+        # 3. Portable emulators inside Epic/GOG/Heroic installs & game library folders ("percorso dell'app")
+        probed_install_keys: Set[str] = set()
+        for title, install_dir in epic_installs + gog_installs + heroic_installs:
+            if (
+                self._is_inside_excluded(install_dir)
+                or is_reparse_or_link(install_dir)
+                or not _safe_is_dir(install_dir)
+            ):
+                continue
+            ikey = normalize_path_key(install_dir)
+            if ikey in probed_install_keys:
+                continue
+            probed_install_keys.add(ikey)
+            try:
+                self._inspect_single_game_install_dir(install_dir, display_name_override=title)
+            except OSError:
+                continue
+
         for lib_root_str in game_library_roots or []:
             lib_root = Path(lib_root_str)
             if _safe_is_dir(lib_root) and not is_reparse_or_link(lib_root) and not self._is_inside_excluded(lib_root):
-                self._discover_in_game_library(lib_root)
+                self._discover_in_game_library(lib_root, probed_install_keys=probed_install_keys)
 
         # 4. User seed list + high-confidence game folders (My Games, Saved Games)
         self._discover_seed_folders()
         self._discover_my_games_and_saved_games()
 
-        # Register dynamic aliases from Steam manifests, cache, and discovered titles
+        # Refresh dynamic aliases from Steam manifests, launcher titles, cache, and discovered entries
         # so engine-suffixed folders (e.g. '<GameTitle>Game') auto-match and promote automatically.
-        dynamic_pairs: List[Tuple[str, Optional[str]]] = []
-        for aid, sname in self.steam_resolver._local_names.items():
-            dynamic_pairs.append((sname, aid))
-        for aid, sname in self.steam_resolver._cache.items():
-            dynamic_pairs.append((sname, aid))
+        dynamic_pairs: List[Tuple[str, Optional[str]]] = list(pre_step3_pairs)
         for ent in self._entries:
             dynamic_pairs.append((ent.name, ent.appid))
         set_runtime_game_aliases(dynamic_pairs)
@@ -943,7 +1534,7 @@ class SaveDiscovery:
             (
                 Path(c.path)
                 for c in raw_entries
-                if c.is_dir(follow_symlinks=False)
+                if _entry_is_dir(c)
                 and not is_reparse_or_link(c)
                 and not self._is_inside_excluded(c.path)
                 and c.name.lower() not in NON_GAME_STUDIO_SUBFOLDERS
@@ -956,7 +1547,7 @@ class SaveDiscovery:
         if not is_known_studio and ("locallow" in lbl_low or "saved games" in lbl_low):
             if normalize_alnum_key(folder_name) not in KNOWN_GAME_CATALOG:
                 has_direct_save = any(
-                    e.is_file(follow_symlinks=False)
+                    _entry_is_file(e)
                     and (
                         Path(e.name).suffix.lower() in SAVE_FILE_EXTENSIONS
                         or _SAVE_FILENAME_RE.match(e.name)
@@ -1030,9 +1621,9 @@ class SaveDiscovery:
                     for item in it:
                         if is_reparse_or_link(item):
                             continue
-                        if item.is_file(follow_symlinks=False):
+                        if _entry_is_file(item):
                             return True
-                        if item.is_dir(follow_symlinks=False) and depth < max_depth:
+                        if _entry_is_dir(item) and depth < max_depth:
                             stack.append((Path(item.path), depth + 1))
             except OSError:
                 continue
@@ -1047,23 +1638,164 @@ class SaveDiscovery:
             return f"{pretty} ({prefix} - {appid})"
         return f"AppID {appid} ({prefix})"
 
+    def _iter_portable_candidates(self, game_library_roots: Optional[List[str]]) -> List[Path]:
+        """Return deduplicated non-reparse, non-excluded root and depth-1 subdirectories under game_library_roots."""
+        cands: List[Path] = []
+        seen: Set[str] = set()
+
+        def _push(p: Path) -> None:
+            if not _safe_is_dir(p) or is_reparse_or_link(p) or self._is_inside_excluded(p):
+                return
+            k = normalize_path_key(p)
+            if k not in seen:
+                seen.add(k)
+                cands.append(p)
+
+        for lib_str in game_library_roots or []:
+            lib_p = Path(lib_str)
+            if not _safe_is_dir(lib_p) or is_reparse_or_link(lib_p) or self._is_inside_excluded(lib_p):
+                continue
+            _push(lib_p)
+            try:
+                with os.scandir(lib_p) as it:
+                    for sub in it:
+                        if (
+                            _entry_is_dir(sub)
+                            and not is_reparse_or_link(sub)
+                            and not self._is_inside_excluded(sub.path)
+                            and not sub.name.startswith(".")
+                            and not is_ignored_temp_or_safety_dir(sub.name)
+                        ):
+                            _push(Path(sub.path))
+            except OSError:
+                continue
+        return cands
+
     # ------------------------------------------------------------------
     # 1. Official launchers & Minecraft (per-world isolated discovery)
     # ------------------------------------------------------------------
-    def _discover_minecraft(self) -> None:
-        # GDK Bedrock Edition (split cleanly per world + account/pack folder)
-        bedrock_users = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users"
-        if _safe_is_dir(bedrock_users):
-            self._discover_bedrock_users_root(bedrock_users, edition_tag="")
+    @staticmethod
+    def _format_bedrock_edition_title(folder_name: str) -> str:
+        """Derive a clean display title for any GDK Bedrock container folder."""
+        cleaned = (folder_name or "").strip()
+        if cleaned.lower() == "minecraft bedrock":
+            return "Minecraft Bedrock"
+        if " " in cleaned:
+            return re.sub(r"\s+", " ", cleaned)
+        return humanize_folder_name(cleaned)
 
-        # Secondary Bedrock backup folder if present (e.g. 2Minecraft Bedrock\Users)
-        bedrock_alt = self.roots.roaming_appdata / "2Minecraft Bedrock" / "Users"
-        if _safe_is_dir(bedrock_alt):
-            self._discover_bedrock_users_root(bedrock_alt, edition_tag="2Minecraft • ")
+    def _discover_bedrock_gdk_containers(self) -> None:
+        """Structurally discover any GDK Bedrock Edition container (Stable, Preview, Education, custom forks)."""
+        for base_dir in (self.roots.roaming_appdata, self.roots.local_appdata):
+            if not _safe_is_dir(base_dir) or is_reparse_or_link(base_dir) or self._is_inside_excluded(base_dir):
+                continue
+            try:
+                candidates = sorted(os.scandir(base_dir), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for item in candidates:
+                if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
+                    continue
+                low = item.name.lower()
+                if (
+                    low in IGNORED_VENDOR_NAMES
+                    or low in _IGNORED_BEDROCK_CONTAINERS
+                    or low.startswith(".")
+                    or is_ignored_temp_or_safety_dir(item.name)
+                ):
+                    continue
+                container_path = Path(item.path)
+                users_dir = container_path / "Users"
+                matched_users = False
+                if _is_safe_real_dir(users_dir, container_path) and not self._is_inside_excluded(users_dir):
+                    if low == "minecraft bedrock":
+                        matched_users = True
+                    else:
+                        try:
+                            with os.scandir(users_dir) as u_it:
+                                for u_de in u_it:
+                                    if (
+                                        not _entry_is_dir(u_de)
+                                        or is_reparse_or_link(u_de)
+                                        or u_de.name.startswith(".")
+                                        or is_ignored_temp_or_safety_dir(u_de.name)
+                                    ):
+                                        continue
+                                    u_path = Path(u_de.path)
+                                    if _is_safe_real_dir(u_path / "games" / "com.mojang", u_path):
+                                        matched_users = True
+                                        break
+                        except OSError:
+                            matched_users = False
+
+                if matched_users:
+                    self._dynamic_dedicated_roots.add(normalize_path_key(container_path))
+                    game_prefix = self._format_bedrock_edition_title(item.name)
+                    self._discover_bedrock_users_root(users_dir, edition_tag="", game_prefix=game_prefix)
+                    continue
+
+                # Standalone/portable Bedrock layout without Users/<id> indirection
+                direct_cm = container_path / "games" / "com.mojang"
+                direct_worlds = direct_cm / "minecraftWorlds"
+                if (
+                    _is_safe_real_dir(direct_cm, container_path)
+                    and _is_safe_real_dir(direct_worlds, direct_cm)
+                    and not self._is_inside_excluded(direct_cm)
+                    and self._dir_has_any_content(direct_worlds)
+                ):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(container_path))
+                    game_prefix = self._format_bedrock_edition_title(item.name)
+                    self._discover_bedrock_com_mojang(direct_cm, tag_prefix="", game_prefix=game_prefix)
+
+    def _discover_bedrock_uwp_packages(self) -> None:
+        """Structurally discover any UWP package containing LocalState\\games\\com.mojang (Stable, Preview/Beta, Education)."""
+        packages_dir = self.roots.local_appdata / "Packages"
+        if not _is_safe_real_dir(packages_dir, self.roots.local_appdata) or self._is_inside_excluded(packages_dir):
+            return
+        try:
+            pkgs = sorted(os.scandir(packages_dir), key=lambda x: x.name.lower())
+        except OSError:
+            return
+        for pkg in pkgs:
+            try:
+                if (
+                    not _entry_is_dir(pkg)
+                    or is_reparse_or_link(pkg)
+                    or self._is_inside_excluded(pkg.path)
+                    or is_ignored_temp_or_safety_dir(pkg.name)
+                ):
+                    continue
+                pkg_low = pkg.name.lower()
+                if any(pkg_low.startswith(pref) for pref in IGNORED_UWP_PREFIXES):
+                    continue
+                pkg_path = Path(pkg.path)
+                com_mojang = pkg_path / "LocalState" / "games" / "com.mojang"
+                if not _is_safe_real_dir(com_mojang, pkg_path) or self._is_inside_excluded(com_mojang):
+                    continue
+                self._dynamic_dedicated_roots.add(normalize_path_key(pkg_path))
+                if pkg_low.startswith("microsoft.minecraftuwp_"):
+                    game_prefix = "Minecraft Bedrock"
+                elif pkg_low.startswith("microsoft.minecraftwindowsbeta_") or (
+                    "minecraft" in pkg_low and ("beta" in pkg_low or "preview" in pkg_low)
+                ):
+                    game_prefix = "Minecraft Bedrock Preview"
+                elif "minecraft" in pkg_low and "education" in pkg_low:
+                    game_prefix = "Minecraft Education"
+                else:
+                    friendly = self._clean_uwp_package_name(pkg.name)
+                    pretty, _ = resolve_canonical_game_info(friendly)
+                    game_prefix = pretty
+                self._discover_bedrock_com_mojang(com_mojang, tag_prefix="Legacy UWP • ", game_prefix=game_prefix)
+            except OSError:
+                continue
+
+    def _discover_minecraft(self, game_library_roots: Optional[List[str]] = None) -> None:
+        # GDK Bedrock Editions (structural scan: Stable, Preview, Education, or any custom com.mojang GDK container)
+        self._discover_bedrock_gdk_containers()
 
         # Java Edition: each world subfolder inside .minecraft\saves as its own entry
         java_saves = self.roots.roaming_appdata / ".minecraft" / "saves"
-        if _safe_is_dir(java_saves):
+        if _is_safe_real_dir(java_saves, self.roots.roaming_appdata):
             self._discover_minecraft_worlds_in_folder(
                 java_saves,
                 game_prefix="Minecraft Java",
@@ -1071,40 +1803,107 @@ class SaveDiscovery:
                 is_bedrock=False,
             )
 
-        # Legacy UWP Bedrock fallback (per-world + account data)
-        legacy_uwp = (
-            self.roots.local_appdata
-            / "Packages"
-            / "Microsoft.MinecraftUWP_8wekyb3d8bbwe"
-            / "LocalState"
-            / "games"
-            / "com.mojang"
+        # Legacy UWP Bedrock packages (structural scan: UWP Stable, WindowsBeta/Preview, Education, etc.)
+        self._discover_bedrock_uwp_packages()
+
+        # Third-party Minecraft launchers (Prism, Modrinth, CurseForge, MultiMC, ATLauncher, GDLauncher, Lunar Client)
+        launcher_scans: List[Tuple[Path, Optional[Path], str, Tuple[str, ...]]] = [
+            (self.roots.roaming_appdata / "PrismLauncher" / "instances", self.roots.roaming_appdata, "PrismLauncher", ("minecraft/saves", ".minecraft/saves")),
+            (self.roots.roaming_appdata / "ModrinthApp" / "profiles", self.roots.roaming_appdata, "ModrinthApp", ("saves",)),
+            (self.roots.user_profile / "curseforge" / "minecraft" / "Instances", self.roots.user_profile, "CurseForge", ("saves",)),
+            (self.roots.roaming_appdata / "MultiMC" / "instances", self.roots.roaming_appdata, "MultiMC", (".minecraft/saves", "minecraft/saves", "saves")),
+            (self.roots.local_appdata / "MultiMC" / "instances", self.roots.local_appdata, "MultiMC", (".minecraft/saves", "minecraft/saves", "saves")),
+            (self.roots.user_profile / "MultiMC" / "instances", self.roots.user_profile, "MultiMC", (".minecraft/saves", "minecraft/saves", "saves")),
+            (self.roots.roaming_appdata / "ATLauncher" / "instances", self.roots.roaming_appdata, "ATLauncher", ("saves", ".minecraft/saves", "minecraft/saves")),
+            (self.roots.local_appdata / "ATLauncher" / "instances", self.roots.local_appdata, "ATLauncher", ("saves", ".minecraft/saves", "minecraft/saves")),
+            (self.roots.user_profile / "ATLauncher" / "instances", self.roots.user_profile, "ATLauncher", ("saves", ".minecraft/saves", "minecraft/saves")),
+        ]
+        gd_rels = ("saves", ".minecraft/saves", "minecraft/saves", "instance/saves")
+        for gd_name in ("gdlauncher", "gdlauncher_next", "gdlauncher_carbon"):
+            for gd_base in (self.roots.roaming_appdata, self.roots.local_appdata):
+                launcher_scans.append((gd_base / gd_name / "instances", gd_base, "GDLauncher", gd_rels))
+                launcher_scans.append((gd_base / gd_name / "data" / "instances", gd_base, "GDLauncher", gd_rels))
+        for lunar_anchor in (self.roots.user_profile, self.roots.roaming_appdata):
+            lunar_base = lunar_anchor / ".lunarclient"
+            launcher_scans.append((lunar_base / "offline", lunar_anchor, "Lunar Client", ("saves",)))
+            launcher_scans.append((lunar_base / "profiles", lunar_anchor, "Lunar Client", ("saves",)))
+
+        portable_cands = self._iter_portable_candidates(game_library_roots)
+        for cand in portable_cands:
+            clow = cand.name.lower()
+            inst_dir = cand / "instances"
+            if _is_safe_real_dir(inst_dir, cand):
+                if (
+                    _safe_is_file(cand / "MultiMC.exe")
+                    or _safe_is_file(cand / "multimc.cfg")
+                    or clow == "multimc"
+                ):
+                    launcher_scans.append((inst_dir, cand, "MultiMC", (".minecraft/saves", "minecraft/saves", "saves")))
+                elif _safe_is_file(cand / "ATLauncher.exe") or clow == "atlauncher":
+                    launcher_scans.append((inst_dir, cand, "ATLauncher", ("saves", ".minecraft/saves", "minecraft/saves")))
+
+        seen_launcher_roots: Set[str] = set()
+        for inst_root, inst_anchor, lname, rels in launcher_scans:
+            if not _is_safe_real_dir(inst_root, inst_anchor) or self._is_inside_excluded(inst_root):
+                continue
+            rk = normalize_path_key(inst_root)
+            if rk in seen_launcher_roots:
+                continue
+            seen_launcher_roots.add(rk)
+            self._scan_minecraft_launcher_instances(inst_root, lname, rels)
+
+        # Minecraft Dungeons & Minecraft Legends
+        spinoff_specs = (
+            (self.roots.saved_games / "Mojang Studios" / "Dungeons", self.roots.saved_games, "Minecraft Dungeons (Saved Games/Mojang Studios)", "Saved Games/Mojang Studios", "1672970"),
+            (self.roots.local_appdata / "Dungeons", self.roots.local_appdata, "Minecraft Dungeons (AppData/Local)", "AppData/Local", "1672970"),
+            (self.roots.saved_games / "Mojang Studios" / "Legends", self.roots.saved_games, "Minecraft Legends (Saved Games/Mojang Studios)", "Saved Games/Mojang Studios", "1928870"),
+            (self.roots.local_appdata / "Legends", self.roots.local_appdata, "Minecraft Legends (AppData/Local)", "AppData/Local", "1928870"),
         )
-        if _safe_is_dir(legacy_uwp):
-            self._discover_bedrock_com_mojang(legacy_uwp, tag_prefix="Legacy UWP • ")
+        for sp_path, sp_anchor, sp_name, sp_root_lbl, sp_appid in spinoff_specs:
+            if _is_safe_real_dir(sp_path, sp_anchor) and not self._is_inside_excluded(sp_path):
+                self._add_entry(
+                    sp_name,
+                    sp_path,
+                    SourceType.OFFICIAL,
+                    sp_root_lbl,
+                    appid=sp_appid,
+                )
 
-        # Third-party Minecraft launchers (Prism, Modrinth, CurseForge): per world per instance
-        prism_instances = self.roots.roaming_appdata / "PrismLauncher" / "instances"
-        if _safe_is_dir(prism_instances):
-            self._scan_minecraft_launcher_instances(
-                prism_instances, "PrismLauncher", ("minecraft/saves", ".minecraft/saves")
-            )
+        mojang_local = self.roots.local_appdata / "Mojang"
+        if _is_safe_real_dir(mojang_local, self.roots.local_appdata) and not self._is_inside_excluded(mojang_local):
+            try:
+                for sub_de in sorted(os.scandir(mojang_local), key=lambda x: x.name.lower()):
+                    if not _entry_is_dir(sub_de) or is_reparse_or_link(sub_de) or self._is_inside_excluded(sub_de.path):
+                        continue
+                    slow = sub_de.name.lower()
+                    if "dungeon" in slow:
+                        self._add_entry(
+                            "Minecraft Dungeons (AppData/Local/Mojang)",
+                            Path(sub_de.path),
+                            SourceType.OFFICIAL,
+                            "AppData/Local/Mojang",
+                            appid="1672970",
+                        )
+                    elif "legend" in slow:
+                        self._add_entry(
+                            "Minecraft Legends (AppData/Local/Mojang)",
+                            Path(sub_de.path),
+                            SourceType.OFFICIAL,
+                            "AppData/Local/Mojang",
+                            appid="1928870",
+                        )
+            except OSError:
+                pass
 
-        modrinth_profiles = self.roots.roaming_appdata / "ModrinthApp" / "profiles"
-        if _safe_is_dir(modrinth_profiles):
-            self._scan_minecraft_launcher_instances(modrinth_profiles, "ModrinthApp", ("saves",))
-
-        curse_instances = self.roots.user_profile / "curseforge" / "minecraft" / "Instances"
-        if _safe_is_dir(curse_instances):
-            self._scan_minecraft_launcher_instances(curse_instances, "CurseForge", ("saves",))
-
-    def _discover_bedrock_users_root(self, users_root: Path, edition_tag: str) -> None:
+    def _discover_bedrock_users_root(
+        self, users_root: Path, edition_tag: str, *, game_prefix: str = "Minecraft Bedrock"
+    ) -> None:
         try:
             subdirs = sorted(os.scandir(users_root), key=lambda x: x.name.lower())
         except OSError:
             return
         for user_de in subdirs:
-            if not user_de.is_dir(follow_symlinks=False) or is_reparse_or_link(user_de):
+            if not _entry_is_dir(user_de) or is_reparse_or_link(user_de) or self._is_inside_excluded(user_de.path):
                 continue
             if is_ignored_temp_or_safety_dir(user_de.name) or user_de.name.startswith("."):
                 continue
@@ -1112,18 +1911,18 @@ class SaveDiscovery:
             shared_tag = "Shared • " if user_de.name.lower() == "shared" else ""
             full_tag = f"{edition_tag}{shared_tag}"
             com_mojang = user_path / "games" / "com.mojang"
-            if _safe_is_dir(com_mojang) and not is_reparse_or_link(com_mojang):
-                self._discover_bedrock_com_mojang(com_mojang, tag_prefix=full_tag)
+            if _is_safe_real_dir(com_mojang, user_path):
+                self._discover_bedrock_com_mojang(com_mojang, tag_prefix=full_tag, game_prefix=game_prefix)
 
             # Preserve any unexpected non-'games' subfolders under Users\<id>
             try:
                 for extra in sorted(os.scandir(user_path), key=lambda x: x.name.lower()):
-                    if not extra.is_dir(follow_symlinks=False) or is_reparse_or_link(extra):
+                    if not _entry_is_dir(extra) or is_reparse_or_link(extra):
                         continue
                     if extra.name.lower() == "games" or is_ignored_temp_or_safety_dir(extra.name):
                         continue
                     self._add_entry(
-                        f"Minecraft Bedrock ({full_tag}Dati Bedrock: {extra.name})",
+                        f"{game_prefix} ({full_tag}Dati Bedrock: {extra.name})",
                         Path(extra.path),
                         SourceType.OFFICIAL,
                         f"{full_tag}Dati Bedrock: {extra.name}",
@@ -1131,12 +1930,14 @@ class SaveDiscovery:
             except OSError:
                 continue
 
-    def _discover_bedrock_com_mojang(self, com_mojang: Path, tag_prefix: str) -> None:
+    def _discover_bedrock_com_mojang(
+        self, com_mojang: Path, tag_prefix: str, *, game_prefix: str = "Minecraft Bedrock"
+    ) -> None:
         worlds_dir = com_mojang / "minecraftWorlds"
         if _safe_is_dir(worlds_dir) and not is_reparse_or_link(worlds_dir):
             self._discover_minecraft_worlds_in_folder(
                 worlds_dir,
-                game_prefix="Minecraft Bedrock",
+                game_prefix=game_prefix,
                 root_prefix=f"{tag_prefix}Mondo Bedrock",
                 tag_prefix=f"{tag_prefix}Mondo: ",
                 is_bedrock=True,
@@ -1147,14 +1948,14 @@ class SaveDiscovery:
         except OSError:
             return
         for item in subdirs:
-            if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item):
+            if not _entry_is_dir(item) or is_reparse_or_link(item):
                 continue
             if item.name.lower() == "minecraftworlds":
                 continue
             if is_ignored_temp_or_safety_dir(item.name) or item.name.startswith("."):
                 continue
             self._add_entry(
-                f"Minecraft Bedrock ({tag_prefix}Dati Bedrock: {item.name})",
+                f"{game_prefix} ({tag_prefix}Dati Bedrock: {item.name})",
                 Path(item.path),
                 SourceType.OFFICIAL,
                 f"{tag_prefix}Dati Bedrock: {item.name}",
@@ -1177,7 +1978,7 @@ class SaveDiscovery:
         parsed: List[Tuple[Path, str]] = []
         title_counts: Dict[str, int] = {}
         for item in world_dirs:
-            if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item):
+            if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
                 continue
             if is_ignored_temp_or_safety_dir(item.name) or item.name.startswith("."):
                 continue
@@ -1204,13 +2005,14 @@ class SaveDiscovery:
         try:
             with os.scandir(root) as it:
                 for item in it:
-                    if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item):
+                    if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
                         continue
                     if is_ignored_temp_or_safety_dir(item.name) or item.name.startswith("."):
                         continue
+                    inst_path = Path(item.path)
                     for rel in rel_candidates:
-                        saves_dir = Path(item.path) / rel
-                        if _safe_is_dir(saves_dir) and not is_reparse_or_link(saves_dir):
+                        saves_dir = inst_path / rel
+                        if _is_safe_real_dir(saves_dir, inst_path):
                             self._discover_minecraft_worlds_in_folder(
                                 saves_dir,
                                 game_prefix=f"Minecraft ({launcher_name}: {item.name})",
@@ -1226,10 +2028,12 @@ class SaveDiscovery:
         # Scans ALL AppID subfolders inside Steam/userdata/<account_id>/<appid>,
         # even if no appmanifest_*.acf exists (covers Goldberg/emulators saving into Steam userdata!).
         for userdata_dir in self.steam_resolver.get_userdata_dirs():
+            if not _safe_is_dir(userdata_dir) or is_reparse_or_link(userdata_dir):
+                continue
             try:
                 with os.scandir(userdata_dir) as accounts_it:
                     for acc in accounts_it:
-                        if not acc.is_dir(follow_symlinks=False) or is_reparse_or_link(acc) or not acc.name.isdigit():
+                        if not _entry_is_dir(acc) or is_reparse_or_link(acc) or not acc.name.isdigit():
                             continue
                         self._scan_steam_account_userdata(Path(acc.path), acc.name)
             except OSError:
@@ -1239,7 +2043,7 @@ class SaveDiscovery:
         try:
             with os.scandir(account_dir) as it:
                 for item in it:
-                    if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item):
+                    if not _entry_is_dir(item) or is_reparse_or_link(item):
                         continue
                     appid = item.name
                     if not appid.isdigit():
@@ -1273,16 +2077,16 @@ class SaveDiscovery:
     def _discover_ubisoft(self) -> None:
         for pf in (self.roots.program_files_x86, self.roots.program_files):
             savegames_root = pf / "Ubisoft" / "Ubisoft Game Launcher" / "savegames"
-            if not _safe_is_dir(savegames_root) or is_reparse_or_link(savegames_root):
+            if not _is_safe_real_dir(savegames_root, pf):
                 continue
             try:
                 with os.scandir(savegames_root) as users_it:
                     for user_dir in users_it:
-                        if not user_dir.is_dir(follow_symlinks=False) or is_reparse_or_link(user_dir):
+                        if not _entry_is_dir(user_dir) or is_reparse_or_link(user_dir):
                             continue
                         with os.scandir(user_dir.path) as games_it:
                             for gdir in games_it:
-                                if gdir.is_dir(follow_symlinks=False) and not is_reparse_or_link(gdir):
+                                if _entry_is_dir(gdir) and not is_reparse_or_link(gdir):
                                     pretty, appid = resolve_canonical_game_info(gdir.name)
                                     title = pretty if pretty != gdir.name else f"Ubisoft Game {gdir.name}"
                                     self._add_entry(
@@ -1295,21 +2099,95 @@ class SaveDiscovery:
             except OSError:
                 continue
 
-    def _discover_uwp_xbox(self) -> None:
+    def _discover_rockstar_games(self) -> None:
+        """Discover per-title / per-Profile save folders under Documents\\Rockstar Games."""
+        for docs_root in self.roots.document_roots():
+            rockstar_root = docs_root / "Rockstar Games"
+            if (
+                not _is_safe_real_dir(rockstar_root, docs_root)
+                or self._is_inside_excluded(rockstar_root)
+            ):
+                continue
+            try:
+                title_dirs = sorted(os.scandir(rockstar_root), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for title_de in title_dirs:
+                if (
+                    not _entry_is_dir(title_de)
+                    or is_reparse_or_link(title_de)
+                    or self._is_inside_excluded(title_de.path)
+                ):
+                    continue
+                tlow = title_de.name.lower()
+                if (
+                    tlow in ("social club", "launcher")
+                    or tlow in NON_GAME_SUBTREE_DIRS
+                    or tlow in IGNORED_VENDOR_NAMES
+                    or tlow.startswith(".")
+                    or is_ignored_temp_or_safety_dir(title_de.name)
+                ):
+                    continue
+                title_path = Path(title_de.path)
+                pretty_title, resolved_appid = resolve_canonical_game_info(title_de.name)
+
+                profiles_dir = title_path / "Profiles"
+                added_profiles = False
+                if (
+                    _safe_is_dir(profiles_dir)
+                    and not is_reparse_or_link(profiles_dir)
+                    and not self._is_inside_excluded(profiles_dir)
+                ):
+                    try:
+                        prof_entries = sorted(os.scandir(profiles_dir), key=lambda x: x.name.lower())
+                    except OSError:
+                        prof_entries = []
+                    for prof_de in prof_entries:
+                        if (
+                            not _entry_is_dir(prof_de)
+                            or is_reparse_or_link(prof_de)
+                            or self._is_inside_excluded(prof_de.path)
+                            or prof_de.name.startswith(".")
+                            or is_ignored_temp_or_safety_dir(prof_de.name)
+                        ):
+                            continue
+                        prof_path = Path(prof_de.path)
+                        if not self._dir_has_any_content(prof_path):
+                            continue
+                        self._add_entry(
+                            f"{pretty_title} (Rockstar/{prof_de.name})",
+                            prof_path,
+                            SourceType.OFFICIAL,
+                            f"Documents/Rockstar Games/{title_de.name}",
+                            appid=resolved_appid,
+                        )
+                        added_profiles = True
+
+                if not added_profiles and self._dir_has_any_content(title_path):
+                    self._add_entry(
+                        f"{pretty_title} (Rockstar Games)",
+                        title_path,
+                        SourceType.OFFICIAL,
+                        "Documents/Rockstar Games",
+                        appid=resolved_appid,
+                    )
+
+    def _discover_uwp_xbox(self, *, enable_heuristics: bool = True) -> None:
         packages_dir = self.roots.local_appdata / "Packages"
-        if not _safe_is_dir(packages_dir):
+        if not _is_safe_real_dir(packages_dir, self.roots.local_appdata):
             return
         try:
             with os.scandir(packages_dir) as it:
                 for pkg in it:
                     try:
-                        if not pkg.is_dir(follow_symlinks=False) or is_reparse_or_link(pkg):
+                        if not _entry_is_dir(pkg) or is_reparse_or_link(pkg) or self._is_inside_excluded(pkg.path):
                             continue
                         pkg_lower = pkg.name.lower()
                         if any(pkg_lower.startswith(pref) for pref in IGNORED_UWP_PREFIXES):
                             continue
-                        wgs_dir = Path(pkg.path) / "SystemAppData" / "wgs"
-                        if _safe_is_dir(wgs_dir) and not is_reparse_or_link(wgs_dir) and self._dir_has_any_content(wgs_dir):
+                        pkg_path = Path(pkg.path)
+                        wgs_dir = pkg_path / "SystemAppData" / "wgs"
+                        if _is_safe_real_dir(wgs_dir, pkg_path) and self._dir_has_any_content(wgs_dir):
                             friendly = self._clean_uwp_package_name(pkg.name)
                             pretty, appid = resolve_canonical_game_info(friendly)
                             self._add_entry(
@@ -1319,10 +2197,107 @@ class SaveDiscovery:
                                 "Packages UWP/Xbox",
                                 appid=appid,
                             )
+                            continue
+                        if (
+                            not enable_heuristics
+                            or normalize_path_key(pkg_path) in self._dynamic_dedicated_roots
+                            or self._overlaps_seen_path(pkg_path)
+                        ):
+                            continue
+                        for state_name in ("LocalState", "RoamingState"):
+                            state_dir = pkg_path / state_name
+                            if not _is_safe_real_dir(state_dir, pkg_path) or self._is_inside_excluded(state_dir):
+                                continue
+                            reason, has_autocloud = self._analyze_uwp_state_dir(state_dir)
+                            if not reason:
+                                continue
+                            friendly = self._clean_uwp_package_name(pkg.name)
+                            pretty, appid = resolve_canonical_game_info(friendly)
+                            promote = is_recognized_game_variant(friendly, appid) or has_autocloud
+                            self._add_entry(
+                                f"{pretty} (Xbox/Store)",
+                                state_dir,
+                                SourceType.OFFICIAL if promote else SourceType.CANDIDATE,
+                                f"Packages UWP/{state_name}",
+                                selected=promote,
+                                is_candidate=not promote,
+                                appid=appid,
+                                notes="" if promote else reason,
+                            )
+                            break
                     except OSError:
                         continue
         except OSError:
             pass
+
+    @staticmethod
+    def _analyze_uwp_state_dir(state_dir: Path) -> Tuple[Optional[str], bool]:
+        """Strict game-save detector for UWP Packages\\<pkg>\\LocalState or RoamingState (avoids app noise)."""
+        stack: List[Tuple[Path, int]] = [(state_dir, 0)]
+        visited = 0
+        max_items = 250
+        strong_reason: Optional[str] = None
+        has_autocloud = False
+
+        while stack and visited < max_items:
+            cur, depth = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        visited += 1
+                        if visited > max_items:
+                            break
+                        if is_reparse_or_link(entry):
+                            continue
+                        lname = entry.name.lower()
+                        if _entry_is_dir(entry):
+                            if (
+                                is_ignored_temp_or_safety_dir(entry.name)
+                                or lname in NON_GAME_SUBTREE_DIRS
+                                or lname in _CHROMIUM_DIR_MARKERS
+                                or lname == "unity"
+                            ):
+                                continue
+                            sub_path = Path(entry.path)
+                            ue_save_games = sub_path / "SaveGames"
+                            ue_win_no_editor = sub_path / "Config" / "WindowsNoEditor"
+                            ue_win = sub_path / "Config" / "Windows"
+                            if lname == "saved" and (
+                                (
+                                    _safe_is_dir(ue_save_games)
+                                    and not is_reparse_or_link(ue_save_games)
+                                    and SaveDiscovery._dir_has_any_content(ue_save_games, max_depth=3)
+                                )
+                                or (_safe_is_dir(ue_win_no_editor) and not is_reparse_or_link(ue_win_no_editor))
+                                or (_safe_is_dir(ue_win) and not is_reparse_or_link(ue_win))
+                            ):
+                                if not strong_reason:
+                                    strong_reason = "Motore Unreal (Saved)"
+                            elif (
+                                lname in _UWP_STRICT_SAVE_DIRS or _SAVE_SUBDIR_NAME_RE.match(lname)
+                            ) and SaveDiscovery._dir_has_any_content(sub_path, max_depth=3):
+                                if not strong_reason:
+                                    strong_reason = f"Sottocartella '{entry.name}'"
+                            if depth < 3:
+                                stack.append((sub_path, depth + 1))
+                        elif _entry_is_file(entry):
+                            if lname == "steam_autocloud.vdf":
+                                has_autocloud = True
+                                if not strong_reason:
+                                    strong_reason = "Steam Cloud (steam_autocloud.vdf)"
+                                continue
+                            ext = Path(lname).suffix
+                            if ext in SAVE_FILE_EXTENSIONS:
+                                if not strong_reason:
+                                    strong_reason = f"File di salvataggio ({ext})"
+                            elif lname in _MS_PROFILE_FILE_MARKERS:
+                                if not strong_reason:
+                                    strong_reason = f"File '{entry.name}'"
+                        if strong_reason and has_autocloud:
+                            return strong_reason, True
+            except OSError:
+                continue
+        return strong_reason, has_autocloud
 
     @staticmethod
     def _clean_uwp_package_name(pkg_name: str) -> str:
@@ -1333,13 +2308,13 @@ class SaveDiscovery:
         return base
 
     # ------------------------------------------------------------------
-    # 2. Standalone / DRM-Free / SteamEmu & Console Emulators (Yuzu / Ryujinx / Citra)
+    # 2. Standalone / DRM-Free / SteamEmu & Console Emulators
     # ------------------------------------------------------------------
     def _discover_roaming_emulators(self) -> None:
         non_steam_roots = {"Goldberg UplayEmu Saves", "Goldberg EOS Emu Saves"}
         for folder_name, label in ROAMING_EMU_APPID_ROOTS.items():
             emu_root = self.roots.roaming_appdata / folder_name
-            if not emu_root.is_dir():
+            if not _is_safe_real_dir(emu_root, self.roots.roaming_appdata):
                 continue
             self._scan_emulator_appid_tree(
                 emu_root,
@@ -1349,19 +2324,19 @@ class SaveDiscovery:
             )
 
         steam_roaming = self.roots.roaming_appdata / "Steam"
-        if steam_roaming.is_dir():
+        if _is_safe_real_dir(steam_roaming, self.roots.roaming_appdata):
             for sub in ROAMING_STEAM_SUBEMU_ROOTS:
                 sub_dir = steam_roaming / sub
-                if sub_dir.is_dir():
+                if _is_safe_real_dir(sub_dir, steam_roaming):
                     self._scan_emulator_appid_tree(sub_dir, sub, f"Roaming/Steam/{sub}")
 
     def _discover_public_and_docs_emulators(self) -> None:
         public_steam = self.roots.public_documents / "Steam"
-        if _safe_is_dir(public_steam) and not is_reparse_or_link(public_steam):
+        if _is_safe_real_dir(public_steam, self.roots.public_documents):
             try:
                 with os.scandir(public_steam) as it:
                     for emu_dir in it:
-                        if emu_dir.is_dir(follow_symlinks=False) and not is_reparse_or_link(emu_dir):
+                        if _entry_is_dir(emu_dir) and not is_reparse_or_link(emu_dir):
                             self._scan_emulator_appid_tree(
                                 Path(emu_dir.path),
                                 f"Public/{emu_dir.name}",
@@ -1372,92 +2347,163 @@ class SaveDiscovery:
 
         for folder in ("EMPRESS", "OnlineFix", "uPlay", "Socialclub", "Goldberg SteamEmu Saves"):
             p = self.roots.public_documents / folder
-            if _safe_is_dir(p) and not is_reparse_or_link(p):
+            if _is_safe_real_dir(p, self.roots.public_documents):
                 self._scan_emulator_appid_tree(p, f"Public/{folder}", f"Public/Documents/{folder}")
 
         for docs_root in self.roots.document_roots():
             for folder in ("CPY_SAVES", "SKIDROW", "FLT", "Steam", "Goldberg SteamEmu Saves"):
                 p = docs_root / folder
-                if _safe_is_dir(p) and not is_reparse_or_link(p) and not self._is_inside_excluded(p):
+                if _is_safe_real_dir(p, docs_root) and not self._is_inside_excluded(p):
                     self._scan_emulator_appid_tree(p, f"Docs/{folder}", f"Documents/{folder}")
 
-    def _discover_console_emulators(self) -> None:
-        """Discover Nintendo Switch (Yuzu/Ryujinx) and Nintendo 3DS (Citra) save directories."""
-        # Yuzu: %APPDATA%\yuzu\nand\user\save\0000000000000000\<ProfileID>\<TitleID_16hex>
-        yuzu_save_root = self.roots.roaming_appdata / "yuzu" / "nand" / "user" / "save"
-        if _safe_is_dir(yuzu_save_root) and not is_reparse_or_link(yuzu_save_root):
-            found_titles = False
-            try:
-                with os.scandir(yuzu_save_root) as it_space:
-                    for space_dir in it_space:
-                        if not space_dir.is_dir(follow_symlinks=False) or is_reparse_or_link(space_dir):
-                            continue
-                        with os.scandir(space_dir.path) as it_prof:
-                            for prof_dir in it_prof:
-                                if not prof_dir.is_dir(follow_symlinks=False) or is_reparse_or_link(prof_dir):
-                                    continue
-                                with os.scandir(prof_dir.path) as it_title:
-                                    for title_dir in it_title:
-                                        if not title_dir.is_dir(follow_symlinks=False) or is_reparse_or_link(title_dir):
-                                            continue
-                                        tid = title_dir.name.lower()
-                                        tpath = Path(title_dir.path)
-                                        if not self._dir_has_any_content(tpath):
-                                            continue
-                                        pretty, appid = resolve_canonical_game_info(tid)
-                                        if pretty.lower() == tid:
-                                            pretty = f"Switch Title {title_dir.name.upper()} (Yuzu)"
-                                        self._add_entry(
-                                            f"{pretty} (Yuzu/{prof_dir.name[:8]})",
-                                            tpath,
-                                            SourceType.EMULATOR,
-                                            "Roaming/yuzu",
-                                            appid=appid,
-                                        )
-                                        found_titles = True
-            except OSError:
-                pass
-            if not found_titles and self._dir_has_any_content(yuzu_save_root):
-                self._add_entry(
-                    "Yuzu (Salvataggi Switch)",
-                    yuzu_save_root,
-                    SourceType.EMULATOR,
-                    "Roaming/yuzu",
-                )
-
-        # Citra: %APPDATA%\Citra\sdmc\Nintendo 3DS
-        citra_3ds = self.roots.roaming_appdata / "Citra" / "sdmc" / "Nintendo 3DS"
-        if _safe_is_dir(citra_3ds) and not is_reparse_or_link(citra_3ds) and self._dir_has_any_content(citra_3ds):
-            # Bounded-depth check for Super Mario 3D Land (00031600) in <id0>/<id1>/title/00040000/00031600
-            try:
-                has_sm3dl = any(citra_3ds.glob("*/*/title/*/00031600"))
-            except OSError:
-                has_sm3dl = False
-            title = "Super Mario 3D Land (3DS / Citra)" if has_sm3dl else "Nintendo 3DS (Citra)"
+    def _scan_yuzu_like_save_root(
+        self,
+        save_root: Path,
+        emu_label: str,
+        root_label: str,
+        *,
+        anchor: Optional[Path] = None,
+    ) -> None:
+        """Scan Switch emulator save tree (<space>/<profile>/<TitleID_16hex>) for Yuzu and forks."""
+        if not _is_safe_real_dir(save_root, anchor) or self._is_inside_excluded(save_root):
+            return
+        found_titles = False
+        try:
+            with os.scandir(save_root) as it_space:
+                for space_dir in it_space:
+                    if not _entry_is_dir(space_dir) or is_reparse_or_link(space_dir) or self._is_inside_excluded(space_dir.path):
+                        continue
+                    with os.scandir(space_dir.path) as it_prof:
+                        for prof_dir in it_prof:
+                            if not _entry_is_dir(prof_dir) or is_reparse_or_link(prof_dir) or self._is_inside_excluded(prof_dir.path):
+                                continue
+                            with os.scandir(prof_dir.path) as it_title:
+                                for title_dir in it_title:
+                                    if (
+                                        not _entry_is_dir(title_dir)
+                                        or is_reparse_or_link(title_dir)
+                                        or self._is_inside_excluded(title_dir.path)
+                                        or title_dir.name.startswith(".")
+                                        or is_ignored_temp_or_safety_dir(title_dir.name)
+                                    ):
+                                        continue
+                                    tpath = Path(title_dir.path)
+                                    if not self._dir_has_any_content(tpath):
+                                        continue
+                                    pretty, appid = _resolve_console_title_name(
+                                        (title_dir.name,),
+                                        f"Switch Title {title_dir.name.upper()}",
+                                    )
+                                    self._add_entry(
+                                        f"{pretty} ({emu_label}/{prof_dir.name[:8]})",
+                                        tpath,
+                                        SourceType.EMULATOR,
+                                        root_label,
+                                        appid=appid,
+                                    )
+                                    found_titles = True
+        except OSError:
+            pass
+        if not found_titles and self._dir_has_any_content(save_root):
             self._add_entry(
-                f"{title} (Citra/sdmc)",
-                citra_3ds,
+                f"{emu_label} (Salvataggi Switch)",
+                save_root,
                 SourceType.EMULATOR,
-                "Roaming/Citra",
+                root_label,
             )
 
-        # Ryujinx: %APPDATA%\Ryujinx\bis\user\save\<SaveID> (or TitleID)
+    def _discover_console_emulators(self, game_library_roots: Optional[List[str]] = None) -> None:
+        """Discover console emulator save directories (Switch, 3DS, GC/Wii, PS2, PS3, PSP, Wii U, RetroArch) and Godot/Ren'Py."""
+        # 1. Switch Yuzu-family: Yuzu, Sudachi, Suyu, Eden
+        for emu_dir, emu_label in (
+            ("yuzu", "Yuzu"),
+            ("sudachi", "Sudachi"),
+            ("suyu", "Suyu"),
+            ("eden", "Eden"),
+        ):
+            self._scan_yuzu_like_save_root(
+                self.roots.roaming_appdata / emu_dir / "nand" / "user" / "save",
+                emu_label,
+                f"Roaming/{emu_dir}",
+                anchor=self.roots.roaming_appdata,
+            )
+
+        # 2. Nintendo 3DS: Citra, Azahar, Lime3DS (%APPDATA%\<emu>\sdmc\Nintendo 3DS)
+        for emu_folder, emu_label in (("Citra", "Citra"), ("Azahar", "Azahar"), ("Lime3DS", "Lime3DS")):
+            root_3ds = self.roots.roaming_appdata / emu_folder / "sdmc" / "Nintendo 3DS"
+            if not _is_safe_real_dir(root_3ds, self.roots.roaming_appdata) or self._is_inside_excluded(root_3ds):
+                continue
+            found_3ds_titles = False
+            try:
+                for id0_de in sorted(os.scandir(root_3ds), key=lambda x: x.name.lower()):
+                    if not _entry_is_dir(id0_de) or is_reparse_or_link(id0_de) or id0_de.name.startswith("."):
+                        continue
+                    for id1_de in sorted(os.scandir(id0_de.path), key=lambda x: x.name.lower()):
+                        if not _entry_is_dir(id1_de) or is_reparse_or_link(id1_de) or id1_de.name.startswith("."):
+                            continue
+                        id1_path = Path(id1_de.path)
+                        title_root = id1_path / "title"
+                        if not _is_safe_real_dir(title_root, id1_path):
+                            continue
+                        for high_de in sorted(os.scandir(title_root), key=lambda x: x.name.lower()):
+                            if not _entry_is_dir(high_de) or is_reparse_or_link(high_de) or high_de.name.startswith("."):
+                                continue
+                            for low_de in sorted(os.scandir(high_de.path), key=lambda x: x.name.lower()):
+                                if (
+                                    not _entry_is_dir(low_de)
+                                    or is_reparse_or_link(low_de)
+                                    or self._is_inside_excluded(low_de.path)
+                                    or low_de.name.startswith(".")
+                                    or is_ignored_temp_or_safety_dir(low_de.name)
+                                ):
+                                    continue
+                                low_path = Path(low_de.path)
+                                if not self._dir_has_any_content(low_path):
+                                    continue
+                                tid_full = (high_de.name + low_de.name).lower()
+                                tid_low = low_de.name.lower()
+                                pretty, appid = _resolve_console_title_name(
+                                    (tid_full, tid_low),
+                                    f"3DS Title {low_de.name.upper()}",
+                                )
+                                self._add_entry(
+                                    f"{pretty} ({emu_label}/sdmc)",
+                                    low_path,
+                                    SourceType.EMULATOR,
+                                    f"Roaming/{emu_folder}",
+                                    appid=appid,
+                                )
+                                found_3ds_titles = True
+            except OSError:
+                pass
+            if not found_3ds_titles and self._dir_has_any_content(root_3ds):
+                self._add_entry(
+                    f"Nintendo 3DS ({emu_label}/sdmc)",
+                    root_3ds,
+                    SourceType.EMULATOR,
+                    f"Roaming/{emu_folder}",
+                )
+
+        # 3. Ryujinx: %APPDATA%\Ryujinx\bis\user\save\<SaveID>
         ryujinx_save_root = self.roots.roaming_appdata / "Ryujinx" / "bis" / "user" / "save"
-        if _safe_is_dir(ryujinx_save_root) and not is_reparse_or_link(ryujinx_save_root):
+        if _is_safe_real_dir(ryujinx_save_root, self.roots.roaming_appdata):
             try:
                 for slot_dir in sorted(os.scandir(ryujinx_save_root), key=lambda x: x.name.lower()):
                     if (
-                        not slot_dir.is_dir(follow_symlinks=False)
+                        not _entry_is_dir(slot_dir)
                         or is_reparse_or_link(slot_dir)
+                        or self._is_inside_excluded(slot_dir.path)
+                        or slot_dir.name.startswith(".")
                         or is_ignored_temp_or_safety_dir(slot_dir.name)
                     ):
                         continue
                     slot_path = Path(slot_dir.path)
                     if not self._dir_has_any_content(slot_path):
                         continue
-                    pretty, appid = resolve_canonical_game_info(slot_dir.name.lower())
-                    if pretty.lower() == slot_dir.name.lower():
-                        pretty = f"Switch Save {slot_dir.name}"
+                    pretty, appid = _resolve_console_title_name(
+                        (slot_dir.name,),
+                        f"Switch Save {slot_dir.name}",
+                    )
                     self._add_entry(
                         f"{pretty} (Ryujinx)",
                         slot_path,
@@ -1468,18 +2514,546 @@ class SaveDiscovery:
             except OSError:
                 pass
 
+        # 4. Dolphin Emulator (GameCube & Wii)
+        dolphin_roots: List[Tuple[Path, Path, str]] = [
+            (d / "Dolphin Emulator", d, "Documents/Dolphin Emulator") for d in self.roots.document_roots()
+        ] + [(self.roots.roaming_appdata / "Dolphin Emulator", self.roots.roaming_appdata, "Roaming/Dolphin Emulator")]
+        seen_dolphin: Set[str] = set()
+        for dol_root, dol_anchor, dol_lbl in dolphin_roots:
+            if not _is_safe_real_dir(dol_root, dol_anchor) or self._is_inside_excluded(dol_root):
+                continue
+            dk = normalize_path_key(dol_root)
+            if dk in seen_dolphin:
+                continue
+            seen_dolphin.add(dk)
+
+            gc_dir = dol_root / "GC"
+            if _is_safe_real_dir(gc_dir, dol_root) and not self._is_inside_excluded(gc_dir):
+                found_gc = False
+                try:
+                    for reg_de in sorted(os.scandir(gc_dir), key=lambda x: x.name.lower()):
+                        if (
+                            not _entry_is_dir(reg_de)
+                            or is_reparse_or_link(reg_de)
+                            or self._is_inside_excluded(reg_de.path)
+                            or reg_de.name.startswith(".")
+                            or is_ignored_temp_or_safety_dir(reg_de.name)
+                        ):
+                            continue
+                        reg_path = Path(reg_de.path)
+                        if self._dir_has_any_content(reg_path):
+                            self._add_entry(
+                                f"Dolphin GameCube (Dolphin/GC/{reg_de.name})",
+                                reg_path,
+                                SourceType.EMULATOR,
+                                dol_lbl,
+                            )
+                            found_gc = True
+                except OSError:
+                    pass
+                if not found_gc and self._dir_has_any_content(gc_dir):
+                    self._add_entry(
+                        "Dolphin GameCube (Dolphin/GC)",
+                        gc_dir,
+                        SourceType.EMULATOR,
+                        dol_lbl,
+                    )
+
+            wii_dir = dol_root / "Wii"
+            wii_title = wii_dir / "title"
+            found_wii = False
+            if _is_safe_real_dir(wii_title, dol_root) and not self._is_inside_excluded(wii_title):
+                try:
+                    for high_de in sorted(os.scandir(wii_title), key=lambda x: x.name.lower()):
+                        if not _entry_is_dir(high_de) or is_reparse_or_link(high_de) or high_de.name.startswith("."):
+                            continue
+                        if high_de.name.lower() == "00000001":
+                            continue
+                        for low_de in sorted(os.scandir(high_de.path), key=lambda x: x.name.lower()):
+                            if (
+                                not _entry_is_dir(low_de)
+                                or is_reparse_or_link(low_de)
+                                or self._is_inside_excluded(low_de.path)
+                                or low_de.name.startswith(".")
+                                or is_ignored_temp_or_safety_dir(low_de.name)
+                            ):
+                                continue
+                            tpath = Path(low_de.path)
+                            if not self._dir_has_any_content(tpath):
+                                continue
+                            tid_full = (high_de.name + low_de.name).lower()
+                            tid_low = low_de.name.lower()
+                            pretty, appid = _resolve_console_title_name(
+                                (tid_full, tid_low),
+                                f"Wii Title {low_de.name.upper()}",
+                            )
+                            self._add_entry(
+                                f"{pretty} (Dolphin/Wii)",
+                                tpath,
+                                SourceType.EMULATOR,
+                                dol_lbl,
+                                appid=appid,
+                            )
+                            found_wii = True
+                except OSError:
+                    pass
+            if not found_wii and _is_safe_real_dir(wii_dir, dol_root) and not self._is_inside_excluded(wii_dir) and self._dir_has_any_content(wii_dir):
+                self._add_entry(
+                    "Dolphin Wii (Dolphin/Wii)",
+                    wii_dir,
+                    SourceType.EMULATOR,
+                    dol_lbl,
+                )
+
+        # 5. PCSX2 (memcards & sstates)
+        pcsx2_roots: List[Tuple[Path, Path, str]] = [
+            (d / "PCSX2", d, "Documents/PCSX2") for d in self.roots.document_roots()
+        ] + [(self.roots.roaming_appdata / "PCSX2", self.roots.roaming_appdata, "Roaming/PCSX2")]
+        seen_pcsx2: Set[str] = set()
+        for p2_root, p2_anchor, p2_lbl in pcsx2_roots:
+            if not _is_safe_real_dir(p2_root, p2_anchor) or self._is_inside_excluded(p2_root):
+                continue
+            pk = normalize_path_key(p2_root)
+            if pk in seen_pcsx2:
+                continue
+            seen_pcsx2.add(pk)
+            for sub_name, disp in (("memcards", "PCSX2 Memory Cards (PCSX2)"), ("sstates", "PCSX2 Save States (PCSX2)")):
+                sub_p = p2_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, p2_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, p2_lbl)
+
+        portable_cands = self._iter_portable_candidates(game_library_roots)
+
+        # 6. RPCS3 (roaming + portable)
+        rpcs3_roots: List[Tuple[Path, Path, str]] = [
+            (self.roots.roaming_appdata / "rpcs3", self.roots.roaming_appdata, "Roaming/rpcs3")
+        ]
+        for cand in portable_cands:
+            hdd_home = cand / "dev_hdd0" / "home"
+            if _is_safe_real_dir(hdd_home, cand):
+                rpcs3_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_rpcs3: Set[str] = set()
+        for rp_root, rp_anchor, rp_lbl in rpcs3_roots:
+            home_dir = rp_root / "dev_hdd0" / "home"
+            if not _is_safe_real_dir(home_dir, rp_anchor) or self._is_inside_excluded(home_dir):
+                continue
+            hk = normalize_path_key(home_dir)
+            if hk in seen_rpcs3:
+                continue
+            seen_rpcs3.add(hk)
+            try:
+                for uid_de in sorted(os.scandir(home_dir), key=lambda x: x.name.lower()):
+                    if not _entry_is_dir(uid_de) or is_reparse_or_link(uid_de) or uid_de.name.startswith("."):
+                        continue
+                    uid_path = Path(uid_de.path)
+                    savedata_dir = uid_path / "savedata"
+                    if not _is_safe_real_dir(savedata_dir, uid_path) or self._is_inside_excluded(savedata_dir):
+                        continue
+                    for tid_de in sorted(os.scandir(savedata_dir), key=lambda x: x.name.lower()):
+                        if (
+                            not _entry_is_dir(tid_de)
+                            or is_reparse_or_link(tid_de)
+                            or self._is_inside_excluded(tid_de.path)
+                            or tid_de.name.startswith(".")
+                            or is_ignored_temp_or_safety_dir(tid_de.name)
+                        ):
+                            continue
+                        tpath = Path(tid_de.path)
+                        if not self._dir_has_any_content(tpath):
+                            continue
+                        pretty, appid = _resolve_console_title_name(
+                            (tid_de.name,),
+                            f"PS3 Save {tid_de.name}",
+                        )
+                        self._add_entry(
+                            f"{pretty} (RPCS3/{uid_de.name})",
+                            tpath,
+                            SourceType.EMULATOR,
+                            rp_lbl,
+                            appid=appid,
+                        )
+            except OSError:
+                pass
+
+        # 7. PPSSPP (Documents, Roaming, portable)
+        ppsspp_savedata_roots: List[Tuple[Path, Path, str]] = [
+            (d / "PPSSPP" / "PSP" / "SAVEDATA", d, "Documents/PPSSPP") for d in self.roots.document_roots()
+        ] + [(self.roots.roaming_appdata / "PPSSPP" / "PSP" / "SAVEDATA", self.roots.roaming_appdata, "Roaming/PPSSPP")]
+        for cand in portable_cands:
+            has_exe = _safe_is_file(cand / "PPSSPPWindows64.exe") or _safe_is_file(cand / "PPSSPPWindows.exe")
+            mem_sd = cand / "memstick" / "PSP" / "SAVEDATA"
+            direct_sd = cand / "PSP" / "SAVEDATA"
+            if _is_safe_real_dir(mem_sd, cand):
+                ppsspp_savedata_roots.append((mem_sd, cand, f"Portatile/{cand.name}"))
+            elif has_exe and _is_safe_real_dir(direct_sd, cand):
+                ppsspp_savedata_roots.append((direct_sd, cand, f"Portatile/{cand.name}"))
+        seen_ppsspp: Set[str] = set()
+        for sd_dir, sd_anchor, psp_lbl in ppsspp_savedata_roots:
+            if not _is_safe_real_dir(sd_dir, sd_anchor) or self._is_inside_excluded(sd_dir):
+                continue
+            sk = normalize_path_key(sd_dir)
+            if sk in seen_ppsspp:
+                continue
+            seen_ppsspp.add(sk)
+            try:
+                for gid_de in sorted(os.scandir(sd_dir), key=lambda x: x.name.lower()):
+                    if (
+                        not _entry_is_dir(gid_de)
+                        or is_reparse_or_link(gid_de)
+                        or self._is_inside_excluded(gid_de.path)
+                        or gid_de.name.startswith(".")
+                        or is_ignored_temp_or_safety_dir(gid_de.name)
+                    ):
+                        continue
+                    gpath = Path(gid_de.path)
+                    if not self._dir_has_any_content(gpath):
+                        continue
+                    pretty, appid = _resolve_console_title_name(
+                        (gid_de.name,),
+                        f"PSP Save {gid_de.name}",
+                    )
+                    self._add_entry(
+                        f"{pretty} (PPSSPP)",
+                        gpath,
+                        SourceType.EMULATOR,
+                        psp_lbl,
+                        appid=appid,
+                    )
+            except OSError:
+                pass
+
+        # 8. Cemu (roaming + portable)
+        cemu_roots: List[Tuple[Path, Path, str]] = [
+            (self.roots.roaming_appdata / "Cemu", self.roots.roaming_appdata, "Roaming/Cemu")
+        ]
+        for cand in portable_cands:
+            mlc_save = cand / "mlc01" / "usr" / "save"
+            if _is_safe_real_dir(mlc_save, cand):
+                cemu_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_cemu: Set[str] = set()
+        for cm_root, cm_anchor, cm_lbl in cemu_roots:
+            save_root = cm_root / "mlc01" / "usr" / "save"
+            if not _is_safe_real_dir(save_root, cm_anchor) or self._is_inside_excluded(save_root):
+                continue
+            ck = normalize_path_key(save_root)
+            if ck in seen_cemu:
+                continue
+            seen_cemu.add(ck)
+            try:
+                for high_de in sorted(os.scandir(save_root), key=lambda x: x.name.lower()):
+                    if not _entry_is_dir(high_de) or is_reparse_or_link(high_de) or high_de.name.startswith("."):
+                        continue
+                    for low_de in sorted(os.scandir(high_de.path), key=lambda x: x.name.lower()):
+                        if (
+                            not _entry_is_dir(low_de)
+                            or is_reparse_or_link(low_de)
+                            or self._is_inside_excluded(low_de.path)
+                            or low_de.name.startswith(".")
+                            or is_ignored_temp_or_safety_dir(low_de.name)
+                        ):
+                            continue
+                        low_path = Path(low_de.path)
+                        tid_full = (high_de.name + low_de.name).lower()
+                        tid_low = low_de.name.lower()
+                        pretty, appid = _resolve_console_title_name(
+                            (tid_full, tid_low),
+                            f"Wii U Title {low_de.name.upper()}",
+                        )
+
+                        user_dir = low_path / "user"
+                        found_user = False
+                        if _is_safe_real_dir(user_dir, low_path) and not self._is_inside_excluded(user_dir):
+                            try:
+                                for uid_de in sorted(os.scandir(user_dir), key=lambda x: x.name.lower()):
+                                    if (
+                                        not _entry_is_dir(uid_de)
+                                        or is_reparse_or_link(uid_de)
+                                        or self._is_inside_excluded(uid_de.path)
+                                        or uid_de.name.startswith(".")
+                                        or is_ignored_temp_or_safety_dir(uid_de.name)
+                                    ):
+                                        continue
+                                    upath = Path(uid_de.path)
+                                    if self._dir_has_any_content(upath):
+                                        self._add_entry(
+                                            f"{pretty} (Cemu/{uid_de.name})",
+                                            upath,
+                                            SourceType.EMULATOR,
+                                            cm_lbl,
+                                            appid=appid,
+                                        )
+                                        found_user = True
+                            except OSError:
+                                pass
+                        if not found_user and self._dir_has_any_content(low_path):
+                            self._add_entry(
+                                f"{pretty} (Cemu)",
+                                low_path,
+                                SourceType.EMULATOR,
+                                cm_lbl,
+                                appid=appid,
+                            )
+            except OSError:
+                pass
+
+        # 9. RetroArch (saves & states roaming + portable)
+        retro_roots: List[Tuple[Path, Path, str]] = [
+            (self.roots.roaming_appdata / "RetroArch", self.roots.roaming_appdata, "Roaming/RetroArch")
+        ]
+        for cand in portable_cands:
+            if _safe_is_file(cand / "retroarch.cfg") or _safe_is_file(cand / "retroarch.exe"):
+                retro_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_retro: Set[str] = set()
+        for ra_root, ra_anchor, ra_lbl in retro_roots:
+            if not _is_safe_real_dir(ra_root, ra_anchor) or self._is_inside_excluded(ra_root):
+                continue
+            rk = normalize_path_key(ra_root)
+            if rk in seen_retro:
+                continue
+            seen_retro.add(rk)
+            for sub_name, disp in (("saves", "RetroArch Saves (RetroArch)"), ("states", "RetroArch Save States (RetroArch)")):
+                sub_p = ra_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, ra_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, ra_lbl)
+
         # Godot & Ren'Py dedicated per-game user save roots
         self._scan_engine_per_game_root(
             self.roots.roaming_appdata / "Godot" / "app_userdata",
             engine_tag="Godot",
             root_label="Roaming/Godot",
+            anchor=self.roots.roaming_appdata,
         )
         self._scan_engine_per_game_root(
             self.roots.roaming_appdata / "RenPy",
             engine_tag="Ren'Py",
             root_label="Roaming/RenPy",
             skip_names={"launcher", "persistent", "sync", "backups", "temp", "tmp"},
+            anchor=self.roots.roaming_appdata,
         )
+
+        # 10. Structural auto-detection of unknown/future console emulator forks (Switch, 3DS, Wii U, PS3)
+        self._discover_structural_emulator_forks()
+
+    def _discover_structural_emulator_forks(self) -> None:
+        """Detect future/unlisted console emulator forks structurally via unmistakable NAND/SDMC/HDD save layouts."""
+        for base_dir, base_lbl in (
+            (self.roots.roaming_appdata, "Roaming"),
+            (self.roots.local_appdata, "AppData/Local"),
+        ):
+            if not _safe_is_dir(base_dir) or is_reparse_or_link(base_dir) or self._is_inside_excluded(base_dir):
+                continue
+            try:
+                subdirs = sorted(os.scandir(base_dir), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for item in subdirs:
+                if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
+                    continue
+                low = item.name.lower()
+                if (
+                    low in IGNORED_VENDOR_NAMES
+                    or low in DEDICATED_SCANNER_ROOTS
+                    or low in _IGNORED_BEDROCK_CONTAINERS
+                    or low.startswith(".")
+                    or is_ignored_temp_or_safety_dir(item.name)
+                ):
+                    continue
+                item_path = Path(item.path)
+                if normalize_path_key(item_path) in self._dynamic_dedicated_roots:
+                    continue
+                if self._overlaps_seen_path(item_path):
+                    continue
+
+                emu_name = humanize_folder_name(item.name)
+                root_lbl = f"{base_lbl}/{item.name}"
+
+                yuzu_save = item_path / "nand" / "user" / "save"
+                if _is_safe_real_dir(yuzu_save, item_path) and not self._is_inside_excluded(yuzu_save):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+                    self._scan_yuzu_like_save_root(yuzu_save, f"Switch: {emu_name}", root_lbl, anchor=item_path)
+                    continue
+
+                ryu_save = item_path / "bis" / "user" / "save"
+                if _is_safe_real_dir(ryu_save, item_path) and not self._is_inside_excluded(ryu_save):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+                    try:
+                        for slot_dir in sorted(os.scandir(ryu_save), key=lambda x: x.name.lower()):
+                            if (
+                                not _entry_is_dir(slot_dir)
+                                or is_reparse_or_link(slot_dir)
+                                or self._is_inside_excluded(slot_dir.path)
+                                or slot_dir.name.startswith(".")
+                                or is_ignored_temp_or_safety_dir(slot_dir.name)
+                            ):
+                                continue
+                            slot_path = Path(slot_dir.path)
+                            if not self._dir_has_any_content(slot_path):
+                                continue
+                            pretty, appid = _resolve_console_title_name(
+                                (slot_dir.name,), f"Switch Save {slot_dir.name}"
+                            )
+                            self._add_entry(
+                                f"{pretty} (Switch: {emu_name})",
+                                slot_path,
+                                SourceType.EMULATOR,
+                                root_lbl,
+                                appid=appid,
+                            )
+                    except OSError:
+                        pass
+                    continue
+
+                root_3ds = item_path / "sdmc" / "Nintendo 3DS"
+                if _is_safe_real_dir(root_3ds, item_path) and not self._is_inside_excluded(root_3ds):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+                    found_3ds = False
+                    try:
+                        for id0_de in sorted(os.scandir(root_3ds), key=lambda x: x.name.lower()):
+                            if not _entry_is_dir(id0_de) or is_reparse_or_link(id0_de) or id0_de.name.startswith("."):
+                                continue
+                            for id1_de in sorted(os.scandir(id0_de.path), key=lambda x: x.name.lower()):
+                                if not _entry_is_dir(id1_de) or is_reparse_or_link(id1_de) or id1_de.name.startswith("."):
+                                    continue
+                                title_root = Path(id1_de.path) / "title"
+                                if not _is_safe_real_dir(title_root, Path(id1_de.path)):
+                                    continue
+                                for high_de in sorted(os.scandir(title_root), key=lambda x: x.name.lower()):
+                                    if not _entry_is_dir(high_de) or is_reparse_or_link(high_de) or high_de.name.startswith("."):
+                                        continue
+                                    for low_de in sorted(os.scandir(high_de.path), key=lambda x: x.name.lower()):
+                                        if (
+                                            not _entry_is_dir(low_de)
+                                            or is_reparse_or_link(low_de)
+                                            or self._is_inside_excluded(low_de.path)
+                                            or low_de.name.startswith(".")
+                                            or is_ignored_temp_or_safety_dir(low_de.name)
+                                        ):
+                                            continue
+                                        low_path = Path(low_de.path)
+                                        if not self._dir_has_any_content(low_path):
+                                            continue
+                                        tid_full = (high_de.name + low_de.name).lower()
+                                        tid_low = low_de.name.lower()
+                                        pretty, appid = _resolve_console_title_name(
+                                            (tid_full, tid_low), f"3DS Title {low_de.name.upper()}"
+                                        )
+                                        self._add_entry(
+                                            f"{pretty} (3DS: {emu_name}/sdmc)",
+                                            low_path,
+                                            SourceType.EMULATOR,
+                                            root_lbl,
+                                            appid=appid,
+                                        )
+                                        found_3ds = True
+                    except OSError:
+                        pass
+                    if not found_3ds and self._dir_has_any_content(root_3ds):
+                        self._add_entry(
+                            f"Nintendo 3DS (3DS: {emu_name}/sdmc)",
+                            root_3ds,
+                            SourceType.EMULATOR,
+                            root_lbl,
+                        )
+                    continue
+
+                cemu_save = item_path / "mlc01" / "usr" / "save"
+                if _is_safe_real_dir(cemu_save, item_path) and not self._is_inside_excluded(cemu_save):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+                    try:
+                        for high_de in sorted(os.scandir(cemu_save), key=lambda x: x.name.lower()):
+                            if not _entry_is_dir(high_de) or is_reparse_or_link(high_de) or high_de.name.startswith("."):
+                                continue
+                            for low_de in sorted(os.scandir(high_de.path), key=lambda x: x.name.lower()):
+                                if (
+                                    not _entry_is_dir(low_de)
+                                    or is_reparse_or_link(low_de)
+                                    or self._is_inside_excluded(low_de.path)
+                                    or low_de.name.startswith(".")
+                                    or is_ignored_temp_or_safety_dir(low_de.name)
+                                ):
+                                    continue
+                                low_path = Path(low_de.path)
+                                tid_full = (high_de.name + low_de.name).lower()
+                                tid_low = low_de.name.lower()
+                                pretty, appid = _resolve_console_title_name(
+                                    (tid_full, tid_low), f"Wii U Title {low_de.name.upper()}"
+                                )
+                                user_dir = low_path / "user"
+                                found_user = False
+                                if _is_safe_real_dir(user_dir, low_path) and not self._is_inside_excluded(user_dir):
+                                    for uid_de in sorted(os.scandir(user_dir), key=lambda x: x.name.lower()):
+                                        if (
+                                            not _entry_is_dir(uid_de)
+                                            or is_reparse_or_link(uid_de)
+                                            or self._is_inside_excluded(uid_de.path)
+                                            or uid_de.name.startswith(".")
+                                            or is_ignored_temp_or_safety_dir(uid_de.name)
+                                        ):
+                                            continue
+                                        upath = Path(uid_de.path)
+                                        if self._dir_has_any_content(upath):
+                                            self._add_entry(
+                                                f"{pretty} (Wii U: {emu_name}/{uid_de.name})",
+                                                upath,
+                                                SourceType.EMULATOR,
+                                                root_lbl,
+                                                appid=appid,
+                                            )
+                                            found_user = True
+                                if not found_user and self._dir_has_any_content(low_path):
+                                    self._add_entry(
+                                        f"{pretty} (Wii U: {emu_name})",
+                                        low_path,
+                                        SourceType.EMULATOR,
+                                        root_lbl,
+                                        appid=appid,
+                                    )
+                    except OSError:
+                        pass
+                    continue
+
+                rpcs3_home = item_path / "dev_hdd0" / "home"
+                if _is_safe_real_dir(rpcs3_home, item_path) and not self._is_inside_excluded(rpcs3_home):
+                    self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+                    try:
+                        for uid_de in sorted(os.scandir(rpcs3_home), key=lambda x: x.name.lower()):
+                            if not _entry_is_dir(uid_de) or is_reparse_or_link(uid_de) or uid_de.name.startswith("."):
+                                continue
+                            savedata_dir = Path(uid_de.path) / "savedata"
+                            if not _is_safe_real_dir(savedata_dir, Path(uid_de.path)) or self._is_inside_excluded(savedata_dir):
+                                continue
+                            for tid_de in sorted(os.scandir(savedata_dir), key=lambda x: x.name.lower()):
+                                if (
+                                    not _entry_is_dir(tid_de)
+                                    or is_reparse_or_link(tid_de)
+                                    or self._is_inside_excluded(tid_de.path)
+                                    or tid_de.name.startswith(".")
+                                    or is_ignored_temp_or_safety_dir(tid_de.name)
+                                ):
+                                    continue
+                                tpath = Path(tid_de.path)
+                                if not self._dir_has_any_content(tpath):
+                                    continue
+                                pretty, appid = _resolve_console_title_name(
+                                    (tid_de.name,), f"PS3 Save {tid_de.name}"
+                                )
+                                self._add_entry(
+                                    f"{pretty} (PS3: {emu_name}/{uid_de.name})",
+                                    tpath,
+                                    SourceType.EMULATOR,
+                                    root_lbl,
+                                    appid=appid,
+                                )
+                    except OSError:
+                        pass
 
     def _scan_engine_per_game_root(
         self,
@@ -1488,9 +3062,10 @@ class SaveDiscovery:
         engine_tag: str,
         root_label: str,
         skip_names: Optional[Set[str]] = None,
+        anchor: Optional[Path] = None,
     ) -> None:
         """Scan an engine-managed save root (Godot / Ren'Py) into individual game entries."""
-        if not _safe_is_dir(root):
+        if not _is_safe_real_dir(root, anchor) or self._is_inside_excluded(root):
             return
         excluded = (skip_names or set()) | NON_GAME_STUDIO_SUBFOLDERS
         try:
@@ -1498,7 +3073,7 @@ class SaveDiscovery:
         except OSError:
             return
         for item in subdirs:
-            if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
+            if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
                 continue
             low = item.name.lower()
             if low.startswith(".") or low in excluded or is_ignored_temp_or_safety_dir(item.name):
@@ -1530,7 +3105,7 @@ class SaveDiscovery:
         for item in entries:
             if is_reparse_or_link(item):
                 continue
-            if item.is_dir(follow_symlinks=False):
+            if _entry_is_dir(item):
                 has_subdirs = True
                 name = item.name
                 sub_path = Path(item.path)
@@ -1555,7 +3130,7 @@ class SaveDiscovery:
                     self._add_or_descend_emulator_subfolder(
                         sub_path, emu_label, root_label, is_steam_appid=is_steam_appid
                     )
-            elif item.is_file(follow_symlinks=False):
+            elif _entry_is_file(item):
                 if item.name.lower() not in ("steam_id.txt", "account_name.txt", "user_steam_id.txt"):
                     has_root_files = True
 
@@ -1573,7 +3148,7 @@ class SaveDiscovery:
     ) -> None:
         try:
             with os.scandir(path) as it:
-                children = [c for c in it if c.is_dir(follow_symlinks=False)]
+                children = [c for c in it if _entry_is_dir(c) and not is_reparse_or_link(c)]
         except OSError:
             children = []
         numeric_children = [c for c in children if c.name.isdigit()] if is_steam_appid else []
@@ -1600,7 +3175,9 @@ class SaveDiscovery:
     # ------------------------------------------------------------------
     # 3. Portable emulators inside game install folders ("percorso dell'app")
     # ------------------------------------------------------------------
-    def _discover_in_game_library(self, library_root: Path) -> None:
+    def _discover_in_game_library(
+        self, library_root: Path, probed_install_keys: Optional[Set[str]] = None
+    ) -> None:
         if self._is_inside_excluded(library_root) or is_reparse_or_link(library_root):
             return
         try:
@@ -1608,7 +3185,7 @@ class SaveDiscovery:
                 game_dirs = [
                     Path(e.path)
                     for e in it
-                    if e.is_dir(follow_symlinks=False)
+                    if _entry_is_dir(e)
                     and not is_reparse_or_link(e)
                     and not self._is_inside_excluded(e.path)
                     and e.name.lower()
@@ -1627,15 +3204,28 @@ class SaveDiscovery:
             return
 
         for game_dir in game_dirs:
+            gkey = normalize_path_key(game_dir)
+            if probed_install_keys is not None:
+                if gkey in probed_install_keys:
+                    continue
+                probed_install_keys.add(gkey)
             try:
                 self._inspect_single_game_install_dir(game_dir)
             except OSError:
                 continue
 
-    def _inspect_single_game_install_dir(self, game_dir: Path) -> None:
+    def _inspect_single_game_install_dir(
+        self, game_dir: Path, *, display_name_override: Optional[str] = None
+    ) -> None:
         if self._is_inside_excluded(game_dir) or is_reparse_or_link(game_dir):
             return
-        pretty_game_name, catalog_appid = resolve_canonical_game_info(game_dir.name)
+        if display_name_override:
+            pretty_game_name, catalog_appid = resolve_canonical_game_info(display_name_override)
+            if not catalog_appid:
+                _, dir_appid = resolve_canonical_game_info(game_dir.name)
+                catalog_appid = dir_appid
+        else:
+            pretty_game_name, catalog_appid = resolve_canonical_game_info(game_dir.name)
         appid_hint = self._read_steam_appid_txt(game_dir) or catalog_appid
 
         # Check root and common binary subdirectories (depth <= 2) for emulator configs
@@ -1643,7 +3233,7 @@ class SaveDiscovery:
         try:
             with os.scandir(game_dir) as it1:
                 for d1 in it1:
-                    if not d1.is_dir(follow_symlinks=False) or is_reparse_or_link(d1) or self._is_inside_excluded(d1.path):
+                    if not _entry_is_dir(d1) or is_reparse_or_link(d1) or self._is_inside_excluded(d1.path):
                         continue
                     d1_path = Path(d1.path)
                     if d1.name.lower() in ("bin", "binaries", "win64", "x64", "x86", "engine", "game"):
@@ -1652,7 +3242,7 @@ class SaveDiscovery:
                             with os.scandir(d1_path) as it2:
                                 for d2 in it2:
                                     if (
-                                        d2.is_dir(follow_symlinks=False)
+                                        _entry_is_dir(d2)
                                         and not is_reparse_or_link(d2)
                                         and not self._is_inside_excluded(d2.path)
                                         and d2.name.lower()
@@ -1700,9 +3290,9 @@ class SaveDiscovery:
     ) -> None:
         # A. Goldberg local_save.txt / configs.user.ini
         steam_settings = probe_dir / "steam_settings"
-        if _safe_is_dir(steam_settings):
+        if _safe_is_dir(steam_settings) and not is_reparse_or_link(steam_settings):
             local_save_txt = steam_settings / "local_save.txt"
-            if _safe_is_file(local_save_txt):
+            if _safe_is_file(local_save_txt) and not is_reparse_or_link(local_save_txt):
                 target = self._resolve_goldberg_local_save(local_save_txt, probe_dir, game_dir, appid_hint)
                 if target is not None:
                     found_explicit_paths.append(target.resolve())
@@ -1715,7 +3305,7 @@ class SaveDiscovery:
                         notes="Rilevato tramite steam_settings/local_save.txt",
                     )
             configs_user_ini = steam_settings / "configs.user.ini"
-            if _safe_is_file(configs_user_ini):
+            if _safe_is_file(configs_user_ini) and not is_reparse_or_link(configs_user_ini):
                 target = self._extract_ini_save_path(
                     configs_user_ini, ("local_save_path",), probe_dir, game_dir, appid_hint
                 )
@@ -1742,7 +3332,7 @@ class SaveDiscovery:
         )
         for ini_name, emu_tag, keys in ini_specs:
             ini_file = probe_dir / ini_name
-            if _safe_is_file(ini_file):
+            if _safe_is_file(ini_file) and not is_reparse_or_link(ini_file):
                 target = self._extract_ini_save_path(ini_file, keys, probe_dir, game_dir, appid_hint)
                 if target is not None:
                     found_explicit_paths.append(target.resolve())
@@ -1766,7 +3356,7 @@ class SaveDiscovery:
         # C. Known portable save folders inside probe_dir (skip if ancestor/child of explicit INI path or seen path)
         for sub_name in PORTABLE_SAVE_DIR_NAMES:
             candidate = probe_dir / sub_name
-            if not _safe_is_dir(candidate):
+            if not _safe_is_dir(candidate) or is_reparse_or_link(candidate):
                 continue
             cand_res = candidate.resolve()
             if any(
@@ -1790,7 +3380,7 @@ class SaveDiscovery:
     def _read_steam_appid_txt(game_dir: Path) -> Optional[str]:
         p = game_dir / "steam_appid.txt"
         try:
-            if p.is_file():
+            if _safe_is_file(p) and not is_reparse_or_link(p):
                 val = p.read_text(encoding="utf-8", errors="ignore").strip()
                 if val.isdigit():
                     return val
@@ -1805,7 +3395,9 @@ class SaveDiscovery:
         game_dir: Path,
         appid_hint: Optional[str] = None,
     ) -> Optional[Path]:
-        """Reject drive roots, game_dir ancestors, Windows profile roots, and shared multi-game emulator roots."""
+        """Reject drive roots, game_dir ancestors, Windows/OneDrive/profile roots, and shared multi-game containers."""
+        if is_reparse_or_link(target):
+            return None
         try:
             res = target.resolve()
             gd_res = game_dir.resolve()
@@ -1813,41 +3405,129 @@ class SaveDiscovery:
         except OSError:
             return None
 
-        if not res.is_dir() or res.parent == res:
+        if not _safe_is_dir(res) or is_reparse_or_link(res) or res.parent == res:
             return None
         if res == gd_res or res in gd_res.parents or res == pd_res or res in pd_res.parents:
             return None
+        if self._overlaps_excluded(res):
+            return None
 
         res_norm = normalize_path_key(res)
-        forbidden_exact: Set[str] = set()
-        for base_p in (
+
+        # Subtree-block WINDIR / SystemRoot / <SystemDrive>\Windows
+        sys_drive = (os.environ.get("SystemDrive") or "").strip().rstrip("\\/").upper()
+        if not sys_drive:
+            win_env = (os.environ.get("WINDIR") or os.environ.get("SystemRoot") or "").strip()
+            if win_env:
+                sys_drive = Path(win_env).drive.upper()
+        if not sys_drive:
+            sys_drive = "C:"
+        for wc in (
+            os.environ.get("WINDIR", "").strip(),
+            os.environ.get("SystemRoot", "").strip(),
+            f"{sys_drive}\\Windows" if os.name == "nt" else "",
+        ):
+            if not wc:
+                continue
+            wp = Path(wc)
+            try:
+                w_res = wp.resolve()
+            except OSError:
+                w_res = wp
+            w_norm = normalize_path_key(w_res)
+            if (
+                res == w_res
+                or w_res in res.parents
+                or res in w_res.parents
+                or res_norm == w_norm
+                or res_norm.startswith(w_norm + os.sep)
+            ):
+                return None
+
+        protected_roots: List[Path] = [
             self.roots.user_profile,
-            self.roots.documents,
-            self.roots.documents / "My Games",
+            self.roots.user_profile.parent,
             self.roots.local_appdata,
+            self.roots.local_appdata.parent,
             self.roots.local_appdata / "My Games",
             self.roots.locallow_appdata,
             self.roots.roaming_appdata,
             self.roots.roaming_appdata / "Steam",
             self.roots.saved_games,
             self.roots.public_documents,
+            self.roots.public_documents.parent,
             self.roots.public_documents / "Steam",
             self.roots.program_files_x86,
             self.roots.program_files,
+        ]
+        if self.roots.program_data is not None:
+            protected_roots.append(self.roots.program_data)
+        for docs_root in self.roots.document_roots():
+            protected_roots.extend(
+                [
+                    docs_root,
+                    docs_root / "My Games",
+                    docs_root / "Rockstar Games",
+                ]
+            )
+        od_root = detect_onedrive_root()
+        if od_root is not None:
+            protected_roots.extend(
+                [
+                    od_root,
+                    od_root / "Documents",
+                    od_root / "Documents" / "My Games",
+                    od_root / "Documents" / "Rockstar Games",
+                ]
+            )
+        for env_k in (
+            "ProgramData",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PUBLIC",
+            "OneDrive",
+            "OneDriveConsumer",
+            "OneDriveCommercial",
         ):
-            try:
-                forbidden_exact.add(normalize_path_key(base_p.resolve()))
-            except OSError:
-                forbidden_exact.add(normalize_path_key(base_p))
-        for env_k in ("WINDIR", "SystemRoot", "ProgramData", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PUBLIC"):
             ev = os.environ.get(env_k, "").strip()
             if ev:
-                try:
-                    forbidden_exact.add(normalize_path_key(Path(ev).resolve()))
-                except OSError:
-                    forbidden_exact.add(normalize_path_key(ev))
+                protected_roots.append(Path(ev))
 
-        if res_norm in forbidden_exact:
+        for base_p in protected_roots:
+            try:
+                base_res = base_p.resolve()
+            except OSError:
+                base_res = base_p
+            if (
+                res == base_res
+                or res in base_res.parents
+                or res in base_p.parents
+                or res_norm == normalize_path_key(base_res)
+                or res_norm == normalize_path_key(base_p)
+            ):
+                return None
+
+        # Exact-block shared multi-game Minecraft/Rockstar containers (never bypassable via appid_hint)
+        shared_non_emu_roots: Set[str] = set()
+        for cont in (
+            self.roots.roaming_appdata / ".minecraft",
+            self.roots.roaming_appdata / ".minecraft" / "saves",
+            self.roots.roaming_appdata / "Minecraft Bedrock",
+            self.roots.roaming_appdata / "Minecraft Bedrock" / "Users",
+            self.roots.roaming_appdata / "Minecraft Bedrock Preview",
+            self.roots.roaming_appdata / "Minecraft Bedrock Preview" / "Users",
+            *[docs_root / "Rockstar Games" for docs_root in self.roots.document_roots()],
+        ):
+            shared_non_emu_roots.add(normalize_path_key(cont))
+            try:
+                shared_non_emu_roots.add(normalize_path_key(cont.resolve()))
+            except OSError:
+                pass
+        for dyn_k in self._dynamic_dedicated_roots:
+            shared_non_emu_roots.add(dyn_k)
+            shared_non_emu_roots.add(normalize_path_key(Path(dyn_k) / "Users"))
+        if res_norm in shared_non_emu_roots:
             return None
 
         # Shared multi-game emulator containers (already scanned per-AppID by dedicated emulator scanners)
@@ -1859,8 +3539,9 @@ class SaveDiscovery:
             shared_emu_roots.add(normalize_path_key(self.roots.public_documents / "Steam" / sub_emu))
         for pub_emu in ("EMPRESS", "OnlineFix", "uPlay", "Socialclub", "Goldberg SteamEmu Saves"):
             shared_emu_roots.add(normalize_path_key(self.roots.public_documents / pub_emu))
-        for doc_emu in ("CPY_SAVES", "SKIDROW", "FLT", "Steam", "Goldberg SteamEmu Saves"):
-            shared_emu_roots.add(normalize_path_key(self.roots.documents / doc_emu))
+        for docs_root in self.roots.document_roots():
+            for doc_emu in ("CPY_SAVES", "SKIDROW", "FLT", "Steam", "Goldberg SteamEmu Saves"):
+                shared_emu_roots.add(normalize_path_key(docs_root / doc_emu))
 
         pub_steam_norm = normalize_path_key(self.roots.public_documents / "Steam")
         is_shared_emu = (
@@ -1870,7 +3551,7 @@ class SaveDiscovery:
         if is_shared_emu:
             if appid_hint and appid_hint.isdigit():
                 sub = res / appid_hint
-                if _safe_is_dir(sub):
+                if _safe_is_dir(sub) and not is_reparse_or_link(sub) and not self._overlaps_excluded(sub):
                     return sub
             return None
 
@@ -1940,7 +3621,7 @@ class SaveDiscovery:
                 for item in it:
                     if is_reparse_or_link(item):
                         continue
-                    if item.is_file(follow_symlinks=False):
+                    if _entry_is_file(item):
                         total_checked += 1
                         fname_lower = item.name.lower()
                         if fname_lower in ("steamuserid.cfg", "steam_autocloud.vdf", "desktop.ini"):
@@ -1950,7 +3631,7 @@ class SaveDiscovery:
                             continue
                         has_non_asset_file = True
                         return True
-                    if item.is_dir(follow_symlinks=False):
+                    if _entry_is_dir(item):
                         if (
                             item.name.lower() in NON_GAME_SUBTREE_DIRS
                             or is_ignored_temp_or_safety_dir(item.name)
@@ -2001,7 +3682,7 @@ class SaveDiscovery:
         try:
             with os.scandir(root) as it:
                 for item in it:
-                    if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
+                    if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
                         continue
                     if item.name.lower() in IGNORED_VENDOR_NAMES:
                         continue
@@ -2023,14 +3704,14 @@ class SaveDiscovery:
             (self.roots.roaming_appdata, "AppData/Roaming"),
         ]
         for base_dir, label in scan_roots:
-            if not _safe_is_dir(base_dir) or self._is_inside_excluded(base_dir):
+            if not _safe_is_dir(base_dir) or is_reparse_or_link(base_dir) or self._is_inside_excluded(base_dir):
                 continue
             try:
                 subdirs = sorted(os.scandir(base_dir), key=lambda x: x.name.lower())
             except OSError:
                 continue
             for item in subdirs:
-                if not item.is_dir(follow_symlinks=False) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
+                if not _entry_is_dir(item) or is_reparse_or_link(item) or self._is_inside_excluded(item.path):
                     continue
                 name_lower = item.name.lower()
                 if (
@@ -2039,17 +3720,112 @@ class SaveDiscovery:
                     or is_ignored_temp_or_safety_dir(item.name)
                 ):
                     continue
-                if name_lower in ("my games", "steam", "minecraft bedrock", "2minecraft bedrock"):
+                if name_lower in DEDICATED_SCANNER_ROOTS or name_lower in _IGNORED_BEDROCK_CONTAINERS:
                     continue
                 if name_lower in {k.lower() for k in ROAMING_EMU_APPID_ROOTS}:
                     continue
                 item_path = Path(item.path)
-                if normalize_path_key(item_path) in self._seen_paths:
+                item_key = normalize_path_key(item_path)
+                if item_key in self._seen_paths or item_key in self._dynamic_dedicated_roots:
                     continue
                 self._scan_heuristic_directory(item_path, label)
 
+    @staticmethod
+    def _contains_minecraft_java_world(saves_dir: Path, *, strict: bool = False) -> bool:
+        """Return True if saves_dir contains at least one valid Minecraft Java world subfolder (level.dat)."""
+        try:
+            with os.scandir(saves_dir) as it:
+                for item in it:
+                    if (
+                        not _entry_is_dir(item)
+                        or is_reparse_or_link(item)
+                        or item.name.startswith(".")
+                        or is_ignored_temp_or_safety_dir(item.name)
+                    ):
+                        continue
+                    wpath = Path(item.path)
+                    if not (_safe_is_file(wpath / "level.dat") and not is_reparse_or_link(wpath / "level.dat")):
+                        continue
+                    if not strict:
+                        return True
+                    if (
+                        _safe_is_dir(wpath / "region")
+                        or _safe_is_dir(wpath / "playerdata")
+                        or _safe_is_dir(wpath / "data")
+                        or _safe_is_file(wpath / "level.dat_old")
+                    ):
+                        return True
+        except OSError:
+            return False
+        return False
+
+    def _try_heuristic_minecraft_container(self, item_path: Path) -> bool:
+        """Detect unlisted/future Minecraft Java launchers structurally via saves/<world>/level.dat."""
+        found = False
+        launcher_title = item_path.name
+        inst_rels = (".minecraft/saves", "minecraft/saves", "instance/saves", "saves")
+        for sub_name in ("instances", "profiles", "data/instances"):
+            sub_root = item_path / sub_name
+            if not _is_safe_real_dir(sub_root, item_path) or self._is_inside_excluded(sub_root):
+                continue
+            try:
+                inst_entries = sorted(os.scandir(sub_root), key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for inst_de in inst_entries:
+                if (
+                    not _entry_is_dir(inst_de)
+                    or is_reparse_or_link(inst_de)
+                    or self._is_inside_excluded(inst_de.path)
+                    or inst_de.name.startswith(".")
+                    or is_ignored_temp_or_safety_dir(inst_de.name)
+                ):
+                    continue
+                inst_path = Path(inst_de.path)
+                for rel in inst_rels:
+                    saves_dir = inst_path / rel
+                    if (
+                        _is_safe_real_dir(saves_dir, inst_path)
+                        and not self._is_inside_excluded(saves_dir)
+                        and self._contains_minecraft_java_world(saves_dir, strict=False)
+                    ):
+                        self._discover_minecraft_worlds_in_folder(
+                            saves_dir,
+                            game_prefix=f"Minecraft ({launcher_title}: {inst_de.name})",
+                            root_prefix="Mondo",
+                            tag_prefix="Mondo: ",
+                            is_bedrock=False,
+                        )
+                        found = True
+                        break
+
+        if not found:
+            for direct_rel in (".minecraft/saves", "minecraft/saves", "saves"):
+                saves_dir = item_path / direct_rel
+                if (
+                    _is_safe_real_dir(saves_dir, item_path)
+                    and not self._is_inside_excluded(saves_dir)
+                    and self._contains_minecraft_java_world(saves_dir, strict=True)
+                ):
+                    self._discover_minecraft_worlds_in_folder(
+                        saves_dir,
+                        game_prefix=f"Minecraft ({launcher_title})",
+                        root_prefix="Mondo",
+                        tag_prefix="Mondo: ",
+                        is_bedrock=False,
+                    )
+                    found = True
+                    break
+
+        if found:
+            self._dynamic_dedicated_roots.add(normalize_path_key(item_path))
+        return found
+
     def _scan_heuristic_directory(self, item_path: Path, label: str) -> None:
-        """Analyze one top-level folder heuristically, splitting studio containers when appropriate."""
+        """Analyze one top-level folder heuristically, splitting studio/Minecraft containers when appropriate."""
+        if self._try_heuristic_minecraft_container(item_path):
+            return
+
         name_lower = item_path.name.lower()
         is_known_studio = name_lower in STUDIO_CONTAINER_FOLDERS
 
@@ -2062,7 +3838,7 @@ class SaveDiscovery:
         if self._overlaps_seen_path(item_path):
             return
 
-        is_recognized_title = is_recognized_known_game(item_path.name)
+        is_recognized_title = is_recognized_game_variant(item_path.name)
         reason, has_autocloud = self._analyze_heuristic_candidate(item_path, known_game=is_recognized_title)
         if not reason:
             return
@@ -2105,6 +3881,7 @@ class SaveDiscovery:
             "mods",
             "screenshots",
             "user",
+            "users",
             "remote",
             "current",
             "default",
@@ -2139,7 +3916,7 @@ class SaveDiscovery:
         if not is_known_studio and not is_locallow:
             # In Documents/Local/Roaming only expand as studio if parent isn't already a game title
             # and contains no direct save files in root.
-            if is_recognized_known_game(studio_path.name):
+            if is_recognized_game_variant(studio_path.name):
                 return False
 
         try:
@@ -2148,7 +3925,7 @@ class SaveDiscovery:
             return False
 
         has_direct_save_file = any(
-            e.is_file(follow_symlinks=False)
+            _entry_is_file(e)
             and (
                 Path(e.name).suffix.lower() in SAVE_FILE_EXTENSIONS
                 or bool(_SAVE_FILENAME_RE.match(e.name))
@@ -2163,7 +3940,7 @@ class SaveDiscovery:
             (
                 Path(c.path)
                 for c in entries
-                if c.is_dir(follow_symlinks=False)
+                if _entry_is_dir(c)
                 and not is_reparse_or_link(c)
                 and not self._is_inside_excluded(c.path)
                 and c.name.lower() not in NON_GAME_STUDIO_SUBFOLDERS
@@ -2189,7 +3966,7 @@ class SaveDiscovery:
         for child in child_dirs:
             if self._overlaps_seen_path(child):
                 continue
-            child_known = is_recognized_known_game(child.name)
+            child_known = is_recognized_game_variant(child.name)
             reason, has_autocloud = self._analyze_heuristic_candidate(child, known_game=child_known)
             if reason:
                 matched_children.append((child, reason, child_known, has_autocloud))
@@ -2240,7 +4017,7 @@ class SaveDiscovery:
         folder: Path, *, known_game: bool = False
     ) -> Tuple[Optional[str], bool]:
         """
-        Inspect folder up to depth 3 while ignoring cache/crash/log noise and return
+        Inspect folder up to depth 4 while ignoring cache/crash/log/Chromium noise and return
         (reason_if_save_dir, has_steam_autocloud).
         Combines dedicated save markers, engine fingerprints (Unreal/Unity/RPG Maker),
         Steam64 profile IDs, MS ConnectedStorage, and known-game data context.
@@ -2250,8 +4027,10 @@ class SaveDiscovery:
         max_items = 450
 
         strong_reason: Optional[str] = None
+        weak_profile_reason: Optional[str] = None
         has_autocloud = False
         has_unity_marker = False
+        saw_chromium_marker = False
         saw_mods_dir = False
         saw_settings_dir = False
         first_data_hint: Optional[str] = None
@@ -2268,11 +4047,14 @@ class SaveDiscovery:
                             continue
                         lname = entry.name.lower()
 
-                        if entry.is_dir(follow_symlinks=False):
+                        if _entry_is_dir(entry):
                             if is_ignored_temp_or_safety_dir(entry.name):
                                 continue
                             if lname == "unity":
                                 has_unity_marker = True
+                                continue
+                            if lname in _CHROMIUM_DIR_MARKERS:
+                                saw_chromium_marker = True
                                 continue
                             if lname in NON_GAME_SUBTREE_DIRS:
                                 continue
@@ -2283,25 +4065,34 @@ class SaveDiscovery:
                             elif lname in ("settings", "config", "config_local"):
                                 saw_settings_dir = True
 
+                            ue_save_games = subdir_path / "SaveGames"
+                            ue_win_no_editor = subdir_path / "Config" / "WindowsNoEditor"
+                            ue_win = subdir_path / "Config" / "Windows"
                             if _STEAM64_SEARCH_RE.search(entry.name) and SaveDiscovery._dir_has_any_content(subdir_path, max_depth=3):
                                 if not strong_reason:
                                     strong_reason = f"Cartella profilo Steam ({entry.name})"
                             elif lname == "saved" and (
-                                ((subdir_path / "SaveGames").is_dir() and SaveDiscovery._dir_has_any_content(subdir_path / "SaveGames", max_depth=3))
-                                or (subdir_path / "Config" / "WindowsNoEditor").is_dir()
-                                or (subdir_path / "Config" / "Windows").is_dir()
+                                (_safe_is_dir(ue_save_games) and not is_reparse_or_link(ue_save_games) and SaveDiscovery._dir_has_any_content(ue_save_games, max_depth=3))
+                                or (_safe_is_dir(ue_win_no_editor) and not is_reparse_or_link(ue_win_no_editor))
+                                or (_safe_is_dir(ue_win) and not is_reparse_or_link(ue_win))
                             ):
                                 if not strong_reason:
                                     strong_reason = "Motore Unreal (Saved)"
                             elif SaveDiscovery._is_save_dir_name(lname) and SaveDiscovery._dir_has_any_content(subdir_path, max_depth=3):
-                                if not strong_reason:
+                                if lname in _WEAK_PROFILE_DIR_NAMES:
+                                    if not weak_profile_reason:
+                                        weak_profile_reason = f"Sottocartella '{entry.name}'"
+                                elif not strong_reason:
                                     strong_reason = f"Sottocartella '{entry.name}'"
 
-                            if depth < 3:
+                            if depth < 4:
                                 stack.append((subdir_path, depth + 1))
 
-                        elif entry.is_file(follow_symlinks=False):
+                        elif _entry_is_file(entry):
                             if lname == "steamuserid.cfg" or lname == "desktop.ini":
+                                continue
+                            if lname in _CHROMIUM_FILE_MARKERS:
+                                saw_chromium_marker = True
                                 continue
                             if lname == "steam_autocloud.vdf":
                                 has_autocloud = True
@@ -2336,6 +4127,8 @@ class SaveDiscovery:
 
         if strong_reason:
             return strong_reason, has_autocloud
+        if weak_profile_reason and (known_game or not saw_chromium_marker):
+            return weak_profile_reason, has_autocloud
         if saw_mods_dir and saw_settings_dir and first_data_hint:
             return f"Mod e impostazioni gioco ({first_data_hint})", has_autocloud
         if has_unity_marker and first_data_hint:

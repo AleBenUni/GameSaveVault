@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -10,6 +11,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Set
+
+from .path_utils import _safe_is_dir, _safe_is_file
 
 try:
     import winreg
@@ -45,7 +48,7 @@ class SteamResolver:
         self._discover_steam_environment(steam_roots_override)
 
     def _load_cache(self) -> None:
-        if self.cache_path.is_file():
+        if _safe_is_file(self.cache_path):
             try:
                 data = json.loads(self.cache_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
@@ -75,7 +78,7 @@ class SteamResolver:
             except OSError:
                 continue
             key = str(resolved).lower()
-            if key in seen or not resolved.is_dir():
+            if key in seen or not _safe_is_dir(resolved):
                 continue
             seen.add(key)
             self.steam_roots.append(resolved)
@@ -111,23 +114,31 @@ class SteamResolver:
         for root in self.steam_roots:
             self._add_library_folder(root, lib_seen)
             vdf_path = root / "steamapps" / "libraryfolders.vdf"
-            if not vdf_path.is_file():
+            if not _safe_is_file(vdf_path):
                 vdf_path = root / "config" / "libraryfolders.vdf"
-            if vdf_path.is_file():
+            if _safe_is_file(vdf_path):
                 for lib_path in self._parse_libraryfolders_vdf(vdf_path):
                     self._add_library_folder(lib_path, lib_seen)
 
         for lib in self.steam_library_folders:
             steamapps = lib / "steamapps"
-            if not steamapps.is_dir():
+            if not _safe_is_dir(steamapps):
                 continue
             common_dir = steamapps / "common"
-            if common_dir.is_dir():
+            if _safe_is_dir(common_dir):
                 self.steam_common_dirs.append(common_dir)
             try:
                 with os.scandir(steamapps) as it:
                     for entry in it:
-                        if entry.is_file() and entry.name.startswith("appmanifest_") and entry.name.endswith(".acf"):
+                        try:
+                            is_acf = (
+                                entry.is_file(follow_symlinks=False)
+                                and entry.name.startswith("appmanifest_")
+                                and entry.name.endswith(".acf")
+                            )
+                        except OSError:
+                            continue
+                        if is_acf:
                             appid, name = self._parse_appmanifest(Path(entry.path))
                             if appid and name:
                                 self._local_names[appid] = name
@@ -140,7 +151,7 @@ class SteamResolver:
         except OSError:
             return
         key = str(resolved).lower()
-        if key not in seen and resolved.is_dir():
+        if key not in seen and _safe_is_dir(resolved):
             seen.add(key)
             self.steam_library_folders.append(resolved)
 
@@ -180,7 +191,7 @@ class SteamResolver:
         dirs: List[Path] = []
         for root in self.steam_roots:
             ud = root / "userdata"
-            if ud.is_dir():
+            if _safe_is_dir(ud):
                 dirs.append(ud)
         return dirs
 
@@ -220,7 +231,14 @@ class SteamResolver:
                             self._cache[appid] = name
                         self.save_cache()
                         return name
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError):
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+            ValueError,
+        ):
             pass
 
         with self._lock:
