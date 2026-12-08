@@ -1675,6 +1675,7 @@ class GameSaveBackupApp(ctk.CTk):
         )
         self.log_title_label.grid(row=0, column=0, sticky="w")
 
+        self._log_warn_only = False
         self.log_filter_var = ctk.StringVar(value=tr("log.filter_all"))
         self._log_filter_seg = ctk.CTkSegmentedButton(
             log_header,
@@ -3249,9 +3250,12 @@ class GameSaveBackupApp(ctk.CTk):
             lbl = tr("backup.deselect_all_btn")
             self.desel_all_btn.configure(text=lbl, width=self._btn_w(lbl, min_w=98, pad=20))
         if hasattr(self, "_log_filter_seg"):
-            was_warn_only = self.log_filter_var.get() not in (tr("log.filter_all"), "Tutti", "All")
+            was_warn_only = bool(self.__dict__.get("_log_warn_only", False)) or (
+                self.log_filter_var.get() == tr("log.filter_warnings")
+            )
             self._log_filter_seg.configure(values=[tr("log.filter_all"), tr("log.filter_warnings")])
             self.log_filter_var.set(tr("log.filter_warnings") if was_warn_only else tr("log.filter_all"))
+            self._log_warn_only = was_warn_only
         if hasattr(self, "_log_clear_btn"):
             lbl = tr("log.clear_btn")
             self._log_clear_btn.configure(text=lbl, width=self._btn_w(lbl, min_w=72, pad=18))
@@ -3483,6 +3487,8 @@ class GameSaveBackupApp(ctk.CTk):
         dest_changed = normalize_path_key(old_dest) != normalize_path_key(new_dest)
 
         old_active_lang = i18n.get_language()
+        if "log_filter_var" in self.__dict__:
+            self._log_warn_only = self.log_filter_var.get() == tr("log.filter_warnings")
         sel_lang_lbl = self._set_lang_var.get() if hasattr(self, "_set_lang_var") else ""
         new_lang_code = self._lang_label_to_code.get(
             sel_lang_lbl, str(getattr(self.config, "language", "auto") or "auto")
@@ -4851,6 +4857,10 @@ class GameSaveBackupApp(ctk.CTk):
                     pass
             if cur_worker.is_alive():
                 pending_overrides.clear()
+                if allow_when_busy_chain:
+                    if "start_btn" in self.__dict__:
+                        self._restore_backup_button()
+                    self._set_busy(False, tr("status.ready"))
                 return
 
         selected_local = [e for e in self.entries if e.selected and e.exists]
@@ -5543,6 +5553,9 @@ class GameSaveBackupApp(ctk.CTk):
         elif entry.is_candidate and not entry.selected:
             entry.status = EntryStatus.CANDIDATE
             entry.status_detail = ""
+        elif entry.warnings:
+            entry.status = EntryStatus.WARNING
+            entry.status_detail = f"{len(entry.warnings)} percorsi non leggibili durante l'analisi"
         else:
             entry.status = EntryStatus.READY
             if entry.sync_state == SyncState.CONFLICT:
@@ -8314,6 +8327,7 @@ class GameSaveBackupApp(ctk.CTk):
 
     def _refresh_log_box(self) -> None:
         only_probs = self.log_filter_var.get() == tr("log.filter_warnings")
+        self._log_warn_only = only_probs
         self.log_textbox.configure(state="normal")
         self.log_textbox.delete("1.0", "end")
         for ts, level, msg in self._log_history:

@@ -1190,7 +1190,7 @@ class BackupEngine:
                 elif r.reused_from_previous and r.status == EntryStatus.WARNING and not r.warnings:
                     md["status"] = EntryStatus.PRESERVED.value
                 manifest_entries.append(md)
-        if not manifest_entries and report.error_count > 0:
+        if not manifest_entries and (report.error_count > 0 or report.warning_count > 0):
             msg = "Nessun backup valido prodotto in questa sessione: rotazione annullata per proteggere Corrente."
             log("ERROR", msg)
             report.global_errors.append(msg)

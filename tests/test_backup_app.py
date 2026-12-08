@@ -4987,6 +4987,284 @@ class TestGameSaveBackup(unittest.TestCase):
         # Chromium/Electron desktop app rejected cleanly
         self.assertNotIn(k(electron_app), by_path)
 
+    def test_v181_m1_m4_b1_b3_regressions(self) -> None:
+        import hashlib
+        from game_save_backup import i18n
+        from game_save_backup.minecraft_utils import expand_legacy_minecraft_manifest
+        from game_save_backup.models import BackupRunReport
+        from game_save_backup.path_utils import decode_portable_path, extract_game_dir_relative_tail
+        from game_save_backup.restore_engine import import_legacy_zip_subfolder_to_current
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # [M1] Bedrock cache/telemetry/log subfolders inside Users\<XUID> and games\com.mojang MUST be ignored
+        br_user = self.roots.roaming_appdata / "Minecraft Bedrock Preview" / "Users" / "253549999"
+        br_cm = br_user / "games" / "com.mojang"
+        br_world = br_cm / "minecraftWorlds" / "W1"
+        self._make_file(br_world / "level.dat", b"w1")
+        self._make_file(br_world / "levelname.txt", b"W1")
+        self._make_file(br_user / "Flighting" / "f.bin", b"noise")
+        self._make_file(br_cm / "logs" / "latest.log", b"noise")
+        self._make_file(br_cm / "premium_cache" / "p.json", b"{}")
+        self._make_file(br_cm / "treatments" / "t.json", b"{}")
+
+        no_steam = [self.tmp / "no_steam_v181"]
+        disc = SaveDiscovery(self.roots, SteamResolver(self.data_dir / "v181_st.json", steam_roots_override=no_steam))
+        found_br = disc.discover_all(enable_heuristics=True)
+        found_br_paths = {os.path.normcase(os.path.normpath(e.source_path)) for e in found_br}
+        self.assertIn(os.path.normcase(os.path.normpath(str(br_world))), found_br_paths)
+        for noisy in (br_user / "Flighting", br_cm / "logs", br_cm / "premium_cache", br_cm / "treatments"):
+            self.assertNotIn(os.path.normcase(os.path.normpath(str(noisy))), found_br_paths)
+
+        # [M2] Legacy ZIP slice restore and import MUST succeed even with './' prefixed ZIP member paths
+        vault_m2 = self.tmp / "vault_m2_dot_slice"
+        cur_m2 = vault_m2 / CURRENT_DIR_NAME
+        leg_zip = cur_m2 / "archives" / "legacy_br.zip"
+        leg_zip.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"bedrock-dot-slice-bytes"
+        payload_sha = hashlib.sha256(payload).hexdigest()
+        with zipfile.ZipFile(leg_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("./111/games/com.mojang/minecraftWorlds/World1/level.dat", payload)
+            zf.writestr("./111/games/com.mojang/minecraftWorlds/World1/levelname.txt", b"DotWorld")
+        leg_manifest = {
+            "version": 2,
+            "timestamp": "2026-12-02 12:00:00",
+            "entries": [
+                {
+                    "entry_id": "leg_br_m2",
+                    "name": "Minecraft Bedrock",
+                    "source_path": str(self.roots.roaming_appdata / "Minecraft Bedrock" / "Users"),
+                    "root_label": "Users",
+                    "source_type": "Ufficiale",
+                    "zip_rel_path": "archives/legacy_br.zip",
+                    "files": [
+                        {
+                            "rel_path": "./111/games/com.mojang/minecraftWorlds/World1/level.dat",
+                            "size": len(payload),
+                            "mtime_ns": 1_700_000_000_000_000_000,
+                            "sha256": payload_sha,
+                        },
+                        {
+                            "rel_path": "./111/games/com.mojang/minecraftWorlds/World1/levelname.txt",
+                            "size": 8,
+                            "mtime_ns": 1_700_000_000_000_000_000,
+                            "sha256": hashlib.sha256(b"DotWorld").hexdigest(),
+                        },
+                    ],
+                }
+            ],
+        }
+        (cur_m2 / "manifest.json").write_text(json.dumps(leg_manifest), encoding="utf-8")
+        expanded, _ = expand_legacy_minecraft_manifest(leg_manifest, snapshot_dir=cur_m2)
+        self.assertIsNotNone(expanded)
+        self.assertEqual(len(expanded["entries"]), 1)
+        snaps_m2 = list_available_snapshots(vault_m2)
+        self.assertEqual(len(snaps_m2), 1)
+        restore_out_m2 = self.tmp / "restore_m2_out"
+        res_m2 = restore_snapshot_entries(
+            snaps_m2[0], snaps_m2[0].entries, custom_target_root=restore_out_m2, create_safety_backup=False
+        )
+        self.assertEqual(len(res_m2), 1)
+        self.assertTrue(res_m2[0].success, res_m2[0].errors)
+        self.assertEqual((Path(res_m2[0].target_path) / "level.dat").read_bytes(), payload)
+
+        imp_entry = SaveEntry(
+            entry_id=make_entry_id(self.tmp / "imported_target_world"),
+            name="DotWorldImported",
+            source_path=str(self.tmp / "imported_target_world"),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Bedrock: DotWorld",
+        )
+        imported = import_legacy_zip_subfolder_to_current(
+            vault_m2,
+            leg_zip,
+            "111/games/com.mojang/minecraftWorlds/World1",
+            imp_entry,
+        )
+        self.assertIsNotNone(imported)
+        self.assertEqual(imported.file_count, 2)
+
+        # [M3] First backup with only 0-file WARNING entry MUST NOT commit an empty Corrente/manifest.json
+        empty_warn_dir = self.tmp / "OnlyPreRestoreDir"
+        self._make_file(empty_warn_dir / ".pre_restore_saves" / "ignored.sav", b"ignored")
+        warn_entry = SaveEntry(
+            entry_id=make_entry_id(empty_warn_dir),
+            name="EmptyWarnGame",
+            source_path=str(empty_warn_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Personalizzato",
+            selected=True,
+        )
+        vault_m3 = self.tmp / "vault_m3_empty_warn"
+        rep_m3 = BackupEngine(vault_m3).run_backup([warn_entry])
+        self.assertFalse(rep_m3.rotated)
+        self.assertEqual(rep_m3.warning_count, 1)
+        self.assertFalse((vault_m3 / CURRENT_DIR_NAME / "manifest.json").exists())
+
+        # [M4] Epic Games / GOG Games portable save cross-PC tail extraction & remap to D:\Games
+        self.assertEqual(
+            extract_game_dir_relative_tail(r"%PROGRAMFILES%\Epic Games\Hades\Saves"),
+            r"Hades\Saves",
+        )
+        self.assertEqual(
+            extract_game_dir_relative_tail(r"D:\GOG Games\Witcher 3\Saves"),
+            r"Witcher 3\Saves",
+        )
+        pc2_lib = self.tmp / "PC2_Games"
+        pc2_hades = pc2_lib / "Hades" / "Saves"
+        self._make_file(pc2_hades / "slot1.sav", b"pc2")
+        fake_pf = self.tmp / "FakePF"
+        fake_pf.mkdir(exist_ok=True)
+        with mock.patch.dict(os.environ, {"ProgramFiles": str(fake_pf), "ProgramFiles(x86)": str(fake_pf)}):
+            remapped_epic = decode_portable_path(
+                r"%PROGRAMFILES%\Epic Games\Hades\Saves",
+                game_library_roots=[str(pc2_lib)],
+            )
+        self.assertEqual(
+            os.path.normcase(os.path.normpath(remapped_epic)),
+            os.path.normcase(os.path.normpath(str(pc2_hades))),
+        )
+
+        # [B1] _start_backup_worker(allow_when_busy_chain=True) releases busy state if prior thread stays alive >0.5s
+        dummy_b1 = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        dummy_b1._is_busy = True
+        dummy_b1._is_backup_running = False
+        dummy_b1._is_sync_running = False
+        dummy_b1._restore_running = False
+        dummy_b1._pending_push_override_ids = set()
+        dummy_b1._active_push_override_ids = set()
+        busy_calls: List[bool] = []
+        dummy_b1._set_busy = lambda busy, _status="": (setattr(dummy_b1, "_is_busy", busy), busy_calls.append(busy))
+        dummy_b1._restore_backup_button = lambda: None
+
+        class _StubAliveThread:
+            def is_alive(self) -> bool:
+                return True
+
+            def join(self, timeout: Optional[float] = None) -> None:
+                return None
+
+        dummy_b1._worker_thread = _StubAliveThread()
+        dummy_b1._start_backup_worker(allow_when_busy_chain=True)
+        self.assertFalse(dummy_b1._is_busy)
+        self.assertEqual(busy_calls, [False])
+
+        # [B2] Switching language from external community locale (fr.json) keeps log_filter_var on 'All'
+        prev_lang = i18n.get_language()
+        try:
+            ext_data = self.tmp / "b2_ext_data"
+            ext_loc = ext_data / "locales"
+            ext_loc.mkdir(parents=True, exist_ok=True)
+            (ext_loc / "fr.json").write_text(
+                json.dumps(
+                    {
+                        "_lang_name": "Français",
+                        "log.filter_all": "Tous",
+                        "log.filter_warnings": "Alertes seulement",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            i18n.set_language("fr", data_dir=ext_data)
+
+            class _FakeVar:
+                def __init__(self, v: str) -> None:
+                    self._v = v
+
+                def get(self) -> str:
+                    return self._v
+
+                def set(self, v: str) -> None:
+                    self._v = v
+
+            class _FakeSeg:
+                def __init__(self) -> None:
+                    self.values: List[str] = []
+
+                def configure(self, **kw: object) -> None:
+                    if "values" in kw:
+                        self.values = list(kw["values"])  # type: ignore[arg-type]
+
+            class _FakeFrame:
+                def grid(self, **_kw: object) -> None:
+                    return None
+
+                def grid_remove(self) -> None:
+                    return None
+
+                def destroy(self) -> None:
+                    return None
+
+            dummy_b2 = GameSaveBackupApp.__new__(GameSaveBackupApp)
+            dummy_b2.tk = object()
+            dummy_b2._log_warn_only = False
+            dummy_b2.log_filter_var = _FakeVar("Tous")
+            dummy_b2._log_filter_seg = _FakeSeg()
+            dummy_b2._nav_buttons = {}
+            dummy_b2._pages = {}
+            dummy_b2._active_page = "backup"
+            dummy_b2.content_container = None
+            dummy_b2._close_floating_popups = lambda: None
+            dummy_b2._update_adaptive_table_metrics = lambda: None
+            dummy_b2._build_add_page = lambda _c: _FakeFrame()
+            dummy_b2._build_restore_page = lambda _c: _FakeFrame()
+            dummy_b2._build_libraries_page = lambda _c: _FakeFrame()
+            dummy_b2._build_settings_page = lambda _c: _FakeFrame()
+            dummy_b2._draw_header_canvas = lambda: None
+            dummy_b2._update_log_toggle_button = lambda: None
+            dummy_b2._update_filter_button_style = lambda: None
+            dummy_b2._render_rows = lambda preserve_scroll=True: None
+            dummy_b2._update_summary = lambda: None
+            dummy_b2._refresh_sidebar_backup_status = lambda: None
+            dummy_b2.title = lambda _t="": None
+
+            # Case 1: fr ('Tous') -> en MUST stay on 'All'
+            dummy_b2._log_warn_only = dummy_b2.log_filter_var.get() == i18n.tr("log.filter_warnings")
+            i18n.set_language("en", data_dir=ext_data)
+            dummy_b2._refresh_ui_language()
+            self.assertEqual(dummy_b2.log_filter_var.get(), i18n.tr("log.filter_all"))
+            self.assertFalse(dummy_b2._log_warn_only)
+
+            # Case 2: fr ('Alertes seulement') -> en MUST stay on 'Warnings/Errors Only'
+            i18n.set_language("fr", data_dir=ext_data)
+            dummy_b2.log_filter_var.set("Alertes seulement")
+            dummy_b2._log_warn_only = dummy_b2.log_filter_var.get() == i18n.tr("log.filter_warnings")
+            i18n.set_language("en", data_dir=ext_data)
+            dummy_b2._refresh_ui_language()
+            self.assertEqual(dummy_b2.log_filter_var.get(), i18n.tr("log.filter_warnings"))
+            self.assertTrue(dummy_b2._log_warn_only)
+        finally:
+            i18n.set_language(prev_lang or "it")
+
+        # [B3] Cancelled backup preserves pre-existing scan-time EntryStatus.WARNING when entry.warnings is non-empty
+        dummy_b3 = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        dummy_b3.config = BackupConfig(destination_dir=str(self.tmp / "vault_b3"))
+        warn_scan_entry = SaveEntry(
+            entry_id="b3_scan_warn",
+            name="PartialScanGame",
+            source_path=str(self.tmp / "PartialScanGame"),
+            source_type=SourceType.SYSTEM,
+            root_label="Documents",
+            exists=True,
+            size_bytes=128,
+            status=EntryStatus.WARNING,
+            status_detail="1 percorsi non leggibili durante l'analisi",
+            warnings=["Perm denied: locked.sav"],
+        )
+        dummy_b3.entries = [warn_scan_entry]
+        dummy_b3._entries_by_id = {warn_scan_entry.entry_id: warn_scan_entry}
+        dummy_b3._active_push_override_ids = set()
+        cancelled_rep = BackupRunReport(
+            timestamp="2026-12-02 12:00:00",
+            destination_root=dummy_b3.config.destination_dir,
+            compression_mode="deflate_max",
+            cancelled=True,
+            rotated=False,
+        )
+        dummy_b3._commit_backup_done_state(cancelled_rep)
+        self.assertEqual(warn_scan_entry.status, EntryStatus.WARNING)
+        self.assertIn("1", warn_scan_entry.status_detail)
+
 
 if __name__ == "__main__":
     unittest.main()

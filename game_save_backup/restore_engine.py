@@ -804,33 +804,49 @@ def restore_snapshot_entries(
             resolved_target = target_dir.resolve()
 
             with zipfile.ZipFile(zip_path, "r") as zf:
-                file_infos = [
-                    i
-                    for i in zf.infolist()
-                    if not i.is_dir()
-                    and (not sub_prefix or i.filename.replace("\\", "/").startswith(sub_prefix))
-                ]
-                if not file_infos:
+                norm_sub_prefix = ""
+                if sub_prefix:
+                    cleaned_sub = normalize_manifest_rel_path(sub_prefix.rstrip("/"))
+                    norm_sub_prefix = f"{cleaned_sub}/" if cleaned_sub else sub_prefix
+                file_pairs: List[Tuple[zipfile.ZipInfo, Optional[str]]] = []
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    if not norm_sub_prefix:
+                        file_pairs.append((info, None))
+                        continue
+                    raw_fn = info.filename.replace("\\", "/")
+                    if not raw_fn or raw_fn.startswith("/") or ":" in raw_fn:
+                        continue
+                    full_norm = normalize_manifest_rel_path(raw_fn)
+                    if full_norm and full_norm.startswith(norm_sub_prefix):
+                        rel_slice = full_norm[len(norm_sub_prefix) :]
+                        if rel_slice:
+                            file_pairs.append((info, rel_slice))
+
+                if not file_pairs:
                     errors.append("Nessun file trovato nell'archivio per questa voce.")
-                entry_total_uncomp = max(1, sum(max(1, i.file_size) for i in file_infos))
+                entry_total_uncomp = max(1, sum(max(1, i.file_size) for i, _ in file_pairs))
                 entry_done_uncomp = 0
-                total_files_in_entry = max(1, len(file_infos))
+                total_files_in_entry = max(1, len(file_pairs))
 
                 # Phase 1: Stream all members into .__gsv_tmp__* (CRC-32 verified to EOF, size + SHA-256 checked)
-                for f_idx, info in enumerate(file_infos, start=1):
+                for f_idx, (info, pre_rel_norm) in enumerate(file_pairs, start=1):
                     if _wait_or_check_cancel(cancel_event, pause_event):
                         was_cancelled = True
                         errors.append("Interrotto dall'utente")
                         break
-                    raw_fn = info.filename.replace("\\", "/")
-                    rel_part = raw_fn[len(sub_prefix) :] if sub_prefix else raw_fn
-                    if not rel_part or rel_part.startswith("/") or ":" in rel_part:
-                        errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
-                        break
-                    rel_norm = normalize_manifest_rel_path(rel_part)
-                    if not rel_norm:
-                        errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
-                        break
+                    if pre_rel_norm is not None:
+                        rel_norm = pre_rel_norm
+                    else:
+                        raw_fn = info.filename.replace("\\", "/")
+                        if not raw_fn or raw_fn.startswith("/") or ":" in raw_fn:
+                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                            break
+                        rel_norm = normalize_manifest_rel_path(raw_fn)
+                        if not rel_norm:
+                            errors.append(f"Percorso non sicuro nell'archivio bloccato: {info.filename}")
+                            break
                     dest_file = (resolved_target / rel_norm).resolve()
                     # Strict zip-slip guard (rejects both escapes outside target_dir AND target_dir itself)
                     if dest_file == resolved_target or resolved_target not in dest_file.parents:
@@ -1177,28 +1193,32 @@ def import_legacy_zip_subfolder_to_current(
         _unlink_readonly_safe(prev_zip_bak)
     had_prev_zip = _safe_is_file(dest_zip)
 
-    prefix_norm = zip_prefix.replace("\\", "/").strip("/") + "/"
+    cleaned_prefix = normalize_manifest_rel_path(zip_prefix.replace("\\", "/").strip("/"))
+    if not cleaned_prefix:
+        return None
+    prefix_norm = cleaned_prefix + "/"
     records: List[VerifiedFileRecord] = []
     seen_case_keys: Set[str] = set()
 
     try:
         with zipfile.ZipFile(legacy_zip_path, "r") as src_zf:
-            matching = [
-                info
-                for info in src_zf.infolist()
-                if not info.is_dir() and info.filename.replace("\\", "/").startswith(prefix_norm)
-            ]
+            matching: List[Tuple[zipfile.ZipInfo, str]] = []
+            for info in src_zf.infolist():
+                if info.is_dir():
+                    continue
+                raw_fn = info.filename.replace("\\", "/")
+                if not raw_fn or raw_fn.startswith("/") or ":" in raw_fn:
+                    continue
+                full_norm = normalize_manifest_rel_path(raw_fn)
+                if full_norm and full_norm.startswith(prefix_norm):
+                    rel_path = full_norm[len(prefix_norm) :]
+                    if rel_path:
+                        matching.append((info, rel_path))
             if not matching:
                 return None
 
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as dst_zf:
-                for info in sorted(matching, key=lambda x: x.filename):
-                    rel_part = info.filename.replace("\\", "/")[len(prefix_norm) :]
-                    if not rel_part or rel_part.startswith("/") or ":" in rel_part:
-                        return None
-                    rel_path = normalize_manifest_rel_path(rel_part)
-                    if not rel_path:
-                        return None
+                for info, rel_path in sorted(matching, key=lambda x: x[1]):
                     rel_case_k = normalize_manifest_rel_case_key(rel_path)
                     if rel_case_k in seen_case_keys:
                         return None

@@ -30,6 +30,9 @@ _CONTAINER_DIR_NAMES = {
     "game",
     "xboxgames",
     "repacks",
+    "epic games",
+    "gog games",
+    "gog galaxy",
     "steamlibrary",
     "steamapps",
     "common",
@@ -650,7 +653,7 @@ def extract_game_dir_relative_tail(
 
     # Check explicit game library marker directories anywhere in the path
     m_marker = re.search(
-        r"(?:^|\\)(?:games|giochi|xboxgames|repacks|steamapps\\common)\\([^\\]+\\.+)$",
+        r"(?:^|\\)(?:games|giochi|xboxgames|repacks|epic games|gog games|gog galaxy\\games|steamapps\\common)\\([^\\]+\\.+)$",
         norm,
         flags=re.IGNORECASE,
     )
@@ -885,7 +888,16 @@ def _get_standard_drive_library_roots() -> List[Path]:
     roots: List[Path] = []
     for drv in get_local_drives():
         try:
-            for sub in ("Games", "Giochi", "Game", "XboxGames", "SteamLibrary\\steamapps\\common"):
+            for sub in (
+                "Games",
+                "Giochi",
+                "Game",
+                "XboxGames",
+                "Epic Games",
+                "GOG Games",
+                "GOG Galaxy\\Games",
+                "SteamLibrary\\steamapps\\common",
+            ):
                 cand_root = drv / sub
                 if _safe_is_dir(cand_root):
                     roots.append(cand_root)

@@ -1919,7 +1919,13 @@ class SaveDiscovery:
                 for extra in sorted(os.scandir(user_path), key=lambda x: x.name.lower()):
                     if not _entry_is_dir(extra) or is_reparse_or_link(extra):
                         continue
-                    if extra.name.lower() == "games" or is_ignored_temp_or_safety_dir(extra.name):
+                    el = extra.name.lower()
+                    if (
+                        el == "games"
+                        or el in NON_GAME_SUBTREE_DIRS
+                        or extra.name.startswith(".")
+                        or is_ignored_temp_or_safety_dir(extra.name)
+                    ):
                         continue
                     self._add_entry(
                         f"{game_prefix} ({full_tag}Dati Bedrock: {extra.name})",
@@ -1950,7 +1956,8 @@ class SaveDiscovery:
         for item in subdirs:
             if not _entry_is_dir(item) or is_reparse_or_link(item):
                 continue
-            if item.name.lower() == "minecraftworlds":
+            il = item.name.lower()
+            if il == "minecraftworlds" or il in NON_GAME_SUBTREE_DIRS:
                 continue
             if is_ignored_temp_or_safety_dir(item.name) or item.name.startswith("."):
                 continue

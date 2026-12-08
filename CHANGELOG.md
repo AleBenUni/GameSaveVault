@@ -4,6 +4,21 @@ Tutte le modifiche principali del progetto sono documentate in questo file.
 
 ---
 
+## [1.8.1] - 2026-12-02
+
+### Rifiniture Post-Audit `v1.8.0` (7 fix mirati: `M1–M4`, `B1–B3`)
+- **Filtro cache/log Bedrock interno (`discovery.py`, `M1`)**: esteso lo skip di `NON_GAME_SUBTREE_DIRS` (`Flighting`, `premium_cache`, `treatments`, `logs`, ecc.) anche alle sottocartelle dirette dentro `Users\<XUID>` e `games\com.mojang`.
+- **Normalizzazione membri `./` su slice legacy (`restore_engine.py`, `M2`)**: `restore_snapshot_entries` e `import_legacy_zip_subfolder_to_current` normalizzano ora i percorsi membro prima del filtro `zip_subpath`, allineandosi a `expand_legacy_minecraft_manifest` e `BackupEngine` anche su ZIP esterni con prefisso `./`.
+- **Protezione rotazione `Corrente` a 0 file (`backup_engine.py`, `M3`)**: `run_backup` annulla ora la rotazione anche quando tutte le voci selezionate producono `EntryStatus.WARNING` a 0 file salvabili (es. cartelle vuote o con soli `.pre_restore_*`), evitando snapshot `Corrente` vuoti.
+- **Rimappatura cross-PC Epic Games & GOG Games (`path_utils.py`, `M4`)**: aggiunti `Epic Games`, `GOG Games` e `GOG Galaxy\Games` a `_CONTAINER_DIR_NAMES`, `extract_game_dir_relative_tail` e `_get_standard_drive_library_roots` per la rimappatura portatile cross-PC verso altre librerie giochi.
+- **UI & i18n (`ui.py`, `B1–B3`)**:
+  - `_start_backup_worker(allow_when_busy_chain=True)` ripristina ora pulsante e stato `_is_busy=False` se il thread precedente supera il timeout di chiusura di `0.5s`.
+  - `_refresh_ui_language` preserva correttamente il filtro log (`Tutti` / `Solo Avvisi/Errori`) tramite stato booleano `_log_warn_only` anche cambiando lingua da traduzioni community esterne (`data/locales/*.json`).
+  - `_restore_entry_idle_status` preserva `EntryStatus.WARNING` da scansione parziale (`entry.warnings` non vuoto) dopo un backup annullato.
+- Suite di test estesa a **188/188 test automatici**.
+
+---
+
 ## [1.8.0] - 2026-12-02
 
 ### Multi-Lingua (`i18n`), Nuovi Launcher & Emulatori, Euristiche Strutturali & 45 Bug Fix Post-Audit
