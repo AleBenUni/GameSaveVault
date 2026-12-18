@@ -1,6 +1,6 @@
 # GameSaveVault — Guida Completa, Impostazioni e Istruzioni
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/AleBenUni/GameSaveVault?label=Download%20Windows)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0078D6.svg)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
 
@@ -174,4 +174,4 @@ python -B -m unittest discover -s tests -v
 
 ## 8. Licenza
 
-Distribuito sotto licenza **MIT** — vedi [LICENSE](LICENSE) per i dettagli.
+Distribuito sotto licenza **GNU General Public License v3.0 (GPLv3)** — vedi [LICENSE](LICENSE) per i dettagli.
