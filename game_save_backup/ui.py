@@ -798,6 +798,8 @@ class GameSaveBackupApp(ctk.CTk):
             except Exception:
                 pass
         super().__init__()
+        self._is_closing: bool = False
+        self._tracked_after_ids: Set[str] = set()
         self.data_dir = data_dir
         self.app_dir = app_dir or data_dir.parent
         self.config_store = ConfigStore(data_dir / "config.json")
@@ -824,8 +826,8 @@ class GameSaveBackupApp(ctk.CTk):
         self._apply_window_icon()
         # CustomTkinter schedules an internal after(200) that resets iconbitmap on Windows;
         # re-apply at 240ms and 500ms so the GameSaveVault icon stays in taskbar & titlebar.
-        self.after(240, self._apply_window_icon)
-        self.after(500, self._apply_window_icon)
+        self._schedule_after(240, self._apply_window_icon)
+        self._schedule_after(500, self._apply_window_icon)
 
         self.entries: List[SaveEntry] = []
         self._entries_by_id: Dict[str, SaveEntry] = {}
@@ -859,7 +861,6 @@ class GameSaveBackupApp(ctk.CTk):
         self._pending_mc_clones: List[SaveEntry] = []
         self._last_rotation_warning: str = ""
         self._scan_generation: int = 0
-        self._is_closing: bool = False
         self._lang_code_to_label: Dict[str, str] = {}
         self._lang_label_to_code: Dict[str, str] = {}
 
@@ -937,8 +938,71 @@ class GameSaveBackupApp(ctk.CTk):
         self.bind_all("<Button-1>", self._on_global_left_click, add="+")
         self.bind_all("<Escape>", lambda _ev: self._close_floating_popups(), add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(60, self._poll_events)
-        self.after(140, self.start_scan)
+        self._schedule_after(60, self._poll_events)
+        self._schedule_after(140, self.start_scan)
+
+    def _schedule_after(self, delay_ms: int, callback: Callable[[], None]) -> Optional[str]:
+        if not self._is_ui_alive():
+            return None
+        tracked = self.__dict__.setdefault("_tracked_after_ids", set())
+        aid_box: List[Optional[str]] = [None]
+
+        def _wrapped() -> None:
+            aid = aid_box[0]
+            if aid is not None:
+                tracked.discard(aid)
+            if not self._is_ui_alive():
+                return
+            callback()
+
+        try:
+            aid = self.after(delay_ms, _wrapped)
+        except Exception:
+            return None
+        aid_box[0] = aid
+        tracked.add(aid)
+        return aid
+
+    def _cancel_after_id(self, aid: Optional[str]) -> None:
+        if not aid:
+            return
+        tracked = self.__dict__.get("_tracked_after_ids")
+        if isinstance(tracked, set):
+            tracked.discard(aid)
+        try:
+            self.after_cancel(aid)
+        except Exception:
+            pass
+
+    def _cancel_all_after_callbacks(self) -> None:
+        tracked = self.__dict__.get("_tracked_after_ids")
+        if isinstance(tracked, set):
+            for aid in list(tracked):
+                try:
+                    self.after_cancel(aid)
+                except Exception:
+                    pass
+            tracked.clear()
+        for attr in ("_search_after_id", "_col_resize_after_id", "_marquee_after_id"):
+            aid = self.__dict__.get(attr)
+            if aid:
+                try:
+                    self.after_cancel(aid)
+                except Exception:
+                    pass
+                self.__dict__[attr] = None
+        try:
+            tk_inst = getattr(self, "tk", None)
+            if tk_inst is not None and hasattr(tk_inst, "call"):
+                for pending_id in tk_inst.splitlist(tk_inst.call("after", "info")):
+                    try:
+                        # Cancel at Tcl level without calling deletecommand() on child widgets'
+                        # _tclCommands entries (which child.destroy() will delete cleanly).
+                        tk_inst.call("after", "cancel", pending_id)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     def _is_ui_alive(self) -> bool:
         if bool(self.__dict__.get("_is_closing", False)):
@@ -3307,7 +3371,7 @@ class GameSaveBackupApp(ctk.CTk):
 
     def _refresh_cache_and_ignored_box(self) -> None:
         ic_bytes = self.icon_manager.cache_size_bytes()
-        app_count = len(self.steam_resolver._cache)
+        app_count = self.steam_resolver.cached_count()
         self._cache_info_lbl.configure(
             text=tr("settings.cache_info", size=format_bytes(ic_bytes), count=app_count)
         )
@@ -3721,10 +3785,7 @@ class GameSaveBackupApp(ctk.CTk):
             return
         if self.__dict__.get("_active_modal_overlay") is not None:
             # Never start a background worker underneath an open modal (prevents concurrent workers)
-            try:
-                self.after(300, self.start_scan)
-            except Exception:
-                pass
+            self._schedule_after(300, self.start_scan)
             return
         cur_worker = self.__dict__.get("_worker_thread")
         if cur_worker is not None and cur_worker.is_alive():
@@ -4290,7 +4351,11 @@ class GameSaveBackupApp(ctk.CTk):
         popup.geometry(f"+{px}+{py}")
 
         self._apply_window_icon(popup)
-        popup.after(220, lambda p=popup: self._apply_window_icon(p))
+        popup_icon_aid: Optional[str] = None
+        try:
+            popup_icon_aid = popup.after(220, lambda p=popup: self._apply_window_icon(p))
+        except Exception:
+            popup_icon_aid = None
 
         popup.deiconify()
         popup.lift()
@@ -4306,6 +4371,11 @@ class GameSaveBackupApp(ctk.CTk):
         except tk.TclError:
             return resolved_close_key
         finally:
+            if popup_icon_aid:
+                try:
+                    popup.after_cancel(popup_icon_aid)
+                except Exception:
+                    pass
             if self._active_modal_overlay is popup:
                 self._active_modal_overlay = None
                 self._active_modal_cancel_cb = None
@@ -5398,14 +5468,14 @@ class GameSaveBackupApp(ctk.CTk):
                 self._col_size_w = max(72, min(240, start_w + dx))
             self._draw_header_canvas()
             if self._col_resize_after_id is None:
-                self._col_resize_after_id = self.after(18, self._apply_column_widths_to_rows)
+                self._col_resize_after_id = self._schedule_after(18, self._apply_column_widths_to_rows)
 
         def _on_header_release(_event) -> None:
             if not drag_state.get("target"):
                 return
             drag_state["target"] = None
             if self._col_resize_after_id is not None:
-                self.after_cancel(self._col_resize_after_id)
+                self._cancel_after_id(self._col_resize_after_id)
                 self._col_resize_after_id = None
             self._apply_column_widths_to_rows()
 
@@ -5488,7 +5558,7 @@ class GameSaveBackupApp(ctk.CTk):
                 if state["last_w"] < 0:
                     _apply_fit()
                 else:
-                    state["fit_after"] = self.after(45, _apply_fit)
+                    state["fit_after"] = self._schedule_after(45, _apply_fit)
 
         def _apply_bbox() -> None:
             state["bbox_after"] = None
@@ -5503,7 +5573,7 @@ class GameSaveBackupApp(ctk.CTk):
             if not sf.winfo_ismapped():
                 return
             if state["bbox_after"] is None:
-                state["bbox_after"] = self.after(25, _apply_bbox)
+                state["bbox_after"] = self._schedule_after(25, _apply_bbox)
 
         orig_check = sf.check_if_master_is_canvas
 
@@ -6026,7 +6096,7 @@ class GameSaveBackupApp(ctk.CTk):
         finally:
             try:
                 if self._is_ui_alive():
-                    self.after(55, self._poll_events)
+                    self._schedule_after(55, self._poll_events)
             except Exception:
                 pass
 
@@ -6172,7 +6242,7 @@ class GameSaveBackupApp(ctk.CTk):
         self._restore_report_box.configure(state="disabled")
 
         if orig_mode and ok_n > 0:
-            self.after(250, self.start_scan)
+            self._schedule_after(250, self.start_scan)
 
     # ------------------------------------------------------------------
     # Single-Surface Canvas Table Rendering, Hover Marquee & Row Actions
@@ -6215,10 +6285,7 @@ class GameSaveBackupApp(ctk.CTk):
     def _stop_marquee(self) -> None:
         self._marquee_token += 1
         if self._marquee_after_id is not None:
-            try:
-                self.after_cancel(self._marquee_after_id)
-            except Exception:
-                pass
+            self._cancel_after_id(self._marquee_after_id)
             self._marquee_after_id = None
         if self._active_marquee_zone is not None:
             z = self._active_marquee_zone
@@ -6260,9 +6327,9 @@ class GameSaveBackupApp(ctk.CTk):
                         self._table_canvas.itemconfigure(text_id, text=zone["clipped_text"])
                     except Exception:
                         return
-                    self._marquee_after_id = self.after(650, tick)
+                    self._marquee_after_id = self._schedule_after(650, tick)
 
-                self._marquee_after_id = self.after(750, reset_start)
+                self._marquee_after_id = self._schedule_after(750, reset_start)
                 return
 
             fitted, _ = self._fit_text_to_px(sub, font_obj, max_w)
@@ -6270,9 +6337,9 @@ class GameSaveBackupApp(ctk.CTk):
                 self._table_canvas.itemconfigure(text_id, text=fitted)
             except Exception:
                 return
-            self._marquee_after_id = self.after(55, tick)
+            self._marquee_after_id = self._schedule_after(55, tick)
 
-        self._marquee_after_id = self.after(220, tick)
+        self._marquee_after_id = self._schedule_after(220, tick)
 
     def _register_canvas_pill(
         self,
@@ -7575,7 +7642,7 @@ class GameSaveBackupApp(ctk.CTk):
         self._render_rows(preserve_scroll=True)
         if self._info_panel_bboxes is not None:
             _, cy0, _, cy1 = self._info_panel_bboxes["card_bbox"]
-            self.after(15, lambda t=cy0, b=cy1: self._ensure_y_range_visible(t, b))
+            self._schedule_after(15, lambda t=cy0, b=cy1: self._ensure_y_range_visible(t, b))
 
     def _show_result_banner(self, text: str, border_color: str = "#16A34A") -> None:
         self.result_banner.configure(border_color=border_color)
@@ -8176,12 +8243,13 @@ class GameSaveBackupApp(ctk.CTk):
 
         dest_root = Path(self.config.destination_dir)
         lib_roots = list(self.config.game_library_roots)
+        pull_snapshot = [dataclasses.replace(e, warnings=list(e.warnings)) for e in pull_entries]
 
         def worker() -> None:
             try:
                 res = sync_pull_entries_from_current(
                     dest_root,
-                    pull_entries,
+                    pull_snapshot,
                     create_safety_backup=True,
                     game_library_roots=lib_roots,
                     cancel_event=self._cancel_event,
@@ -8395,8 +8463,8 @@ class GameSaveBackupApp(ctk.CTk):
 
     def _schedule_filter_refresh(self) -> None:
         if self._search_after_id is not None:
-            self.after_cancel(self._search_after_id)
-        self._search_after_id = self.after(180, self._render_rows)
+            self._cancel_after_id(self._search_after_id)
+        self._search_after_id = self._schedule_after(180, self._render_rows)
 
     @staticmethod
     def _format_entry_size(entry: SaveEntry) -> str:
@@ -8544,4 +8612,5 @@ class GameSaveBackupApp(ctk.CTk):
             self.config_store.save(self.config, self.entries or None)
         except Exception:
             pass
+        self._cancel_all_after_callbacks()
         self.destroy()

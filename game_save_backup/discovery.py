@@ -1392,7 +1392,7 @@ class SaveDiscovery:
         pre_step3_pairs: List[Tuple[str, Optional[str]]] = []
         for aid, sname in self.steam_resolver._local_names.items():
             pre_step3_pairs.append((sname, aid))
-        for aid, sname in self.steam_resolver._cache.items():
+        for aid, sname in self.steam_resolver.cached_items_snapshot():
             pre_step3_pairs.append((sname, aid))
         for title, _ in epic_installs:
             pre_step3_pairs.append((title, None))

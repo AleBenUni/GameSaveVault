@@ -195,6 +195,14 @@ class SteamResolver:
                 dirs.append(ud)
         return dirs
 
+    def cached_count(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+    def cached_items_snapshot(self) -> List[tuple[str, str]]:
+        with self._lock:
+            return list(self._cache.items())
+
     def resolve_local_only(self, appid: str) -> Optional[str]:
         appid = str(appid).strip()
         if appid in self._local_names:

@@ -1505,6 +1505,7 @@ class TestE2ETier1FeatureCoverage(_E2EBaseTestCase):
 
         app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_F6_04", dest_dir=dest)
         try:
+            self._drain_initial_scan(app)
             app.show_page("restore")
             app.update()
             app._bulk_restore_select(True)
@@ -3941,6 +3942,7 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
             config_overrides={"language": "en", "theme_mode": "Dark"},
         )
         try:
+            self._drain_initial_scan(app)
             self.assertTrue(hasattr(app, "_is_ui_alive"), "M4 [UI-M1] _is_ui_alive missing")
             self.assertEqual(get_language(), "en", "M4 RM-Sec5 language='en' not active")
             self.assertIn("official", ALL_FILTER_TAGS, "M4 RM-Sec5 internal filter IDs missing")
@@ -4305,6 +4307,51 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
             with mock.patch("game_save_backup.ui.filedialog.askdirectory", return_value="C:\\"):
                 add_cmd()
             self.assertNotIn("C:\\", app.config.game_library_roots)
+        finally:
+            cleanup()
+
+    def test_E2E_BUG10_after_timers_cancelled_on_close_and_thread_safe_sync_snapshot(self) -> None:
+        dest = self.tmp / "Vault_BUG10"
+        app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_BUG10", dest_dir=dest)
+        try:
+            self._drain_initial_scan(app)
+            # SteamResolver exposes thread-safe helpers
+            app.steam_resolver._cache["620"] = "Portal 2"
+            self.assertEqual(app.steam_resolver.cached_count(), 1)
+            self.assertEqual(app.steam_resolver.cached_items_snapshot(), [("620", "Portal 2")])
+
+            # _execute_multi_pc_sync sends cloned SaveEntry snapshots to worker (not live UI objects)
+            save_dir = self.tmp / "Bug10_Save"
+            self._write_file(save_dir / "s.sav", b"v1")
+            e = self._make_entry(save_dir, "SyncSnapGame")
+            BackupEngine(dest).run_backup([e])
+            captured_entries: List[SaveEntry] = []
+
+            def _fake_pull(_dest, entries_arg, **_kw):
+                captured_entries.extend(entries_arg)
+                return []
+
+            with mock.patch("game_save_backup.ui.sync_pull_entries_from_current", side_effect=_fake_pull):
+                app._execute_multi_pc_sync([e], run_backup_after=False)
+                wt = app.__dict__.get("_worker_thread")
+                if wt is not None:
+                    wt.join(timeout=3.0)
+                for _ in range(30):
+                    app._poll_events()
+                    if app._event_queue.empty():
+                        break
+            self.assertEqual(len(captured_entries), 1)
+            self.assertIsNot(captured_entries[0], e)
+            self.assertFalse(app._is_sync_running)
+
+            # _on_close cancels all tracked after() callbacks before destroy
+            app._schedule_filter_refresh()
+            self.assertTrue(bool(app._tracked_after_ids))
+            app._on_close()
+            self.assertEqual(app._tracked_after_ids, set())
+            self.assertIsNone(app._search_after_id)
+            self.assertIsNone(app._col_resize_after_id)
+            self.assertIsNone(app._marquee_after_id)
         finally:
             cleanup()
 
