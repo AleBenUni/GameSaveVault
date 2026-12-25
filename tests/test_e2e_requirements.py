@@ -4228,6 +4228,43 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
         self.assertTrue(rep2.rotated)
         self.assertTrue((v_local / CURRENT_DIR_NAME / "manifest.json").is_file())
 
+    def test_E2E_BUG04_chain_busy_recovery_restores_real_buttons_and_i18n(self) -> None:
+        dest = self.tmp / "Vault_BUG04"
+        app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_BUG04", dest_dir=dest)
+        try:
+            self._drain_initial_scan(app)
+            # Simulate mid-sync button layout (backup_btn & mid_btns hidden, pause/cancel gridded)
+            app._is_busy = True
+            app._is_backup_running = False
+            app._is_sync_running = False
+            app._restore_running = False
+            app.mid_btns.grid_remove()
+            app.backup_btn.grid_remove()
+            app.pause_btn.grid(row=0, column=3, padx=(0, 6), pady=(10, 6), sticky="e")
+            app.cancel_btn.grid(row=0, column=4, padx=(0, 14), pady=(10, 6), sticky="e")
+
+            class _StuckWorker:
+                def is_alive(self) -> bool:
+                    return True
+
+                def join(self, timeout: Optional[float] = None) -> None:
+                    return None
+
+            app._worker_thread = _StuckWorker()
+            app._start_backup_worker(allow_when_busy_chain=True)
+            app.update()
+
+            self.assertFalse(app._is_busy)
+            self.assertTrue(bool(app.backup_btn.grid_info()), "backup_btn must be restored after busy chain abort")
+            self.assertTrue(bool(app.mid_btns.grid_info()), "mid_btns must be restored after busy chain abort")
+            self.assertFalse(bool(app.pause_btn.grid_info()), "pause_btn must be hidden after busy chain abort")
+            self.assertFalse(bool(app.cancel_btn.grid_info()), "cancel_btn must be hidden after busy chain abort")
+            lbl_txt = str(app.progress_label.cget("text"))
+            self.assertNotEqual(lbl_txt, "status.ready")
+            self.assertEqual(lbl_txt, tr("backup.ready"))
+        finally:
+            cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

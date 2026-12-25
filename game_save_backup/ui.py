@@ -4858,9 +4858,9 @@ class GameSaveBackupApp(ctk.CTk):
             if cur_worker.is_alive():
                 pending_overrides.clear()
                 if allow_when_busy_chain:
-                    if "start_btn" in self.__dict__:
+                    if "backup_btn" in self.__dict__:
                         self._restore_backup_button()
-                    self._set_busy(False, tr("status.ready"))
+                    self._set_busy(False, tr("backup.ready"))
                 return
 
         selected_local = [e for e in self.entries if e.selected and e.exists]
