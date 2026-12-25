@@ -310,17 +310,21 @@ def compute_dir_size(path: Path, cancel_event: Optional[threading.Event] = None)
     return total_b, fcount, errs
 
 
-def _determine_entry_sync_state(
+def _determine_entry_sync_state_ex(
     local_files: List[Tuple[str, int, int, Path]],
     local_latest_mtime_ns: int,
     mitem: Optional[dict],
     cancel_event: Optional[threading.Event] = None,
-) -> SyncState:
-    """Compare local directory files against a Corrente manifest entry across PCs."""
+) -> Tuple[SyncState, bool]:
+    """Compare local directory files against a Corrente manifest entry across PCs.
+
+    Returns (sync_state, all_files_hashed), where all_files_hashed is True only if
+    every local file was cryptographically verified via SHA-256 against mitem.
+    """
     if cancel_event is not None and cancel_event.is_set():
-        return SyncState.UNKNOWN
+        return SyncState.UNKNOWN, False
     if not mitem:
-        return SyncState.LOCAL_ONLY
+        return SyncState.LOCAL_ONLY, False
 
     prev_files = mitem.get("files")
     backup_mtime_ns = _safe_int(mitem.get("latest_mtime_ns"), 0, min_v=0)
@@ -331,18 +335,18 @@ def _determine_entry_sync_state(
         backup_fcount = _safe_int(mitem.get("file_count"), -1)
         if backup_fcount >= 0 and backup_fcount != len(local_files):
             if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                return SyncState.BACKUP_NEWER
-            return SyncState.LOCAL_NEWER
+                return SyncState.BACKUP_NEWER, False
+            return SyncState.LOCAL_NEWER, False
         if backup_mtime_ns > 0 and abs(backup_mtime_ns - local_latest_mtime_ns) > 2_000_000_000:
             if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                return SyncState.BACKUP_NEWER
-            return SyncState.LOCAL_NEWER
-        return SyncState.UNKNOWN
+                return SyncState.BACKUP_NEWER, False
+            return SyncState.LOCAL_NEWER, False
+        return SyncState.UNKNOWN, False
 
     if len(prev_files) != len(local_files):
         if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-            return SyncState.BACKUP_NEWER
-        return SyncState.LOCAL_NEWER
+            return SyncState.BACKUP_NEWER, False
+        return SyncState.LOCAL_NEWER, False
 
     prev_map: Dict[str, Tuple[int, int, str]] = {}
     for f in prev_files:
@@ -357,16 +361,19 @@ def _determine_entry_sync_state(
             )
 
     needs_hash_check: List[Tuple[Path, str, int, int, int]] = []
+    skipped_unhashed = False
     for rel, sz, mt_ns, fpath in local_files:
         norm_rel = normalize_manifest_rel_path(rel)
         old = prev_map.get(norm_rel) if norm_rel else None
         if old is None or old[0] != sz:
             if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                return SyncState.BACKUP_NEWER
-            return SyncState.LOCAL_NEWER
+                return SyncState.BACKUP_NEWER, False
+            return SyncState.LOCAL_NEWER, False
         # If mtime differs by more than 1ms, or file is small (<= 8 MB), verify SHA-256 to be 100% certain
         if abs(mt_ns - old[1]) > 1_000_000 or sz <= 8 * 1024 * 1024:
             needs_hash_check.append((fpath, old[2], mt_ns, old[1], sz))
+        else:
+            skipped_unhashed = True
 
     # Always prioritize files whose timestamp actually changed before unchanged <= 8 MB files
     # so unchanged files cannot starve the 96 MB pre-flight hash budget.
@@ -376,32 +383,46 @@ def _determine_entry_sync_state(
     hashed_bytes = 0
     for fpath, expected_sha, mt_ns, old_mt_ns, _ in needs_hash_check:
         if cancel_event is not None and cancel_event.is_set():
-            return SyncState.UNKNOWN
+            return SyncState.UNKNOWN, False
         try:
             st_sz = fpath.stat().st_size
             if hashed_bytes + st_sz > 96 * 1024 * 1024:
-                # Never silently report IN_SYNC when an unhashed file's timestamp shifted significantly
-                if abs(mt_ns - old_mt_ns) > 2_500_000_000 or old_mt_ns <= 0:
+                # Never silently report IN_SYNC when an unhashed file's timestamp shifted (> 1ms)
+                if abs(mt_ns - old_mt_ns) > 1_000_000 or old_mt_ns <= 0:
                     if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                        return SyncState.BACKUP_NEWER
-                    return SyncState.LOCAL_NEWER
+                        return SyncState.BACKUP_NEWER, False
+                    return SyncState.LOCAL_NEWER, False
+                skipped_unhashed = True
                 continue
             hashed_bytes += st_sz
             if sha256_file(fpath) != expected_sha:
                 if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                    return SyncState.BACKUP_NEWER
-                return SyncState.LOCAL_NEWER
+                    return SyncState.BACKUP_NEWER, False
+                return SyncState.LOCAL_NEWER, False
         except OSError:
             # Never claim IN_SYNC when a file could not be read/hashed (prevents poisoning sync_baselines)
             if abs(mt_ns - old_mt_ns) > 1_000_000:
                 if backup_mtime_ns > local_latest_mtime_ns + 2_000_000_000:
-                    return SyncState.BACKUP_NEWER
-                return SyncState.LOCAL_NEWER
-            return SyncState.UNKNOWN
+                    return SyncState.BACKUP_NEWER, False
+                return SyncState.LOCAL_NEWER, False
+            return SyncState.UNKNOWN, False
 
     if cancel_event is not None and cancel_event.is_set():
-        return SyncState.UNKNOWN
-    return SyncState.IN_SYNC
+        return SyncState.UNKNOWN, False
+    return SyncState.IN_SYNC, (not skipped_unhashed)
+
+
+def _determine_entry_sync_state(
+    local_files: List[Tuple[str, int, int, Path]],
+    local_latest_mtime_ns: int,
+    mitem: Optional[dict],
+    cancel_event: Optional[threading.Event] = None,
+) -> SyncState:
+    """Compare local directory files against a Corrente manifest entry across PCs."""
+    state, _ = _determine_entry_sync_state_ex(
+        local_files, local_latest_mtime_ns, mitem, cancel_event=cancel_event
+    )
+    return state
 
 
 _UNSET_MANIFEST = object()
@@ -568,22 +589,51 @@ def analyze_entries(
                 if errs:
                     entry.sync_state = SyncState.UNKNOWN
                 else:
-                    raw_state = _determine_entry_sync_state(
+                    raw_state, all_files_hashed = _determine_entry_sync_state_ex(
                         file_tuples, latest_mt, mitem, cancel_event=cancel_event
                     )
                     if cancel_event is not None and cancel_event.is_set():
                         break
                     if raw_state == SyncState.IN_SYNC:
-                        entry.sync_state = SyncState.IN_SYNC
-                        if active_baselines is not None and mitem is not None:
-                            base_rec = build_sync_baseline_entry(
-                                mitem, latest_mt, fcount, total_b, local_files=file_tuples
+                        base = active_baselines.get(entry.entry_id) if active_baselines is not None else None
+                        if (
+                            not all_files_hashed
+                            and mitem is not None
+                            and isinstance(base, dict)
+                            and base.get("backup_sig")
+                        ):
+                            cur_sig = compute_manifest_files_signature(mitem.get("files"))
+                            backup_changed = bool(cur_sig) and cur_sig != base.get("backup_sig")
+                            local_changed = (
+                                latest_mt != _safe_int(base.get("local_mtime_ns"), 0)
+                                or fcount != _safe_int(base.get("local_file_count"), -1)
+                                or total_b != _safe_int(base.get("local_total_bytes"), -1)
                             )
-                            active_baselines[entry.entry_id] = base_rec
-                            if isinstance(sync_baselines_by_dest, dict) and (dest_bucket_key or dest_enc):
-                                sync_baselines_by_dest.setdefault(
-                                    dest_bucket_key or dest_enc, {}
-                                )[entry.entry_id] = base_rec
+                            if not local_changed:
+                                base_meta_sig = str(base.get("local_meta_sig") or "")
+                                if base_meta_sig:
+                                    cur_meta_sig = compute_files_meta_signature(file_tuples)
+                                    if cur_meta_sig != base_meta_sig:
+                                        local_changed = True
+                            if backup_changed and local_changed:
+                                entry.sync_state = SyncState.CONFLICT
+                            elif backup_changed and not local_changed:
+                                entry.sync_state = SyncState.BACKUP_NEWER
+                            elif local_changed and not backup_changed:
+                                entry.sync_state = SyncState.LOCAL_NEWER
+                            else:
+                                entry.sync_state = SyncState.IN_SYNC
+                        else:
+                            entry.sync_state = SyncState.IN_SYNC
+                            if active_baselines is not None and mitem is not None:
+                                base_rec = build_sync_baseline_entry(
+                                    mitem, latest_mt, fcount, total_b, local_files=file_tuples
+                                )
+                                active_baselines[entry.entry_id] = base_rec
+                                if isinstance(sync_baselines_by_dest, dict) and (dest_bucket_key or dest_enc):
+                                    sync_baselines_by_dest.setdefault(
+                                        dest_bucket_key or dest_enc, {}
+                                    )[entry.entry_id] = base_rec
                     elif (
                         active_baselines is not None
                         and mitem is not None

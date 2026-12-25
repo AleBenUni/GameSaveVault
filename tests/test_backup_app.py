@@ -5265,6 +5265,85 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(warn_scan_entry.status, EntryStatus.WARNING)
         self.assertIn("1", warn_scan_entry.status_detail)
 
+    def test_bug01_over_96mb_close_mtime_conflict_and_no_baseline_poisoning(self) -> None:
+        from game_save_backup.backup_engine import _determine_entry_sync_state, analyze_entries
+        from game_save_backup.config_store import build_sync_baseline_entry
+
+        save_dir = self.tmp / "Bug01_BigSave"
+        big_file = save_dir / "memcard.ps2"
+        big_file.parent.mkdir(parents=True, exist_ok=True)
+        sz = 97 * 1024 * 1024
+        with open(big_file, "wb") as fh:
+            fh.seek(sz - 1)
+            fh.write(b"\x01")
+
+        mt0 = 1_700_000_000_000_000_000
+        mt_pc1 = mt0 + 5_000_000_000
+        mt_pc2 = mt0 + 6_500_000_000  # delta = 1.5s <= 2.5s!
+        os.utime(big_file, ns=(mt_pc1, mt_pc1))
+
+        eid = make_entry_id(save_dir)
+        e = SaveEntry(
+            entry_id=eid,
+            name="BigMemcard",
+            source_path=str(save_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+        )
+        base_item = {
+            "entry_id": eid,
+            "latest_mtime_ns": mt0,
+            "file_count": 1,
+            "files": [{"rel_path": "memcard.ps2", "size": sz, "mtime_ns": mt0, "sha256": "a" * 64}],
+        }
+        baseline = build_sync_baseline_entry(
+            base_item, mt0, 1, sz, local_files=[("memcard.ps2", sz, mt0, big_file)]
+        )
+        orig_base_sig = baseline["backup_sig"]
+        rem_item = {
+            "entry_id": eid,
+            "name": e.name,
+            "source_path": encode_portable_path(str(save_dir)),
+            "latest_mtime_ns": mt_pc2,
+            "file_count": 1,
+            "files": [{"rel_path": "memcard.ps2", "size": sz, "mtime_ns": mt_pc2, "sha256": "b" * 64}],
+        }
+        # 1) Direct sync state check must NOT return IN_SYNC for 1.5s mtime shift > 1ms
+        self.assertNotEqual(
+            _determine_entry_sync_state([("memcard.ps2", sz, mt_pc1, big_file)], mt_pc1, rem_item),
+            SyncState.IN_SYNC,
+        )
+        # 2) Full analyze_entries with close timestamps (1.5s apart) must detect CONFLICT and NOT poison baseline
+        baselines = {eid: dict(baseline)}
+        analyze_entries(
+            [e],
+            500,
+            current_manifest={"timestamp": "t", "machine_id": "PC2", "entries": [rem_item]},
+            sync_baselines=baselines,
+        )
+        self.assertEqual(e.sync_state, SyncState.CONFLICT)
+        self.assertEqual(baselines[eid]["backup_sig"], orig_base_sig)
+
+        # 3) Even if both PCs happen to have identical mtime (mt_pc1 == mt_pc2), changed backup_sig + changed local mtime vs baseline MUST still detect CONFLICT
+        rem_same_mt = {
+            "entry_id": eid,
+            "name": e.name,
+            "source_path": encode_portable_path(str(save_dir)),
+            "latest_mtime_ns": mt_pc1,
+            "file_count": 1,
+            "files": [{"rel_path": "memcard.ps2", "size": sz, "mtime_ns": mt_pc1, "sha256": "c" * 64}],
+        }
+        baselines2 = {eid: dict(baseline)}
+        analyze_entries(
+            [e],
+            500,
+            current_manifest={"timestamp": "t", "machine_id": "PC2", "entries": [rem_same_mt]},
+            sync_baselines=baselines2,
+        )
+        self.assertEqual(e.sync_state, SyncState.CONFLICT)
+        self.assertEqual(baselines2[eid]["backup_sig"], orig_base_sig)
+
 
 if __name__ == "__main__":
     unittest.main()
