@@ -2732,9 +2732,16 @@ class GameSaveBackupApp(ctk.CTk):
             if not chosen or self._is_busy:
                 return
             norm = os.path.normpath(chosen)
+            p_norm = Path(norm)
+            try:
+                resolved_norm = p_norm.resolve()
+            except OSError:
+                resolved_norm = Path(os.path.abspath(norm))
+            is_drive_root = resolved_norm.parent == resolved_norm
+            extra_forb = () if is_drive_root else (Path(self.config.destination_dir), self.data_dir)
             forbidden, reason = is_forbidden_library_or_dest_root(
-                Path(norm),
-                extra_forbidden=(Path(self.config.destination_dir), self.data_dir),
+                p_norm,
+                extra_forbidden=extra_forb,
                 allow_temp=True,
                 allow_secondary_drive_root=True,
             )
@@ -7586,8 +7593,16 @@ class GameSaveBackupApp(ctk.CTk):
             return False, tr("backup.dest_err_sysroot")
         extra_forb: List[Path] = [self.data_dir]
         for lib_r in self.config.game_library_roots:
-            if lib_r:
-                extra_forb.append(Path(lib_r))
+            if not lib_r:
+                continue
+            p_lib = Path(lib_r)
+            try:
+                resolved_lib = p_lib.resolve()
+            except OSError:
+                resolved_lib = Path(os.path.abspath(lib_r))
+            if resolved_lib.parent == resolved_lib:
+                continue
+            extra_forb.append(p_lib)
         forbidden, reason = is_forbidden_library_or_dest_root(
             p,
             extra_forbidden=tuple(extra_forb),

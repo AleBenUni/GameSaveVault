@@ -4265,6 +4265,49 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
         finally:
             cleanup()
 
+    def test_E2E_BUG08_secondary_drive_root_coexists_with_dest_on_same_drive(self) -> None:
+        # 1) _validate_destination_dir accepts D:\GameSaveBackups when D:\ is in game_library_roots
+        #    while still blocking D:\ itself and any overlap with non-root library D:\Games
+        dummy = self._dummy_app(self.data_dir, Path(r"D:\GameSaveBackups"))
+        dummy.config.game_library_roots = ["D:\\", r"D:\Games"]
+        ok_sub, err_sub = dummy._validate_destination_dir(r"D:\GameSaveBackups")
+        self.assertTrue(ok_sub, err_sub)
+        ok_root, _ = dummy._validate_destination_dir("D:\\")
+        self.assertFalse(ok_root, "D:\\ itself must remain blocked as destination_dir")
+        ok_games, _ = dummy._validate_destination_dir(r"D:\Games\Backups")
+        self.assertFalse(ok_games, "Non-root library overlap must remain blocked")
+
+        # 2) Real app add_lib accepts D:\ even when destination_dir is on D:\GameSaveBackups,
+        #    while still rejecting D:\GameSaveBackups itself and C:\
+        dest = self.tmp / "Vault_BUG08"
+        app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_BUG08", dest_dir=dest)
+        try:
+            self._drain_initial_scan(app)
+            app.config.destination_dir = r"D:\GameSaveBackups"
+            app.config.game_library_roots = []
+            app.show_page("libraries")
+            app.update()
+            add_btns = self._find_buttons_by_text(app._pages["libraries"], tr("libraries.add_btn"))
+            self.assertTrue(add_btns)
+            add_cmd = add_btns[0].cget("command")
+
+            # Adding D:\ succeeds even though destination_dir is D:\GameSaveBackups
+            with mock.patch("game_save_backup.ui.filedialog.askdirectory", return_value="D:\\"):
+                add_cmd()
+            self.assertIn("D:\\", app.config.game_library_roots)
+
+            # Adding D:\GameSaveBackups\Sub is still rejected
+            with mock.patch("game_save_backup.ui.filedialog.askdirectory", return_value=r"D:\GameSaveBackups\Sub"):
+                add_cmd()
+            self.assertNotIn(r"D:\GameSaveBackups\Sub", app.config.game_library_roots)
+
+            # Adding C:\ is still rejected
+            with mock.patch("game_save_backup.ui.filedialog.askdirectory", return_value="C:\\"):
+                add_cmd()
+            self.assertNotIn("C:\\", app.config.game_library_roots)
+        finally:
+            cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
