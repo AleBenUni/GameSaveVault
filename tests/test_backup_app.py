@@ -5542,6 +5542,61 @@ class TestGameSaveBackup(unittest.TestCase):
             self.assertFalse(res_b[0].success)
             self.assertEqual((target_dir / "slot.sav").read_bytes(), b"LOCAL_SAFE")
 
+    def test_bug05_sync_pc_does_not_start_backup_when_only_mc_clone_fails(self) -> None:
+        from game_save_backup import ui as ui_mod
+        from game_save_backup.ui import GameSaveBackupApp
+
+        dest = self.tmp / "Bug05_Vault"
+        mc_world = (
+            self.roots.roaming_appdata
+            / "Minecraft Bedrock"
+            / "Users"
+            / "12345"
+            / "games"
+            / "com.mojang"
+            / "minecraftWorlds"
+            / "WorldA"
+        )
+        self._make_file(mc_world / "level.dat", b"local-mc")
+        mc_e = SaveEntry(
+            entry_id=make_entry_id(mc_world),
+            name="Minecraft Bedrock (Mondo: WorldA)",
+            source_path=str(mc_world),
+            source_type=SourceType.OFFICIAL,
+            root_label="Mondo Bedrock: WorldA",
+            selected=True,
+            exists=True,
+            size_bytes=128,
+            sync_state=SyncState.CONFLICT,
+        )
+        BackupEngine(dest).run_backup([mc_e])
+
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app.config = BackupConfig(destination_dir=str(dest), heavy_warning_mb=500)
+        app.entries = [mc_e]
+        app._entries_by_id = {mc_e.entry_id: mc_e}
+        app._is_busy = False
+        app._is_closing = False
+        app._pending_push_override_ids = set()
+        app._active_push_override_ids = set()
+        app._pending_mc_clones = []
+        app._is_ui_alive = lambda: True
+        app._render_rows = mock.Mock()
+        app._update_summary = mock.Mock()
+        app._show_result_banner = mock.Mock()
+        app._emit_log = mock.Mock()
+        app._execute_multi_pc_sync = mock.Mock()
+        app._start_backup_worker = mock.Mock()
+        app._show_in_app_modal = mock.Mock(side_effect=["resolve_conflicts", "clone_mc_and_pull"])
+
+        with mock.patch.object(ui_mod, "clone_local_minecraft_world_for_conflict", side_effect=OSError("locked")):
+            app._on_sync_pc_click()
+
+        self.assertFalse(mc_e.selected)
+        app._show_result_banner.assert_called_once()
+        app._execute_multi_pc_sync.assert_not_called()
+        app._start_backup_worker.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

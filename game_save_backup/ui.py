@@ -8045,13 +8045,26 @@ class GameSaveBackupApp(ctk.CTk):
                 return
 
         combined_pull, did_clone = self._materialize_pending_mc_clones(combined_pull, cloned_mc)
-        if did_clone:
-            should_push = True
+        if choice == "pull_only":
+            should_push = did_clone
+        elif should_push or did_clone:
+            remaining_pushes = [
+                e for e in self.entries
+                if e.selected and e.exists and e.sync_state in (SyncState.LOCAL_NEWER, SyncState.LOCAL_ONLY)
+            ]
+            pending_ov = self.__dict__.get("_pending_push_override_ids", set())
+            remaining_override_pushes = [
+                c for c in conflicts
+                if c.selected and c.exists and c.entry_id in pending_ov
+            ]
+            should_push = bool(remaining_pushes or remaining_override_pushes or did_clone)
 
         if combined_pull:
             self._execute_multi_pc_sync(pull_entries=combined_pull, run_backup_after=should_push)
         elif should_push:
             self._start_backup_worker()
+        else:
+            self.__dict__.setdefault("_pending_push_override_ids", set()).clear()
 
     def _execute_multi_pc_sync(
         self,
