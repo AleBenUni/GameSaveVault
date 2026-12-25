@@ -5597,6 +5597,111 @@ class TestGameSaveBackup(unittest.TestCase):
         app._execute_multi_pc_sync.assert_not_called()
         app._start_backup_worker.assert_not_called()
 
+    def test_bug06_rotated_backup_restores_conflict_when_locked_override_preserves_remote_zip(self) -> None:
+        from game_save_backup.models import BackupRunReport, GameBackupResult
+        from game_save_backup.ui import GameSaveBackupApp
+
+        dest = self.tmp / "Bug06_Vault"
+        ok_dir = self.tmp / "Bug06_OkGame"
+        conf_dir = self.tmp / "Bug06_ConfGame"
+        self._make_file(ok_dir / "a.sav", b"ok")
+        self._make_file(conf_dir / "b.sav", b"local-locked")
+
+        e_ok = SaveEntry(
+            entry_id="bug06_ok",
+            name="OkGame",
+            source_path=str(ok_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+            exists=True,
+            size_bytes=2,
+            sync_state=SyncState.LOCAL_NEWER,
+        )
+        e_conf = SaveEntry(
+            entry_id="bug06_conf",
+            name="ConfGame",
+            source_path=str(conf_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+            exists=True,
+            size_bytes=12,
+            sync_state=SyncState.LOCAL_NEWER,  # temporarily flipped from CONFLICT by _start_backup_worker
+        )
+        e_err = SaveEntry(
+            entry_id="bug06_err",
+            name="ErrGame",
+            source_path=str(self.tmp / "Bug06_ErrGame"),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+            exists=True,
+            size_bytes=12,
+            sync_state=SyncState.LOCAL_NEWER,
+        )
+
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app.config = BackupConfig(destination_dir=str(dest))
+        app.config_store = ConfigStore(self.tmp / "bug06_cfg.json")
+        app.entries = [e_ok, e_conf, e_err]
+        app._entries_by_id = {e.entry_id: e for e in app.entries}
+        app._active_push_override_ids = {e_conf.entry_id, e_err.entry_id}
+
+        res_ok = GameBackupResult(
+            entry_id=e_ok.entry_id,
+            name=e_ok.name,
+            source_path=e_ok.source_path,
+            root_label="Custom",
+            source_type="Personalizzato",
+            zip_rel_path="Personalizzato/OkGame.zip",
+            status=EntryStatus.OK,
+            file_count=1,
+            verified_count=1,
+            uncompressed_bytes=2,
+            compressed_bytes=2,
+        )
+        res_conf_reused = GameBackupResult(
+            entry_id=e_conf.entry_id,
+            name=e_conf.name,
+            source_path=e_conf.source_path,
+            root_label="Custom",
+            source_type="Personalizzato",
+            zip_rel_path="Personalizzato/ConfGame.zip",
+            status=EntryStatus.WARNING,
+            reused_from_previous=True,
+            warnings=["locked b.sav"],
+        )
+        res_err = GameBackupResult(
+            entry_id=e_err.entry_id,
+            name=e_err.name,
+            source_path=e_err.source_path,
+            root_label="Custom",
+            source_type="Personalizzato",
+            zip_rel_path="",
+            status=EntryStatus.ERROR,
+            errors=["read failed"],
+        )
+        rep = BackupRunReport(
+            timestamp="2026-12-01 12:00:00",
+            destination_root=str(dest),
+            compression_mode="deflate_max",
+            cancelled=False,
+            rotated=True,
+            results=[res_ok, res_conf_reused, res_err],
+            committed_manifest={
+                "version": 2,
+                "timestamp": "2026-12-01 12:00:00",
+                "machine_id": "PC1",
+                "entries": [res_ok.to_manifest_dict(), res_conf_reused.to_manifest_dict()],
+            },
+        )
+        app._commit_backup_done_state(rep)
+        self.assertEqual(e_ok.sync_state, SyncState.IN_SYNC)
+        self.assertEqual(e_conf.sync_state, SyncState.CONFLICT)
+        self.assertEqual(e_err.sync_state, SyncState.CONFLICT)
+        self.assertEqual(app._active_push_override_ids, set())
+
 
 if __name__ == "__main__":
     unittest.main()

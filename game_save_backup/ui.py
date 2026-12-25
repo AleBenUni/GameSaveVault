@@ -5579,7 +5579,21 @@ class GameSaveBackupApp(ctk.CTk):
                 if entry.entry_id not in results_by_id and entry.source_path:
                     matched_res = results_by_src.get(normalize_path_key(entry.source_path))
                     if matched_res is not None and matched_res.entry_id:
+                        if entry.entry_id in active_overrides:
+                            active_overrides.discard(entry.entry_id)
+                            active_overrides.add(matched_res.entry_id)
                         entry.entry_id = matched_res.entry_id
+
+        def _override_push_failed(res_item: Optional[GameBackupResult]) -> bool:
+            if res_item is None:
+                return True
+            if res_item.status in (EntryStatus.ERROR, EntryStatus.MISSING, EntryStatus.PRESERVED):
+                return True
+            if not res_item.zip_rel_path:
+                return True
+            if res_item.status == EntryStatus.WARNING and bool(getattr(res_item, "reused_from_previous", False)):
+                return True
+            return False
 
         current_manifest = getattr(report, "committed_manifest", None)
         if current_manifest is None and report.rotated and not report.cancelled:
@@ -5625,6 +5639,8 @@ class GameSaveBackupApp(ctk.CTk):
                                 m, mt_ns, fcnt, ubytes
                             )
                             continue
+                    if entry.entry_id in active_overrides and _override_push_failed(res_item):
+                        entry.sync_state = SyncState.CONFLICT
                     if res_item is None or res_item.status not in (
                         EntryStatus.OK,
                         EntryStatus.UNCHANGED,
@@ -5637,6 +5653,8 @@ class GameSaveBackupApp(ctk.CTk):
             else:
                 for entry in self.entries:
                     res_item = results_by_id.get(entry.entry_id)
+                    if entry.entry_id in active_overrides and _override_push_failed(res_item):
+                        entry.sync_state = SyncState.CONFLICT
                     if res_item is None or res_item.status not in (
                         EntryStatus.OK,
                         EntryStatus.UNCHANGED,
