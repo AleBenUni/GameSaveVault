@@ -1831,7 +1831,21 @@ class BackupEngine:
         root_label = str(prev_item.get("root_label", "Backup"))
         source_type = str(prev_item.get("source_type", "Sistema"))
         zip_rel = str(prev_item.get("zip_rel_path", ""))
-        zip_subpath = str(prev_item.get("zip_subpath", "") or "").replace("\\", "/").strip("/")
+        raw_subpath = str(prev_item.get("zip_subpath", "") or "").replace("\\", "/").strip("/")
+        zip_subpath = normalize_manifest_rel_path(raw_subpath) if raw_subpath else ""
+        if raw_subpath and not zip_subpath:
+            err = f"Sottopercorso archivio non valido per gioco conservato: {raw_subpath}"
+            log("ERROR", f"[{name}] {err}")
+            return GameBackupResult(
+                entry_id=eid,
+                name=name,
+                source_path=source_path,
+                root_label=root_label,
+                source_type=source_type,
+                zip_rel_path="",
+                status=EntryStatus.ERROR,
+                errors=[err],
+            )
         appid = prev_item.get("appid")
         raw_files = prev_item.get("files")
         expected_records = [

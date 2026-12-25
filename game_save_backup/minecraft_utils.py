@@ -33,6 +33,58 @@ def _safe_int(val: object, default: int = 0) -> int:
 
 _TEMP_SAVE_BACKUP_RE = re.compile(r"[_-]savebackup[_-]\d{8}[_-]\d{6}", flags=re.IGNORECASE)
 
+BEDROCK_NOISE_DIRS: frozenset[str] = frozenset(
+    {
+        "cache",
+        "caches",
+        "shadercache",
+        "shader cache",
+        "shader_cache",
+        "d3dscache",
+        "dx12cache",
+        "pipelinecache",
+        "gpucache",
+        "grshadercache",
+        "code cache",
+        "dawncache",
+        "graphitedawncache",
+        "logs",
+        "log",
+        "crashes",
+        "crashdumps",
+        "crashreports",
+        "crashreportclient",
+        "crashpad",
+        "minidumps",
+        "dumps",
+        "diagnostics",
+        "diagoutputdir",
+        ".sentry-native",
+        "temp",
+        "tmp",
+        "webview2",
+        "ebwebview",
+        "cef",
+        "telemetry",
+        "analytics",
+        "reportqueue",
+        "locales",
+        "redist",
+        "__pycache__",
+        "node_modules",
+        "dlss",
+        "benchmarkresults",
+        "flighting",
+        "premium_cache",
+        "treatments",
+        "blob_storage",
+        "service worker",
+        "indexeddb",
+        "local storage",
+        "session storage",
+    }
+)
+
 
 def is_ignored_temp_or_safety_dir(name: str) -> bool:
     """Return True if a folder name is an internal temp or .pre_restore safety backup directory."""
@@ -248,7 +300,7 @@ def _bucket_legacy_member(container_kind: str, rel_path: str) -> Optional[Tuple[
                 if len(parts) < 5:
                     return None
                 sub_dir = parts[3]
-                if is_ignored_temp_or_safety_dir(sub_dir):
+                if is_ignored_temp_or_safety_dir(sub_dir) or sub_dir.startswith(".") or sub_dir.lower() in BEDROCK_NOISE_DIRS:
                     return None
                 if sub_dir.lower() == "minecraftworlds":
                     if len(parts) < 6:
@@ -264,6 +316,7 @@ def _bucket_legacy_member(container_kind: str, rel_path: str) -> Optional[Tuple[
                 other_games_dir = parts[2]
                 if (
                     other_games_dir.lower() != "com.mojang"
+                    and other_games_dir.lower() not in BEDROCK_NOISE_DIRS
                     and not other_games_dir.startswith(".")
                     and not is_ignored_temp_or_safety_dir(other_games_dir)
                 ):
@@ -272,13 +325,13 @@ def _bucket_legacy_member(container_kind: str, rel_path: str) -> Optional[Tuple[
         if len(parts) < 3:
             return None
         top_other = parts[1]
-        if is_ignored_temp_or_safety_dir(top_other) or top_other.startswith("."):
+        if is_ignored_temp_or_safety_dir(top_other) or top_other.startswith(".") or top_other.lower() in BEDROCK_NOISE_DIRS:
             return None
         return ("/".join(parts[:2]), "bedrock_data", top_other)
 
     if container_kind == "bedrock_uwp":
         top = parts[0]
-        if is_ignored_temp_or_safety_dir(top):
+        if is_ignored_temp_or_safety_dir(top) or top.startswith(".") or top.lower() in BEDROCK_NOISE_DIRS:
             return None
         if top.lower() == "minecraftworlds":
             if len(parts) < 3:

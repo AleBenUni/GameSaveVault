@@ -5798,6 +5798,79 @@ class TestGameSaveBackup(unittest.TestCase):
         )
         self.assertEqual(e.sync_state, SyncState.BACKUP_NEWER)
 
+    def test_bug09_legacy_bedrock_noise_filtered_and_preserve_normalizes_dot_slash_subpath(self) -> None:
+        import hashlib
+        from game_save_backup.minecraft_utils import expand_legacy_minecraft_manifest
+
+        # 1) Legacy monolithic Bedrock manifest containing Flighting/logs/treatments/premium_cache must NOT resurrect noise entries
+        bedrock_users = self.roots.roaming_appdata / "Minecraft Bedrock" / "Users"
+        xuid_dir = bedrock_users / "253549999"
+        com_mojang = xuid_dir / "games" / "com.mojang"
+        self._make_file(com_mojang / "minecraftWorlds" / "RealW" / "level.dat", b"world")
+        self._make_file(com_mojang / "logs" / "latest.log", b"log")
+        self._make_file(com_mojang / "treatments" / "t.json", b"{}")
+        self._make_file(com_mojang / "premium_cache" / "p.bin", b"1")
+        self._make_file(xuid_dir / "Flighting" / "f.json", b"{}")
+
+        legacy_manifest = {
+            "version": 2,
+            "timestamp": "2026-01-01 10:00:00",
+            "entries": [
+                {
+                    "entry_id": "legacy_mc_1",
+                    "name": "Minecraft Bedrock",
+                    "source_path": str(bedrock_users),
+                    "root_label": "Minecraft Bedrock",
+                    "source_type": "Ufficiale",
+                    "zip_rel_path": "Ufficiale/Minecraft_Bedrock.zip",
+                    "files": [
+                        {"rel_path": "253549999/games/com.mojang/minecraftWorlds/RealW/level.dat", "size": 5, "mtime_ns": 1, "sha256": hashlib.sha256(b"world").hexdigest()},
+                        {"rel_path": "253549999/games/com.mojang/logs/latest.log", "size": 3, "mtime_ns": 1, "sha256": hashlib.sha256(b"log").hexdigest()},
+                        {"rel_path": "253549999/games/com.mojang/treatments/t.json", "size": 2, "mtime_ns": 1, "sha256": hashlib.sha256(b"{}").hexdigest()},
+                        {"rel_path": "253549999/games/com.mojang/premium_cache/p.bin", "size": 1, "mtime_ns": 1, "sha256": hashlib.sha256(b"1").hexdigest()},
+                        {"rel_path": "253549999/Flighting/f.json", "size": 2, "mtime_ns": 1, "sha256": hashlib.sha256(b"{}").hexdigest()},
+                    ],
+                }
+            ],
+        }
+        expanded, changed = expand_legacy_minecraft_manifest(legacy_manifest)
+        self.assertTrue(changed)
+        names = [e["name"] for e in expanded["entries"]]
+        self.assertEqual(len(names), 1, f"Noise dirs resurrected from legacy Bedrock manifest: {names}")
+        self.assertIn("RealW", names[0])
+
+        # 2) _preserve_and_verify_previous normalizes './WorldA' zip_subpath properly
+        dest = self.tmp / "Bug09_Vault"
+        cur_dir = dest / CURRENT_DIR_NAME
+        src_zip = cur_dir / "Ufficiale" / "LegacyMC.zip"
+        src_zip.parent.mkdir(parents=True, exist_ok=True)
+        w_bytes = b"world-a-level-dat"
+        with zipfile.ZipFile(src_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("./WorldA/level.dat", w_bytes)
+
+        eng = BackupEngine(dest)
+        eng.staging_dir.mkdir(parents=True, exist_ok=True)
+        prev_item = {
+            "entry_id": "bug09_w1",
+            "name": "WorldA",
+            "source_path": str(self.tmp / "WorldA"),
+            "root_label": "Mondo",
+            "source_type": "Ufficiale",
+            "zip_rel_path": "Ufficiale/LegacyMC.zip",
+            "zip_subpath": "./WorldA",
+            "files": [
+                {
+                    "rel_path": "level.dat",
+                    "size": len(w_bytes),
+                    "mtime_ns": 1,
+                    "sha256": hashlib.sha256(w_bytes).hexdigest(),
+                }
+            ],
+        }
+        res = eng._preserve_and_verify_previous(prev_item, lambda _lvl, _msg: None)
+        self.assertEqual(res.status, EntryStatus.PRESERVED, res.errors)
+        self.assertEqual(res.verified_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
