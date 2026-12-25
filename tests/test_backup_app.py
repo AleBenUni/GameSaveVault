@@ -5702,6 +5702,102 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(e_err.sync_state, SyncState.CONFLICT)
         self.assertEqual(app._active_push_override_ids, set())
 
+    def test_bug07_post_pull_baseline_uses_disk_file_tuples_avoiding_false_conflict(self) -> None:
+        import hashlib
+        from game_save_backup.backup_engine import analyze_entries
+        from game_save_backup.restore_engine import sync_pull_entries_from_current
+        from game_save_backup.ui import GameSaveBackupApp
+
+        dest = self.tmp / "Bug07_Vault"
+        cur_dir = dest / CURRENT_DIR_NAME
+        local_dir = self.tmp / "Bug07_LocalSave"
+        self._make_file(local_dir / "slot.sav", b"v0")
+
+        # Create Corrente backup with mtime_ns=0 in manifest (simulating FAT32/exFAT/legacy mtime mismatch)
+        zpath = cur_dir / "Personalizzato" / "PullGame__000007.zip"
+        zpath.parent.mkdir(parents=True, exist_ok=True)
+        payload_v1 = b"remote-v1-data"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("slot.sav", payload_v1)
+        eid = make_entry_id(local_dir)
+        man_v1 = {
+            "version": 2,
+            "timestamp": "2026-12-01 10:00:00",
+            "machine_id": "PC2",
+            "compression_mode": "deflate_max",
+            "entries": [
+                {
+                    "entry_id": eid,
+                    "name": "PullGame",
+                    "source_path": encode_portable_path(str(local_dir)),
+                    "root_label": "Custom",
+                    "source_type": "Personalizzato",
+                    "zip_rel_path": "Personalizzato/PullGame__000007.zip",
+                    "latest_mtime_ns": 0,
+                    "file_count": 1,
+                    "verified_count": 1,
+                    "uncompressed_bytes": len(payload_v1),
+                    "compressed_bytes": zpath.stat().st_size,
+                    "files": [
+                        {
+                            "rel_path": "slot.sav",
+                            "size": len(payload_v1),
+                            "mtime_ns": 0,
+                            "sha256": hashlib.sha256(payload_v1).hexdigest(),
+                        }
+                    ],
+                }
+            ],
+        }
+        (cur_dir / "manifest.json").write_text(json.dumps(man_v1), encoding="utf-8")
+
+        e = SaveEntry(
+            entry_id=eid,
+            name="PullGame",
+            source_path=str(local_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+            exists=True,
+        )
+        pull_res = sync_pull_entries_from_current(dest, [e], create_safety_backup=False)
+        self.assertTrue(pull_res[0].success, pull_res[0].errors)
+
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app.config = BackupConfig(destination_dir=str(dest))
+        app.config_store = ConfigStore(self.tmp / "bug07_cfg.json")
+        app.entries = [e]
+        app._record_sync_baselines_from_manifest({eid}, inspect_disk=True)
+
+        # Remote PC2 now uploads v2 while local PC1 files remain UNTOUCHED on disk
+        payload_v2 = b"remote-v2-newer-save"
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("slot.sav", payload_v2)
+        future_mt = (local_dir / "slot.sav").stat().st_mtime_ns + 60_000_000_000
+        man_v2 = dict(man_v1)
+        man_v2["entries"] = [
+            {
+                **man_v1["entries"][0],
+                "latest_mtime_ns": future_mt,
+                "uncompressed_bytes": len(payload_v2),
+                "files": [
+                    {
+                        "rel_path": "slot.sav",
+                        "size": len(payload_v2),
+                        "mtime_ns": future_mt,
+                        "sha256": hashlib.sha256(payload_v2).hexdigest(),
+                    }
+                ],
+            }
+        ]
+        analyze_entries(
+            [e],
+            500,
+            current_manifest=man_v2,
+            sync_baselines=app.config.sync_baselines,
+        )
+        self.assertEqual(e.sync_state, SyncState.BACKUP_NEWER)
+
 
 if __name__ == "__main__":
     unittest.main()

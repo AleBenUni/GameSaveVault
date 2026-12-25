@@ -7697,17 +7697,20 @@ class GameSaveBackupApp(ctk.CTk):
             src_p = Path(entry.source_path)
             if not _safe_is_dir(src_p):
                 continue
+            file_tuples = None
             if inspect_disk:
-                tot_b, fcnt, latest_mt, _, _ = _inspect_local_dir(src_p)
+                tot_b, fcnt, latest_mt, file_tuples, errs = _inspect_local_dir(src_p)
                 entry.size_bytes = tot_b
                 entry.file_count = fcnt
                 entry.local_latest_mtime_ns = latest_mt if latest_mt > 0 else None
+                if errs:
+                    continue
             else:
                 tot_b = entry.size_bytes or 0
                 fcnt = entry.file_count or 0
                 latest_mt = entry.local_latest_mtime_ns or 0
             self.config.sync_baselines[entry.entry_id] = build_sync_baseline_entry(
-                m, latest_mt, fcnt, tot_b
+                m, latest_mt, fcnt, tot_b, local_files=file_tuples
             )
             mid = str(m.get("entry_id", ""))
             if mid and mid != entry.entry_id:
