@@ -2738,6 +2738,7 @@ class GameSaveBackupApp(ctk.CTk):
 
         create_safety = bool(self._restore_safety_var.get())
         lib_roots_snapshot = list(self.config.game_library_roots)
+        is_current_slot = snap.slot_name == CURRENT_DIR_NAME
 
         def worker() -> None:
             try:
@@ -2750,10 +2751,10 @@ class GameSaveBackupApp(ctk.CTk):
                     cancel_event=self._cancel_event,
                     on_progress=lambda f, txt: self._event_queue.put(("RESTORE_PROG", f, txt)),
                 )
-                self._event_queue.put(("RESTORE_DONE", res, custom_root is None, None))
+                self._event_queue.put(("RESTORE_DONE", res, custom_root is None, None, is_current_slot))
             except Exception as exc:
                 self._emit_log("ERROR", tr("restore.unexpected_error", err=exc))
-                self._event_queue.put(("RESTORE_DONE", [], False, str(exc)))
+                self._event_queue.put(("RESTORE_DONE", [], False, str(exc), False))
 
         self._worker_thread = threading.Thread(target=worker, daemon=True)
         self._worker_thread.start()
@@ -6023,12 +6024,21 @@ class GameSaveBackupApp(ctk.CTk):
                                 text_color=("#1D4ED8", "#93C5FD"),
                             )
                     elif kind == "RESTORE_DONE":
-                        if len(ev) >= 4:
+                        if len(ev) >= 5:
+                            _, res, orig_mode, fatal_err, from_current = ev[:5]
+                        elif len(ev) >= 4:
                             _, res, orig_mode, fatal_err = ev[:4]
+                            from_current = False
                         else:
                             _, res, orig_mode = ev
                             fatal_err = None
-                        self._handle_restore_done(res, orig_mode, fatal_error=fatal_err)
+                            from_current = False
+                        self._handle_restore_done(
+                            res,
+                            orig_mode,
+                            fatal_error=fatal_err,
+                            restored_from_current=bool(from_current),
+                        )
                     elif kind == "TASK_ERROR":
                         _, err = ev
                         latest_progress = None
@@ -6208,7 +6218,14 @@ class GameSaveBackupApp(ctk.CTk):
         else:
             self._show_result_banner(banner_txt, border_color="#16A34A")
 
-    def _handle_restore_done(self, res, orig_mode: bool, fatal_error: Optional[str] = None) -> None:
+    def _handle_restore_done(
+        self,
+        res,
+        orig_mode: bool,
+        fatal_error: Optional[str] = None,
+        *,
+        restored_from_current: bool = False,
+    ) -> None:
         self._restore_running = False
         self._restore_go_btn.configure(state="normal")
         dur_sec = max(0.1, time.monotonic() - self._restore_start_ts) if self._restore_start_ts > 0 else 0.1
@@ -6263,6 +6280,19 @@ class GameSaveBackupApp(ctk.CTk):
         self._restore_report_box.configure(state="disabled")
 
         if orig_mode and ok_n > 0:
+            if restored_from_current:
+                ok_items = [r for r in res if getattr(r, "success", False)]
+                restored_ids = {r.entry_id for r in ok_items if getattr(r, "entry_id", None)}
+                restored_targets = {
+                    os.path.normcase(os.path.normpath(r.target_path))
+                    for r in ok_items
+                    if getattr(r, "target_path", None)
+                }
+                self._record_sync_baselines_from_manifest(
+                    restored_ids,
+                    inspect_disk=True,
+                    pulled_targets=restored_targets,
+                )
             self._schedule_after(250, self.start_scan)
 
     # ------------------------------------------------------------------

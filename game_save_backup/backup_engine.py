@@ -617,12 +617,28 @@ def analyze_entries(
                                     cur_meta_sig = compute_files_meta_signature(file_tuples)
                                     if cur_meta_sig != base_meta_sig:
                                         local_changed = True
-                            if backup_changed and local_changed:
-                                entry.sync_state = SyncState.CONFLICT
-                            elif backup_changed and not local_changed:
-                                entry.sync_state = SyncState.BACKUP_NEWER
-                            elif local_changed and not backup_changed:
-                                entry.sync_state = SyncState.LOCAL_NEWER
+                            if backup_changed or local_changed:
+                                local_sig = _compute_local_files_signature(
+                                    file_tuples, cancel_event=cancel_event
+                                )
+                                if cancel_event is not None and cancel_event.is_set():
+                                    break
+                                if cur_sig and local_sig is not None and local_sig == cur_sig:
+                                    entry.sync_state = SyncState.IN_SYNC
+                                    base_rec = build_sync_baseline_entry(
+                                        mitem, latest_mt, fcount, total_b, local_files=file_tuples
+                                    )
+                                    active_baselines[entry.entry_id] = base_rec
+                                    if isinstance(sync_baselines_by_dest, dict) and (dest_bucket_key or dest_enc):
+                                        sync_baselines_by_dest.setdefault(
+                                            dest_bucket_key or dest_enc, {}
+                                        )[entry.entry_id] = base_rec
+                                elif backup_changed and local_changed:
+                                    entry.sync_state = SyncState.CONFLICT
+                                elif backup_changed and not local_changed:
+                                    entry.sync_state = SyncState.BACKUP_NEWER
+                                else:
+                                    entry.sync_state = SyncState.LOCAL_NEWER
                             else:
                                 entry.sync_state = SyncState.IN_SYNC
                         else:

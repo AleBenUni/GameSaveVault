@@ -6050,6 +6050,96 @@ class TestGameSaveBackup(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=_OversizedResp(MAX_STEAM_API_BYTES)):
             self.assertIsNone(resolver.resolve_online("123456"))
 
+    def test_reg01_over_8mb_identical_to_current_is_in_sync_and_restore_updates_baselines(self) -> None:
+        import hashlib
+        from game_save_backup.backup_engine import analyze_entries
+        from game_save_backup.config_store import build_sync_baseline_entry
+        from game_save_backup.restore_engine import RestoreItemResult
+        from game_save_backup.ui import GameSaveBackupApp
+
+        # 1) 10 MB file (>8MB skip threshold, <=96MB hash budget) identical to Corrente after restore MUST become IN_SYNC and refresh baseline
+        save_dir = self.tmp / "Reg01_10MB"
+        f_big = save_dir / "world.bin"
+        f_big.parent.mkdir(parents=True, exist_ok=True)
+        sz = 10 * 1024 * 1024
+        with open(f_big, "wb") as fh:
+            fh.seek(sz - 1)
+            fh.write(b"\x02")
+        mt0 = 1_700_000_000_000_000_000
+        mt2 = mt0 + 60_000_000_000
+        os.utime(f_big, ns=(mt2, mt2))
+        h_big = hashlib.sha256(f_big.read_bytes()).hexdigest()
+
+        eid = make_entry_id(save_dir)
+        e1 = SaveEntry(
+            entry_id=eid,
+            name="Big10MB",
+            source_path=str(save_dir),
+            source_type=SourceType.CUSTOM,
+            root_label="Custom",
+            selected=True,
+        )
+        base_old = build_sync_baseline_entry(
+            {
+                "entry_id": eid,
+                "latest_mtime_ns": mt0,
+                "file_count": 1,
+                "files": [{"rel_path": "world.bin", "size": sz, "mtime_ns": mt0, "sha256": "0" * 64}],
+            },
+            mt0,
+            1,
+            sz,
+            local_files=[("world.bin", sz, mt0, f_big)],
+        )
+        cur_man = {
+            "timestamp": "t2",
+            "machine_id": "PC2",
+            "entries": [
+                {
+                    "entry_id": eid,
+                    "name": "Big10MB",
+                    "source_path": encode_portable_path(str(save_dir)),
+                    "latest_mtime_ns": mt2,
+                    "file_count": 1,
+                    "files": [{"rel_path": "world.bin", "size": sz, "mtime_ns": mt2, "sha256": h_big}],
+                }
+            ],
+        }
+        baselines = {eid: dict(base_old)}
+        analyze_entries([e1], 500, current_manifest=cur_man, sync_baselines=baselines)
+        self.assertEqual(e1.sync_state, SyncState.IN_SYNC)
+        self.assertNotEqual(baselines[eid]["backup_sig"], base_old["backup_sig"])
+
+        # 2) _handle_restore_done with restored_from_current=True records sync baselines before scheduling scan
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app._restore_running = True
+        app._restore_start_ts = 0.0
+        app._restore_go_btn = mock.Mock()
+        app._restore_prog_bar = mock.Mock()
+        app._restore_percent_lbl = mock.Mock()
+        app._restore_eta_pill = mock.Mock()
+        app._restore_status_lbl = mock.Mock()
+        app._restore_report_box = mock.Mock()
+        app._set_busy = mock.Mock()
+        app._emit_log = mock.Mock()
+        app._format_duration_human = lambda _s: "1s"
+        app._record_sync_baselines_from_manifest = mock.Mock()
+        app._schedule_after = mock.Mock()
+        ok_res = RestoreItemResult(
+            entry_id=eid,
+            name="Big10MB",
+            target_path=str(save_dir),
+            success=True,
+            restored_files=1,
+            verified_files=1,
+        )
+        app._handle_restore_done([ok_res], True, restored_from_current=True)
+        app._record_sync_baselines_from_manifest.assert_called_once()
+        kwargs_call = app._record_sync_baselines_from_manifest.call_args.kwargs
+        self.assertTrue(kwargs_call.get("inspect_disk"))
+        self.assertEqual(app._record_sync_baselines_from_manifest.call_args.args[0], {eid})
+        app._schedule_after.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
