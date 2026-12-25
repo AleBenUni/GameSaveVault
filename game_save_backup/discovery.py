@@ -2449,25 +2449,77 @@ class SaveDiscovery:
 
     def _discover_console_emulators(self, game_library_roots: Optional[List[str]] = None) -> None:
         """Discover console emulator save directories (Switch, 3DS, GC/Wii, PS2, PS3, PSP, Wii U, RetroArch) and Godot/Ren'Py."""
-        # 1. Switch Yuzu-family: Yuzu, Sudachi, Suyu, Eden
-        for emu_dir, emu_label in (
-            ("yuzu", "Yuzu"),
-            ("sudachi", "Sudachi"),
-            ("suyu", "Suyu"),
-            ("eden", "Eden"),
-        ):
-            self._scan_yuzu_like_save_root(
+        portable_cands = self._iter_portable_candidates(game_library_roots)
+
+        # 1. Switch Yuzu-family: Yuzu, Sudachi, Suyu, Eden (Roaming + portable user\nand\user\save)
+        yuzu_roots: List[Tuple[Path, str, str, Path]] = [
+            (
                 self.roots.roaming_appdata / emu_dir / "nand" / "user" / "save",
                 emu_label,
                 f"Roaming/{emu_dir}",
-                anchor=self.roots.roaming_appdata,
+                self.roots.roaming_appdata,
             )
-
-        # 2. Nintendo 3DS: Citra, Azahar, Lime3DS (%APPDATA%\<emu>\sdmc\Nintendo 3DS)
-        for emu_folder, emu_label in (("Citra", "Citra"), ("Azahar", "Azahar"), ("Lime3DS", "Lime3DS")):
-            root_3ds = self.roots.roaming_appdata / emu_folder / "sdmc" / "Nintendo 3DS"
-            if not _is_safe_real_dir(root_3ds, self.roots.roaming_appdata) or self._is_inside_excluded(root_3ds):
+            for emu_dir, emu_label in (
+                ("yuzu", "Yuzu"),
+                ("sudachi", "Sudachi"),
+                ("suyu", "Suyu"),
+                ("eden", "Eden"),
+            )
+        ]
+        for cand in portable_cands:
+            p_yuzu = cand / "user" / "nand" / "user" / "save"
+            if _is_safe_real_dir(p_yuzu, cand):
+                cname_low = cand.name.lower()
+                if "sudachi" in cname_low or _safe_is_file(cand / "sudachi.exe"):
+                    plbl = "Sudachi"
+                elif "suyu" in cname_low or _safe_is_file(cand / "suyu.exe"):
+                    plbl = "Suyu"
+                elif "eden" in cname_low or _safe_is_file(cand / "eden.exe"):
+                    plbl = "Eden"
+                elif "yuzu" in cname_low or _safe_is_file(cand / "yuzu.exe"):
+                    plbl = "Yuzu"
+                else:
+                    plbl = f"Switch: {humanize_folder_name(cand.name)}"
+                yuzu_roots.append((p_yuzu, plbl, f"Portatile/{cand.name}", cand))
+        seen_yuzu: Set[str] = set()
+        for y_save, y_lbl, y_root_lbl, y_anchor in yuzu_roots:
+            yk = normalize_path_key(y_save)
+            if yk in seen_yuzu:
                 continue
+            seen_yuzu.add(yk)
+            self._scan_yuzu_like_save_root(y_save, y_lbl, y_root_lbl, anchor=y_anchor)
+
+        # 2. Nintendo 3DS: Citra, Azahar, Lime3DS (Roaming + portable user\sdmc\Nintendo 3DS)
+        roots_3ds: List[Tuple[Path, str, str, Path]] = [
+            (
+                self.roots.roaming_appdata / emu_folder / "sdmc" / "Nintendo 3DS",
+                emu_label,
+                f"Roaming/{emu_folder}",
+                self.roots.roaming_appdata,
+            )
+            for emu_folder, emu_label in (("Citra", "Citra"), ("Azahar", "Azahar"), ("Lime3DS", "Lime3DS"))
+        ]
+        for cand in portable_cands:
+            p_3ds = cand / "user" / "sdmc" / "Nintendo 3DS"
+            if _is_safe_real_dir(p_3ds, cand):
+                cname_low = cand.name.lower()
+                if "azahar" in cname_low or _safe_is_file(cand / "azahar.exe"):
+                    plbl = "Azahar"
+                elif "lime3ds" in cname_low or _safe_is_file(cand / "lime3ds-gui.exe") or _safe_is_file(cand / "lime3ds.exe"):
+                    plbl = "Lime3DS"
+                elif "citra" in cname_low or _safe_is_file(cand / "citra-qt.exe") or _safe_is_file(cand / "citra.exe"):
+                    plbl = "Citra"
+                else:
+                    plbl = f"3DS: {humanize_folder_name(cand.name)}"
+                roots_3ds.append((p_3ds, plbl, f"Portatile/{cand.name}", cand))
+        seen_3ds: Set[str] = set()
+        for root_3ds, emu_label, r3ds_lbl, r3ds_anchor in roots_3ds:
+            if not _is_safe_real_dir(root_3ds, r3ds_anchor) or self._is_inside_excluded(root_3ds):
+                continue
+            k3 = normalize_path_key(root_3ds)
+            if k3 in seen_3ds:
+                continue
+            seen_3ds.add(k3)
             found_3ds_titles = False
             try:
                 for id0_de in sorted(os.scandir(root_3ds), key=lambda x: x.name.lower()):
@@ -2505,7 +2557,7 @@ class SaveDiscovery:
                                     f"{pretty} ({emu_label}/sdmc)",
                                     low_path,
                                     SourceType.EMULATOR,
-                                    f"Roaming/{emu_folder}",
+                                    r3ds_lbl,
                                     appid=appid,
                                 )
                                 found_3ds_titles = True
@@ -2516,12 +2568,25 @@ class SaveDiscovery:
                     f"Nintendo 3DS ({emu_label}/sdmc)",
                     root_3ds,
                     SourceType.EMULATOR,
-                    f"Roaming/{emu_folder}",
+                    r3ds_lbl,
                 )
 
-        # 3. Ryujinx: %APPDATA%\Ryujinx\bis\user\save\<SaveID>
-        ryujinx_save_root = self.roots.roaming_appdata / "Ryujinx" / "bis" / "user" / "save"
-        if _is_safe_real_dir(ryujinx_save_root, self.roots.roaming_appdata):
+        # 3. Ryujinx: %APPDATA%\Ryujinx\bis\user\save\<SaveID> + portable\bis\user\save
+        ryujinx_roots: List[Tuple[Path, Path, str]] = [
+            (self.roots.roaming_appdata / "Ryujinx" / "bis" / "user" / "save", self.roots.roaming_appdata, "Roaming/Ryujinx")
+        ]
+        for cand in portable_cands:
+            p_ryu = cand / "portable" / "bis" / "user" / "save"
+            if _is_safe_real_dir(p_ryu, cand):
+                ryujinx_roots.append((p_ryu, cand, f"Portatile/{cand.name}"))
+        seen_ryu: Set[str] = set()
+        for ryujinx_save_root, ryu_anchor, ryu_lbl in ryujinx_roots:
+            if not _is_safe_real_dir(ryujinx_save_root, ryu_anchor) or self._is_inside_excluded(ryujinx_save_root):
+                continue
+            rk_ryu = normalize_path_key(ryujinx_save_root)
+            if rk_ryu in seen_ryu:
+                continue
+            seen_ryu.add(rk_ryu)
             try:
                 for slot_dir in sorted(os.scandir(ryujinx_save_root), key=lambda x: x.name.lower()):
                     if (
@@ -2543,16 +2608,25 @@ class SaveDiscovery:
                         f"{pretty} (Ryujinx)",
                         slot_path,
                         SourceType.EMULATOR,
-                        "Roaming/Ryujinx",
+                        ryu_lbl,
                         appid=appid,
                     )
             except OSError:
                 pass
 
-        # 4. Dolphin Emulator (GameCube & Wii)
+        # 4. Dolphin Emulator (GameCube & Wii: Documents, Roaming + portable User\)
         dolphin_roots: List[Tuple[Path, Path, str]] = [
             (d / "Dolphin Emulator", d, "Documents/Dolphin Emulator") for d in self.roots.document_roots()
         ] + [(self.roots.roaming_appdata / "Dolphin Emulator", self.roots.roaming_appdata, "Roaming/Dolphin Emulator")]
+        for cand in portable_cands:
+            dol_user = cand / "User"
+            if _is_safe_real_dir(dol_user, cand) and (
+                _safe_is_file(cand / "portable.txt")
+                or _safe_is_file(cand / "Dolphin.exe")
+                or (_is_safe_real_dir(dol_user / "GC", dol_user) or _is_safe_real_dir(dol_user / "Wii", dol_user))
+            ):
+                if _is_safe_real_dir(dol_user / "GC", dol_user) or _is_safe_real_dir(dol_user / "Wii", dol_user):
+                    dolphin_roots.append((dol_user, cand, f"Portatile/{cand.name}"))
         seen_dolphin: Set[str] = set()
         for dol_root, dol_anchor, dol_lbl in dolphin_roots:
             if not _is_safe_real_dir(dol_root, dol_anchor) or self._is_inside_excluded(dol_root):
@@ -2640,10 +2714,23 @@ class SaveDiscovery:
                     dol_lbl,
                 )
 
-        # 5. PCSX2 (memcards & sstates)
+        # 5. PCSX2 (memcards & sstates: Documents, Roaming + portable.ini)
         pcsx2_roots: List[Tuple[Path, Path, str]] = [
             (d / "PCSX2", d, "Documents/PCSX2") for d in self.roots.document_roots()
         ] + [(self.roots.roaming_appdata / "PCSX2", self.roots.roaming_appdata, "Roaming/PCSX2")]
+        for cand in portable_cands:
+            has_p2_marker = (
+                _safe_is_file(cand / "portable.ini")
+                or _safe_is_file(cand / "pcsx2-qt.exe")
+                or _safe_is_file(cand / "pcsx2-qtx64.exe")
+                or _safe_is_file(cand / "pcsx2-qtx64-avx2.exe")
+                or _safe_is_file(cand / "pcsx2.exe")
+                or "pcsx2" in cand.name.lower()
+            )
+            if has_p2_marker and (
+                _is_safe_real_dir(cand / "memcards", cand) or _is_safe_real_dir(cand / "sstates", cand)
+            ):
+                pcsx2_roots.append((cand, cand, f"Portatile/{cand.name}"))
         seen_pcsx2: Set[str] = set()
         for p2_root, p2_anchor, p2_lbl in pcsx2_roots:
             if not _is_safe_real_dir(p2_root, p2_anchor) or self._is_inside_excluded(p2_root):
@@ -2660,8 +2747,6 @@ class SaveDiscovery:
                     and self._dir_has_any_content(sub_p)
                 ):
                     self._add_entry(disp, sub_p, SourceType.EMULATOR, p2_lbl)
-
-        portable_cands = self._iter_portable_candidates(game_library_roots)
 
         # 6. RPCS3 (roaming + portable)
         rpcs3_roots: List[Tuple[Path, Path, str]] = [

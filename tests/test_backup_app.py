@@ -6292,6 +6292,41 @@ class TestGameSaveBackup(unittest.TestCase):
             [e.source_path for e in disc._entries],
         )
 
+    def test_imp02_portable_console_emulators_in_game_library_roots(self) -> None:
+        from game_save_backup.discovery import normalize_path_key
+
+        emu_lib = self.tmp / "PortableEmulators"
+        # 1) Portable Sudachi (Yuzu-family): user\nand\user\save
+        sudachi_t = emu_lib / "Sudachi" / "user" / "nand" / "user" / "save" / "0000000000000000" / "prof1" / "0100152000022000"
+        self._make_file(sudachi_t / "save.dat", b"switch")
+        # 2) Portable Azahar (3DS): user\sdmc\Nintendo 3DS
+        azahar_t = emu_lib / "Azahar" / "user" / "sdmc" / "Nintendo 3DS" / "id0" / "id1" / "title" / "00040000" / "00031600"
+        self._make_file(azahar_t / "save.bin", b"3ds")
+        # 3) Portable Ryujinx: portable\bis\user\save
+        ryu_t = emu_lib / "Ryujinx" / "portable" / "bis" / "user" / "save" / "0000000000000001"
+        self._make_file(ryu_t / "slot.sav", b"ryu")
+        # 4) Portable Dolphin: portable.txt + User\GC & User\Wii
+        self._make_file(emu_lib / "Dolphin" / "portable.txt", b"")
+        dol_gc = emu_lib / "Dolphin" / "User" / "GC" / "EUR"
+        dol_wii = emu_lib / "Dolphin" / "User" / "Wii" / "title" / "00010000" / "524d4345"
+        self._make_file(dol_gc / "MemoryCardA.EUR.raw", b"gc")
+        self._make_file(dol_wii / "banner.bin", b"wii")
+        # 5) Portable PCSX2: portable.ini + memcards & sstates
+        self._make_file(emu_lib / "PCSX2" / "portable.ini", b"")
+        p2_mc = emu_lib / "PCSX2" / "memcards"
+        p2_ss = emu_lib / "PCSX2" / "sstates"
+        self._make_file(p2_mc / "Mcd001.ps2", b"ps2")
+        self._make_file(p2_ss / "SLUS.p2s", b"state")
+
+        resolver = SteamResolver(self.data_dir / "imp02_steam.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all(
+            game_library_roots=[str(emu_lib)], enable_heuristics=False
+        )
+        found_paths = {normalize_path_key(e.source_path) for e in entries}
+        for expected in (sudachi_t, azahar_t, ryu_t, dol_gc, dol_wii, p2_mc, p2_ss):
+            self.assertIn(normalize_path_key(expected), found_paths, f"Missing portable emulator save: {expected}")
+        self.assertTrue(all(e.source_type == SourceType.EMULATOR for e in entries if normalize_path_key(e.source_path) in {normalize_path_key(p) for p in (sudachi_t, azahar_t, ryu_t, dol_gc, dol_wii, p2_mc, p2_ss)}))
+
 
 if __name__ == "__main__":
     unittest.main()
