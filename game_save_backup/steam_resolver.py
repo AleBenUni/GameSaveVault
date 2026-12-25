@@ -231,6 +231,11 @@ class SteamResolver:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                geturl = getattr(resp, "geturl", None)
+                if callable(geturl):
+                    final_url = str(geturl() or "")
+                    if final_url and not final_url.lower().startswith("https://"):
+                        raise ValueError("Steam Store API redirected to non-HTTPS URL")
                 raw_bytes = resp.read(MAX_STEAM_API_BYTES + 1)
             if len(raw_bytes) > MAX_STEAM_API_BYTES:
                 raise ValueError("Steam Store API response exceeded size limit")

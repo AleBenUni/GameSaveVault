@@ -84,7 +84,12 @@ MAX_HTTP_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB cap for downloaded cover art ima
 
 
 def _read_limited_http(resp: object, max_bytes: int) -> Optional[bytes]:
-    """Read up to max_bytes from an HTTP response; return None if response exceeds max_bytes."""
+    """Verify final URL after redirects is https:// (when available) and read up to max_bytes."""
+    geturl = getattr(resp, "geturl", None)
+    if callable(geturl):
+        final_url = str(geturl() or "")
+        if final_url and not final_url.lower().startswith("https://"):
+            return None
     raw = resp.read(max_bytes + 1)  # type: ignore[attr-defined]
     if not isinstance(raw, (bytes, bytearray)) or len(raw) > max_bytes:
         return None

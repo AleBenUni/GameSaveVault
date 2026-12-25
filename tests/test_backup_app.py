@@ -6060,6 +6060,37 @@ class TestGameSaveBackup(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=_OversizedResp(MAX_STEAM_API_BYTES)):
             self.assertIsNone(resolver.resolve_online("123456"))
 
+        # 4) Redirect downgrade (https:// -> http://) is rejected BEFORE reading body in both IconManager and SteamResolver
+        class _RedirectedHttpResp:
+            def __init__(self, final_url: str, payload: bytes) -> None:
+                self._final_url = final_url
+                self._payload = payload
+                self.read_called = False
+
+            def geturl(self) -> str:
+                return self._final_url
+
+            def read(self, n: int = -1) -> bytes:
+                self.read_called = True
+                return self._payload if n < 0 else self._payload[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        bad_ic_resp = _RedirectedHttpResp("http://evil.example/icon.png", b"not-used")
+        with mock.patch("urllib.request.urlopen", return_value=bad_ic_resp):
+            self.assertFalse(mgr._download_and_save_url("https://example.com/icon.png", out_png, 2.0))
+        self.assertFalse(bad_ic_resp.read_called)
+        self.assertFalse(out_png.exists())
+
+        bad_st_resp = _RedirectedHttpResp("http://evil.example/api", b'{"654321":{"success":true,"data":{"name":"X"}}}')
+        with mock.patch("urllib.request.urlopen", return_value=bad_st_resp):
+            self.assertIsNone(resolver.resolve_online("654321"))
+        self.assertFalse(bad_st_resp.read_called)
+
     def test_reg01_over_8mb_identical_to_current_is_in_sync_and_restore_updates_baselines(self) -> None:
         import hashlib
         from game_save_backup.backup_engine import analyze_entries
