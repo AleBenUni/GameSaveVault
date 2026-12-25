@@ -4253,10 +4253,15 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
                     return None
 
             app._worker_thread = _StuckWorker()
-            app._start_backup_worker(allow_when_busy_chain=True)
+            with mock.patch.object(app, "_render_rows", wraps=app._render_rows) as render_spy, mock.patch.object(
+                app, "_update_summary", wraps=app._update_summary
+            ) as summary_spy:
+                app._start_backup_worker(allow_when_busy_chain=True)
             app.update()
 
             self.assertFalse(app._is_busy)
+            self.assertTrue(render_spy.called, "_render_rows must be called on busy chain abort")
+            self.assertTrue(summary_spy.called, "_update_summary must be called on busy chain abort")
             self.assertTrue(bool(app.backup_btn.grid_info()), "backup_btn must be restored after busy chain abort")
             self.assertTrue(bool(app.mid_btns.grid_info()), "mid_btns must be restored after busy chain abort")
             self.assertFalse(bool(app.pause_btn.grid_info()), "pause_btn must be hidden after busy chain abort")

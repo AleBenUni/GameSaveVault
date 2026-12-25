@@ -4947,6 +4947,10 @@ class GameSaveBackupApp(ctk.CTk):
                     if "backup_btn" in self.__dict__:
                         self._restore_backup_button()
                     self._set_busy(False, tr("backup.ready"))
+                    if "_render_rows" in self.__dict__ or "_table_canvas" in self.__dict__:
+                        self._render_rows(preserve_scroll=True)
+                    if "_update_summary" in self.__dict__ or "summary_label" in self.__dict__:
+                        self._update_summary()
                 return
 
         selected_local = [e for e in self.entries if e.selected and e.exists]
