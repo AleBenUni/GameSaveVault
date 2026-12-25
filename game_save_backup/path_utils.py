@@ -43,6 +43,8 @@ _CONTAINER_DIR_NAMES = {
 _LOCAL_DRIVES_CACHE: Optional[Tuple[float, List[Path]]] = None
 _STEAM_USERDATA_CACHE: Optional[Tuple[Tuple[str, str], float, List[Path]]] = None
 _STEAM_ACC_MAP_CACHE: Optional[Tuple[Tuple[str, str], float, List[Tuple[Path, str, set[str]]]]] = None
+_UBISOFT_SAVEGAMES_CACHE: Optional[Tuple[Tuple[str, str], float, List[Path]]] = None
+_UBISOFT_ACC_MAP_CACHE: Optional[Tuple[Tuple[str, str], float, List[Tuple[Path, str, set[str]]]]] = None
 _STD_LIB_ROOTS_CACHE: Optional[Tuple[float, List[Path]]] = None
 _DIR_CHILD_MAP_CACHE: Dict[str, Tuple[int, float, Dict[str, str]]] = {}
 _WIN_ROOTS_CACHE: Optional[Tuple[Tuple[str, ...], float, dict[str, Path]]] = None
@@ -433,7 +435,44 @@ def canonical_portable_path(raw_path: str) -> str:
             return f"%STEAM_USERDATA%\\{acc_id}\\{appid}\\{rest}"
         return f"%STEAM_USERDATA%\\{acc_id}\\{appid}"
 
+    # Normalize Ubisoft Connect savegames paths across drives/installs while preserving profile UUID:
+    # ...\Ubisoft Game Launcher\savegames\<user_uuid>\<game_id>(\...)? -> %UBISOFT_SAVEGAMES%\<user_uuid>\<game_id>(\...)?
+    m_ubi = re.search(
+        r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+        norm_enc,
+        flags=re.IGNORECASE,
+    )
+    if m_ubi:
+        user_uuid = m_ubi.group(1)
+        game_id = m_ubi.group(2)
+        rest = m_ubi.group(3)
+        if rest:
+            return f"%UBISOFT_SAVEGAMES%\\{user_uuid}\\{game_id}\\{rest}"
+        return f"%UBISOFT_SAVEGAMES%\\{user_uuid}\\{game_id}"
+
     return norm_enc
+
+
+def extract_ubisoft_account_agnostic_key(raw_path: str) -> Optional[str]:
+    """Return secondary cross-PC Ubisoft Connect savegames key independent of profile UUID."""
+    if not raw_path:
+        return None
+    norm = os.path.normcase(os.path.normpath(raw_path.replace("/", "\\")))
+    m_tok = re.match(r"^%ubisoft_savegames%\\([^\\]+)\\([^\\]+)(?:\\(.*))?$", norm, flags=re.IGNORECASE)
+    if m_tok:
+        game_id = m_tok.group(2)
+        rest = m_tok.group(3)
+        return f"ubisoft_savegames::{game_id}::{rest}" if rest else f"ubisoft_savegames::{game_id}"
+    m_raw = re.search(
+        r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+        norm,
+        flags=re.IGNORECASE,
+    )
+    if m_raw:
+        game_id = m_raw.group(2)
+        rest = m_raw.group(3)
+        return f"ubisoft_savegames::{game_id}::{rest}" if rest else f"ubisoft_savegames::{game_id}"
+    return None
 
 
 def extract_steam_account_agnostic_key(raw_path: str) -> Optional[str]:
@@ -632,6 +671,7 @@ def extract_game_dir_relative_tail(
             "PUBLIC",
             "ONEDRIVE",
             "STEAM_USERDATA",
+            "UBISOFT_SAVEGAMES",
             "USERPROFILE",
         ):
             return None
@@ -878,6 +918,201 @@ def remap_steam_userdata_path(
     return os.path.normpath(str(target))
 
 
+def _find_local_ubisoft_savegames_dirs(use_registry: bool = True) -> List[Path]:
+    """Locate existing Ubisoft Connect savegames directories (Registry InstallDir + standard paths, 5s cache)."""
+    global _UBISOFT_SAVEGAMES_CACHE
+    env_sig = (
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("ProgramFiles", ""),
+    )
+    now = time.monotonic()
+    if (
+        use_registry
+        and _UBISOFT_SAVEGAMES_CACHE is not None
+        and _UBISOFT_SAVEGAMES_CACHE[0] == env_sig
+        and (now - _UBISOFT_SAVEGAMES_CACHE[1]) < 5.0
+    ):
+        return list(_UBISOFT_SAVEGAMES_CACHE[2])
+
+    roots = get_windows_roots()
+    candidates: List[Path] = []
+    if os.name == "nt" and use_registry:
+        try:
+            import winreg
+
+            for hive, subkey, val_name in (
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Ubisoft\Launcher", "InstallDir"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Ubisoft\Launcher", "InstallDir"),
+                (winreg.HKEY_CURRENT_USER, r"Software\Ubisoft\Launcher", "InstallDir"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as k:
+                        val, _ = winreg.QueryValueEx(k, val_name)
+                        if val:
+                            candidates.append(Path(str(val).strip()) / "savegames")
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    candidates.extend(
+        [
+            roots["PROGRAMFILES_X86"] / "Ubisoft" / "Ubisoft Game Launcher" / "savegames",
+            roots["PROGRAMFILES"] / "Ubisoft" / "Ubisoft Game Launcher" / "savegames",
+        ]
+    )
+    for drv in get_local_drives():
+        try:
+            candidates.append(drv / "Ubisoft" / "Ubisoft Game Launcher" / "savegames")
+            candidates.append(drv / "Ubisoft Game Launcher" / "savegames")
+            candidates.append(drv / "Program Files (x86)" / "Ubisoft" / "Ubisoft Game Launcher" / "savegames")
+        except OSError:
+            continue
+
+    found: List[Path] = []
+    seen: set[str] = set()
+    for c in candidates:
+        if _safe_is_dir(c) and not is_reparse_or_link(c):
+            k = os.path.normcase(os.path.normpath(str(c)))
+            if k not in seen:
+                seen.add(k)
+                found.append(c)
+    if use_registry:
+        _UBISOFT_SAVEGAMES_CACHE = (env_sig, now, found)
+    return list(found)
+
+
+def _get_ubisoft_accounts_index() -> List[Tuple[Path, str, set[str]]]:
+    """Return cached list of (savegames_dir, user_uuid, {game_id, ...}) across local Ubisoft Connect folders."""
+    global _UBISOFT_ACC_MAP_CACHE
+    env_sig = (
+        os.environ.get("ProgramFiles(x86)", ""),
+        os.environ.get("ProgramFiles", ""),
+    )
+    now = time.monotonic()
+    if (
+        _UBISOFT_ACC_MAP_CACHE is not None
+        and _UBISOFT_ACC_MAP_CACHE[0] == env_sig
+        and (now - _UBISOFT_ACC_MAP_CACHE[1]) < 5.0
+    ):
+        return _UBISOFT_ACC_MAP_CACHE[2]
+
+    sdirs = _find_local_ubisoft_savegames_dirs()
+    entries: List[Tuple[Path, str, set[str]]] = []
+    for sdir in sdirs:
+        try:
+            with os.scandir(sdir) as it:
+                for acc in it:
+                    try:
+                        if is_reparse_or_link(acc) or acc.name.startswith(".") or not acc.is_dir(follow_symlinks=False):
+                            continue
+                        gids: set[str] = set()
+                        try:
+                            with os.scandir(acc.path) as g_it:
+                                for g_de in g_it:
+                                    try:
+                                        if (
+                                            not is_reparse_or_link(g_de)
+                                            and g_de.is_dir(follow_symlinks=False)
+                                            and not g_de.name.startswith(".")
+                                        ):
+                                            gids.add(g_de.name.lower())
+                                    except OSError:
+                                        continue
+                        except OSError:
+                            pass
+                        entries.append((sdir, acc.name, gids))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[1].lower())
+    _UBISOFT_ACC_MAP_CACHE = (env_sig, now, entries)
+    return entries
+
+
+def remap_ubisoft_savegames_path(
+    path_str: str,
+    preserve_explicit_account: bool = False,
+) -> Optional[str]:
+    """
+    Remap '%UBISOFT_SAVEGAMES%\\<uuid>\\<game_id>...' or
+    '...\\Ubisoft Game Launcher\\savegames\\<uuid>\\<game_id>...' to this PC's Ubisoft Connect profile.
+    """
+    if not path_str:
+        return None
+    s = path_str.strip().replace("/", "\\")
+    orig_uuid: Optional[str] = None
+    game_id: Optional[str] = None
+    rest: str = ""
+
+    m_tok = re.match(r"^%UBISOFT_SAVEGAMES%\\([^\\]+)\\([^\\]+)(?:\\(.*))?$", s, flags=re.IGNORECASE)
+    if m_tok:
+        orig_uuid = m_tok.group(1)
+        game_id = m_tok.group(2)
+        rest = m_tok.group(3) or ""
+    else:
+        m_raw = re.search(
+            r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+            s,
+            flags=re.IGNORECASE,
+        )
+        if m_raw:
+            orig_uuid = m_raw.group(1)
+            game_id = m_raw.group(2)
+            rest = m_raw.group(3) or ""
+
+    if not game_id:
+        return None
+
+    sdirs = _find_local_ubisoft_savegames_dirs()
+    if not sdirs:
+        return None
+
+    acc_index = _get_ubisoft_accounts_index()
+    orig_uuid_low = (orig_uuid or "").lower()
+    game_id_low = game_id.lower()
+
+    # 1. Exact (user_uuid, game_id) match on this PC
+    if orig_uuid_low:
+        for sdir, a_name, gids in acc_index:
+            if a_name.lower() == orig_uuid_low and game_id_low in gids:
+                cand = sdir / a_name / game_id
+                target = cand / rest if rest else cand
+                return os.path.normpath(str(target))
+
+    # 1b. Exact user_uuid exists on this PC (never hijack a sibling profile)
+    if orig_uuid_low:
+        for sdir, a_name, _ in acc_index:
+            if a_name.lower() == orig_uuid_low:
+                cand = sdir / a_name / game_id
+                target = cand / rest if rest else cand
+                return os.path.normpath(str(target))
+
+    if preserve_explicit_account and orig_uuid:
+        cand = sdirs[0] / orig_uuid / game_id
+        target = cand / rest if rest else cand
+        return os.path.normpath(str(target))
+
+    # 2. Any local Ubisoft profile that already has <game_id>
+    for sdir, a_name, gids in acc_index:
+        if game_id_low in gids:
+            cand = sdir / a_name / game_id
+            target = cand / rest if rest else cand
+            return os.path.normpath(str(target))
+
+    # 3. Primary local Ubisoft profile on this PC
+    if acc_index:
+        sdir, a_name, _ = acc_index[0]
+        cand = sdir / a_name / game_id
+        target = cand / rest if rest else cand
+        return os.path.normpath(str(target))
+    if orig_uuid:
+        cand = sdirs[0] / orig_uuid / game_id
+        target = cand / rest if rest else cand
+        return os.path.normpath(str(target))
+    return None
+
+
 def _get_standard_drive_library_roots() -> List[Path]:
     """Return existing standard game library folders on local drives (cached for 5s)."""
     global _STD_LIB_ROOTS_CACHE
@@ -1034,6 +1269,11 @@ def decode_portable_path(
         if remapped_steam is not None:
             return remapped_steam
 
+    if s.upper().startswith("%UBISOFT_SAVEGAMES%"):
+        remapped_ubi = remap_ubisoft_savegames_path(s, preserve_explicit_account=preserve_explicit_account)
+        if remapped_ubi is not None:
+            return remapped_ubi
+
     token_match = re.match(r"^%([A-Za-z0-9_]+)%([\\/].*)?$", s)
     if token_match:
         tok = token_match.group(1).upper()
@@ -1056,6 +1296,11 @@ def decode_portable_path(
                 )
                 if remapped_steam is not None:
                     return remapped_steam
+                remapped_ubi = remap_ubisoft_savegames_path(
+                    resolved, preserve_explicit_account=preserve_explicit_account
+                )
+                if remapped_ubi is not None:
+                    return remapped_ubi
                 if tok in ("PROGRAMFILES", "PROGRAMFILES_X86"):
                     remapped_lib = remap_game_library_path(resolved, game_library_roots=game_library_roots)
                     if remapped_lib is not None:
@@ -1096,6 +1341,12 @@ def decode_portable_path(
     )
     if remapped_steam is not None:
         return remapped_steam
+
+    remapped_ubi = remap_ubisoft_savegames_path(
+        expanded, preserve_explicit_account=preserve_explicit_account
+    )
+    if remapped_ubi is not None:
+        return remapped_ubi
 
     remapped_lib = remap_game_library_path(expanded, game_library_roots=game_library_roots)
     if remapped_lib is not None:

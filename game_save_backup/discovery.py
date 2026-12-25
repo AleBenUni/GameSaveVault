@@ -2082,10 +2082,38 @@ class SaveDiscovery:
             pass
 
     def _discover_ubisoft(self) -> None:
-        for pf in (self.roots.program_files_x86, self.roots.program_files):
-            savegames_root = pf / "Ubisoft" / "Ubisoft Game Launcher" / "savegames"
-            if not _is_safe_real_dir(savegames_root, pf):
+        savegames_candidates: List[Tuple[Path, Optional[Path]]] = [
+            (pf / "Ubisoft" / "Ubisoft Game Launcher" / "savegames", pf)
+            for pf in (self.roots.program_files_x86, self.roots.program_files)
+        ]
+        if os.name == "nt" and self.roots.use_system_registry:
+            try:
+                import winreg
+
+                for hive, subkey, val_name in (
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Ubisoft\Launcher", "InstallDir"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Ubisoft\Launcher", "InstallDir"),
+                    (winreg.HKEY_CURRENT_USER, r"Software\Ubisoft\Launcher", "InstallDir"),
+                ):
+                    try:
+                        with winreg.OpenKey(hive, subkey) as k:
+                            val, _ = winreg.QueryValueEx(k, val_name)
+                            if val:
+                                inst_dir = Path(str(val).strip())
+                                savegames_candidates.append((inst_dir / "savegames", inst_dir))
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+
+        seen_roots: Set[str] = set()
+        for savegames_root, anchor in savegames_candidates:
+            if not _is_safe_real_dir(savegames_root, anchor) or self._is_inside_excluded(savegames_root):
                 continue
+            rk = normalize_path_key(savegames_root)
+            if rk in seen_roots:
+                continue
+            seen_roots.add(rk)
             try:
                 with os.scandir(savegames_root) as users_it:
                     for user_dir in users_it:

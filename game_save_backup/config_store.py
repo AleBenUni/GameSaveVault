@@ -31,6 +31,14 @@ _BEDROCK_MANIFEST_XUID_RE = re.compile(
     r"\\([^\\]+)\\users\\(\d+)\\games\\com\.mojang\\",
     re.IGNORECASE,
 )
+_UBISOFT_LOCAL_ACC_RE = re.compile(
+    r"^(.*\\ubisoft game launcher\\savegames\\)([^\\]+)(?:\\.+)?$",
+    re.IGNORECASE,
+)
+_UBISOFT_MANIFEST_ACC_RE = re.compile(
+    r"(?:^%UBISOFT_SAVEGAMES%\\([^\\]+)\\([^\\]+)(?:\\.*)?$|\\ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\.*)?$)",
+    re.IGNORECASE,
+)
 
 
 def _safe_int(val: object, default: int, min_v: Optional[int] = None, max_v: Optional[int] = None) -> int:
@@ -80,6 +88,7 @@ from .minecraft_utils import (
 from .models import BackupConfig, EntryStatus, SaveEntry, SourceType, SyncState
 from .path_utils import (
     _get_steam_accounts_index,
+    _get_ubisoft_accounts_index,
     _safe_exists,
     _safe_is_dir,
     _safe_is_file,
@@ -90,6 +99,7 @@ from .path_utils import (
     extract_bedrock_xuid_agnostic_key,
     extract_game_dir_relative_tail,
     extract_steam_account_agnostic_key,
+    extract_ubisoft_account_agnostic_key,
     get_machine_id,
     get_windows_roots,
     is_forbidden_library_or_dest_root,
@@ -759,7 +769,7 @@ def build_sync_baseline_entry(
 
 
 def _extract_account_scope(raw_path: str) -> Optional[tuple[str, str]]:
-    """Return ('steam', account_id) or ('bedrock', xuid) when raw_path is scoped to a numeric Steam/Bedrock account."""
+    """Return ('steam', account_id), ('bedrock', xuid), or ('ubisoft', uuid) for account-scoped save paths."""
     if not raw_path:
         return None
     norm = raw_path.replace("/", "\\").strip()
@@ -769,6 +779,9 @@ def _extract_account_scope(raw_path: str) -> Optional[tuple[str, str]]:
     m_br = _BEDROCK_MANIFEST_XUID_RE.search(norm)
     if m_br:
         return ("bedrock", f"{m_br.group(1).lower()}:{m_br.group(2)}")
+    m_ub = _UBISOFT_MANIFEST_ACC_RE.search(norm)
+    if m_ub:
+        return ("ubisoft", (m_ub.group(1) or m_ub.group(3)).lower())
     return None
 
 
@@ -843,6 +856,24 @@ def has_distinct_local_account_conflict(
             sibling = Path(m_loc_br.group(1)) / man_xuid
             if _safe_is_dir(sibling):
                 return True
+
+    m_loc_ub = _UBISOFT_LOCAL_ACC_RE.match(loc_norm)
+    m_man_ub = _UBISOFT_MANIFEST_ACC_RE.search(man_norm)
+    if m_man_ub:
+        man_ub_acc = (m_man_ub.group(1) or m_man_ub.group(3)).lower()
+        loc_ub_acc = m_loc_ub.group(2).lower() if m_loc_ub else None
+        if loc_ub_acc is None:
+            loc_scope = _extract_account_scope(loc_norm)
+            if loc_scope and loc_scope[0] == "ubisoft":
+                loc_ub_acc = loc_scope[1]
+        if loc_ub_acc is not None and loc_ub_acc != man_ub_acc:
+            if m_loc_ub:
+                sibling = Path(m_loc_ub.group(1)) / (m_man_ub.group(1) or m_man_ub.group(3))
+                if _safe_is_dir(sibling):
+                    return True
+            for _, a_name, _ in _get_ubisoft_accounts_index():
+                if a_name.lower() == man_ub_acc:
+                    return True
 
     local_cmp = (
         decode_portable_path(loc_norm, game_library_roots=game_library_roots)
@@ -940,6 +971,10 @@ def _cross_pc_match_keys(raw_or_decoded_path: str, game_library_roots: Optional[
         sk = extract_steam_account_agnostic_key(p)
         if sk and sk not in keys:
             keys.append(sk)
+    for p in (raw_or_decoded_path, decoded):
+        uk = extract_ubisoft_account_agnostic_key(p)
+        if uk and uk not in keys:
+            keys.append(uk)
     for p in (raw_or_decoded_path, decoded):
         tail = extract_game_dir_relative_tail(p, game_library_roots=game_library_roots)
         if tail:

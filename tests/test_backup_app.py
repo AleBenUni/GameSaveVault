@@ -6181,6 +6181,117 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(app._record_sync_baselines_from_manifest.call_args.args[0], {eid})
         app._schedule_after.assert_called_once()
 
+    def test_imp01_ubisoft_cross_pc_uuid_remap_registry_and_multi_profile_isolation(self) -> None:
+        from game_save_backup import path_utils as pu
+        from game_save_backup.config_store import has_distinct_local_account_conflict, merge_entries
+        from game_save_backup.path_utils import (
+            canonical_portable_path,
+            decode_portable_path,
+            extract_ubisoft_account_agnostic_key,
+            remap_ubisoft_savegames_path,
+        )
+
+        # 1) Canonical portable normalization & account-agnostic key
+        pc1_raw = r"%PROGRAMFILES_X86%\Ubisoft\Ubisoft Game Launcher\savegames\1111-aaaa\5266"
+        self.assertEqual(canonical_portable_path(pc1_raw), r"%UBISOFT_SAVEGAMES%\1111-aaaa\5266")
+        self.assertEqual(extract_ubisoft_account_agnostic_key(pc1_raw), "ubisoft_savegames::5266")
+
+        # 2) Cross-PC remap from PC-1 UUID to PC-2 custom install dir & different UUID
+        pc2_ubi = self.tmp / "CustomDrive" / "Ubisoft Game Launcher" / "savegames"
+        pc2_game = pc2_ubi / "2222-bbbb" / "5266"
+        self._make_file(pc2_game / "1.save", b"pc2-save")
+
+        pu._UBISOFT_SAVEGAMES_CACHE = None
+        pu._UBISOFT_ACC_MAP_CACHE = None
+        with mock.patch.object(pu, "_find_local_ubisoft_savegames_dirs", return_value=[pc2_ubi]):
+            remapped = decode_portable_path(pc1_raw)
+            self.assertEqual(
+                os.path.normcase(os.path.normpath(remapped)),
+                os.path.normcase(os.path.normpath(str(pc2_game))),
+            )
+            # preserve_explicit_account keeps PC-1 UUID instead of overwriting PC-2 UUID
+            preserved = remap_ubisoft_savegames_path(pc1_raw, preserve_explicit_account=True)
+            self.assertIsNotNone(preserved)
+            self.assertIn("1111-aaaa", str(preserved))
+
+            # 3) Multi-profile isolation: when both 1111-aaaa and 2222-bbbb exist locally, conflict guard separates them
+            pc2_other = pc2_ubi / "1111-aaaa" / "5266"
+            self._make_file(pc2_other / "1.save", b"other-acc")
+            pu._UBISOFT_ACC_MAP_CACHE = None
+            self.assertTrue(has_distinct_local_account_conflict(str(pc2_game), pc1_raw))
+
+            # merge_entries reconciles PC-1 manifest entry with PC-2 local entry when PC-2 only has 2222-bbbb
+            shutil.rmtree(pc2_ubi / "1111-aaaa")
+            pu._UBISOFT_ACC_MAP_CACHE = None
+            local_e = SaveEntry(
+                entry_id=make_entry_id(pc2_game),
+                name="Watch Dogs: Legion (Ubisoft Connect)",
+                source_path=str(pc2_game),
+                source_type=SourceType.OFFICIAL,
+                root_label="Ubisoft Connect",
+                selected=True,
+            )
+            pc1_manifest = {
+                "version": 2,
+                "timestamp": "2026-12-01 12:00:00",
+                "entries": [
+                    {
+                        "entry_id": "ubi_pc1_id",
+                        "name": "Watch Dogs: Legion (Ubisoft Connect)",
+                        "source_path": pc1_raw,
+                        "root_label": "Ubisoft Connect",
+                        "source_type": "Ufficiale",
+                        "zip_rel_path": "Ufficiale/WDL.zip",
+                        "files": [{"rel_path": "1.save", "size": 8, "mtime_ns": 1, "sha256": "0" * 64}],
+                    }
+                ],
+            }
+            merged = merge_entries([local_e], BackupConfig(destination_dir=str(self.tmp / "V")), pc1_manifest)
+            self.assertEqual(len(merged), 1)
+            self.assertTrue(merged[0].in_current_backup)
+
+        # 4) Discovery finds custom Registry InstallDir when use_system_registry=True
+        reg_inst = self.tmp / "RegUbisoft"
+        self._make_file(reg_inst / "savegames" / "uuid-reg" / "5266" / "1.save", b"reg-save")
+        reg_roots = SystemRoots(
+            user_profile=self.roots.user_profile,
+            documents=self.roots.documents,
+            local_appdata=self.roots.local_appdata,
+            locallow_appdata=self.roots.locallow_appdata,
+            roaming_appdata=self.roots.roaming_appdata,
+            saved_games=self.roots.saved_games,
+            public_documents=self.roots.public_documents,
+            program_files_x86=self.roots.program_files_x86,
+            program_files=self.roots.program_files,
+            program_data=self.roots.program_data,
+            use_system_registry=True,
+        )
+
+        class _FakeRegKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _fake_open_key(_hive, subkey):
+            if "Ubisoft" in subkey:
+                return _FakeRegKey()
+            raise OSError("not found")
+
+        import winreg
+
+        resolver = SteamResolver(self.data_dir / "imp01_steam.json", steam_roots_override=[])
+        disc = SaveDiscovery(reg_roots, resolver)
+        with mock.patch.object(winreg, "OpenKey", side_effect=_fake_open_key), mock.patch.object(
+            winreg, "QueryValueEx", return_value=(str(reg_inst), 1)
+        ):
+            disc._discover_ubisoft()
+        self.assertTrue(
+            any("uuid-reg" in e.source_path and "5266" in e.source_path for e in disc._entries),
+            [e.source_path for e in disc._entries],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
