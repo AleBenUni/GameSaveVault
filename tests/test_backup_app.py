@@ -5344,6 +5344,90 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(e.sync_state, SyncState.CONFLICT)
         self.assertEqual(baselines2[eid]["backup_sig"], orig_base_sig)
 
+    def test_bug02_restore_and_sync_pull_allow_ubisoft_epic_gog_in_program_files(self) -> None:
+        from game_save_backup.restore_engine import (
+            _is_valid_original_restore_target,
+            list_available_snapshots,
+            restore_snapshot_entries,
+            sync_pull_entries_from_current,
+        )
+
+        pf = self.roots.program_files
+        pf86 = self.roots.program_files_x86
+        ubi_save = pf86 / "Ubisoft" / "Ubisoft Game Launcher" / "savegames" / "abcd-1234" / "5266"
+        epic_save = pf / "Epic Games" / "AlanWake2" / "Saves"
+        gog_save = pf86 / "GOG Galaxy" / "Games" / "Cyberpunk 2077" / "Saves"
+        self._make_file(ubi_save / "1.save", b"ubi-v1")
+        self._make_file(epic_save / "slot.sav", b"epic-v1")
+        self._make_file(gog_save / "save.dat", b"gog-v1")
+
+        entries = [
+            SaveEntry(
+                entry_id=make_entry_id(ubi_save),
+                name="Watch Dogs: Legion (Ubisoft Connect)",
+                source_path=str(ubi_save),
+                source_type=SourceType.OFFICIAL,
+                root_label="Ubisoft Connect",
+                selected=True,
+            ),
+            SaveEntry(
+                entry_id=make_entry_id(epic_save),
+                name="Alan Wake 2 (Saves)",
+                source_path=str(epic_save),
+                source_type=SourceType.OFFICIAL,
+                root_label="Epic Games",
+                selected=True,
+            ),
+            SaveEntry(
+                entry_id=make_entry_id(gog_save),
+                name="Cyberpunk 2077 (Saves)",
+                source_path=str(gog_save),
+                source_type=SourceType.OFFICIAL,
+                root_label="GOG Galaxy",
+                selected=True,
+            ),
+        ]
+        dest = self.tmp / "Bug02_Vault"
+        env_patch = {
+            "ProgramFiles": str(pf),
+            "ProgramFiles(x86)": str(pf86),
+            "ProgramW6432": str(pf),
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            rep = BackupEngine(dest).run_backup(entries)
+            self.assertTrue(rep.rotated)
+            self.assertEqual(rep.ok_count, 3)
+
+            # Mutate local saves then restore to original Program Files paths
+            (ubi_save / "1.save").write_bytes(b"ubi-dirty")
+            (epic_save / "slot.sav").write_bytes(b"epic-dirty")
+            (gog_save / "save.dat").write_bytes(b"gog-dirty")
+
+            snaps = list_available_snapshots(dest)
+            self.assertEqual(len(snaps), 1)
+            res = restore_snapshot_entries(snaps[0], snaps[0].entries, create_safety_backup=False)
+            self.assertTrue(all(r.success for r in res), [r.errors for r in res])
+            self.assertEqual((ubi_save / "1.save").read_bytes(), b"ubi-v1")
+            self.assertEqual((epic_save / "slot.sav").read_bytes(), b"epic-v1")
+            self.assertEqual((gog_save / "save.dat").read_bytes(), b"gog-v1")
+
+            # Also verify sync_pull_entries_from_current succeeds
+            (ubi_save / "1.save").write_bytes(b"ubi-dirty2")
+            pull_res = sync_pull_entries_from_current(dest, entries, create_safety_backup=False)
+            self.assertTrue(all(r.success for r in pull_res), [r.errors for r in pull_res])
+            self.assertEqual((ubi_save / "1.save").read_bytes(), b"ubi-v1")
+
+            # Security negative checks: parent containers and unrelated Program Files folders MUST remain blocked
+            for bad in (
+                pf86 / "Ubisoft" / "Ubisoft Game Launcher" / "savegames",
+                pf86 / "Ubisoft" / "Ubisoft Game Launcher" / "savegames" / "abcd-1234",
+                pf / "Epic Games" / "AlanWake2",
+                pf86 / "GOG Galaxy" / "Games" / "Cyberpunk 2077",
+                pf / "RandomApp" / "data",
+            ):
+                ok_bad, _ = _is_valid_original_restore_target(str(bad))
+                self.assertFalse(ok_bad, f"Unsafe Program Files target must stay blocked: {bad}")
+
 
 if __name__ == "__main__":
     unittest.main()

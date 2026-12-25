@@ -120,10 +120,17 @@ def _cleanup_temp_restore_files(root_dir: Path) -> None:
             pass
 
 
-_PF_STEAM_SAVE_RE = re.compile(
-    r"\\steam\\(?:userdata\\\d+\\\d+(?:\\|$)|steamapps\\common\\[^\\]+\\.+)",
+_PF_ALLOWED_SAVE_RE = re.compile(
+    r"(?:"
+    r"\\steam\\(?:userdata\\\d+\\\d+(?:\\|$)|steamapps\\common\\[^\\]+\\.+)"
+    r"|\\ubisoft\\ubisoft game launcher\\savegames\\[^\\]+\\[^\\]+(?:\\|$)"
+    r"|\\epic games\\[^\\]+\\.+"
+    r"|\\gog galaxy\\games\\[^\\]+\\.+"
+    r"|\\gog games\\[^\\]+\\.+"
+    r")",
     re.IGNORECASE,
 )
+_PF_STEAM_SAVE_RE = _PF_ALLOWED_SAVE_RE
 
 
 def _norm_case_path(path_obj: Path | str) -> str:
@@ -305,7 +312,7 @@ def _is_valid_original_restore_target(
     if any(_is_subtree_of(norm_res, wn) for wn in windir_norms):
         return False, f"Ripristino su cartella Windows di sistema bloccato per sicurezza: '{resolved}'."
     if any(_is_subtree_of(norm_res, pn) for pn in pf_norms):
-        if not _PF_STEAM_SAVE_RE.search(norm_res):
+        if not _PF_ALLOWED_SAVE_RE.search(norm_res):
             return False, f"Ripristino in Programmi bloccato per sicurezza: '{resolved}'."
     if resolved.parent != resolved and (
         norm_res in exact_blocked or _BLOCKED_BEDROCK_CONTAINER_RE.search(norm_res)
