@@ -5424,6 +5424,8 @@ class TestGameSaveBackup(unittest.TestCase):
                 pf / "Epic Games" / "AlanWake2",
                 pf86 / "GOG Galaxy" / "Games" / "Cyberpunk 2077",
                 pf / "RandomApp" / "data",
+                pf / "Windows Defender" / "evil" / "epic games" / "Foo" / "Saves",
+                pf / "OtherVendor" / "steam" / "userdata" / "123" / "620",
             ):
                 ok_bad, _ = _is_valid_original_restore_target(str(bad))
                 self.assertFalse(ok_bad, f"Unsafe Program Files target must stay blocked: {bad}")
