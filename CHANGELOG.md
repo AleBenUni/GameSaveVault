@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.9.0]
+- Aggiunto supporto multi-PC completo per Ubisoft Connect: rilevamento da Registro di Windows, rimappatura automatica tra UUID profilo/dischi diversi (inclusa la cartella `Ubisoft Connect`) e isolamento anti-cancellazione tra account differenti.
+- Esteso il rilevamento portatile nelle cartelle librerie agli emulatori della famiglia Yuzu (Yuzu, Sudachi, Suyu, Eden), 3DS (Citra, Azahar, Lime3DS), Ryujinx, Dolphin (con controllo esplicito dei file di Dolphin) e PCSX2.
+- Completata la traduzione Italiano/Inglese dei messaggi di stato e avanzamento di backup, scansione, sincronizzazione e ripristino, distinguendo chiaramente esiti riusciti, annullati e falliti.
+- Consentito il ripristino ai percorsi originali e la sincronizzazione per i salvataggi Ubisoft Connect, Epic Games e GOG situati in `Program Files` e per percorsi su dischi secondari senza segnaposto portatili.
+- Migliorato il rilevamento conflitti multi-PC su salvataggi di grandi dimensioni (oltre `96 MB` e oltre `8 MB`) e aggiornate automaticamente le baseline dopo un ripristino da `Corrente`.
+- Rafforzata la sicurezza contro archivi ZIP anomali con limiti di lettura in streaming e obbligo della lista file nei manifest `v2`, oltre al blocco della sovrascrittura del file di configurazione bloccato durante l'esportazione.
+- Impedita la creazione di manifest `Corrente` vuoti anche senza errori espliciti e bloccati i menu a tendina/filtri mentre una finestra modale è aperta.
+- Migliorata l'affidabilità di chiusura, annullamento, timer, icone/titoli con parentesi multiple, filtri cache di Bedrock legacy e gestione delle destinazioni su dischi secondari.
+- Adottata la licenza **GNU GPLv3**.
+
 ## [1.8.1]
 - Escluse cartelle di cache, log e telemetria di Minecraft Bedrock anche se presenti dentro `Users\<XUID>` o `games\com.mojang`.
 - Ripristino e importazione da archivi ZIP legacy compatibili anche con membri aventi prefisso `./`.

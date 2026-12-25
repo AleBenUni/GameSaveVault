@@ -4,17 +4,17 @@ App desktop per Windows che trova automaticamente i salvataggi dei giochi, li co
 
 ## Funzionalità principali
 
-- **Rilevamento automatico**: individua salvataggi di Steam, Epic Games, GOG Galaxy, Heroic, Rockstar Games, Ubisoft Connect, Xbox / Microsoft Store, Minecraft (Java, Bedrock, Bedrock Preview, edizioni future, launcher terzi, Dungeons e Legends), emulatori console (Switch, 3DS, GameCube/Wii, PS2, PS3, PSP, Wii U, RetroArch), giochi portatili / standalone e cartelle standard di Windows (`Documents`, `AppData`, `Saved Games`).
+- **Rilevamento automatico**: individua salvataggi di Steam, Epic Games, GOG Galaxy, Heroic, Rockstar Games, Ubisoft Connect, Xbox / Microsoft Store, Minecraft (Java, Bedrock, Bedrock Preview, edizioni future, launcher terzi, Dungeons e Legends), emulatori console (Switch, 3DS, GameCube/Wii, PS2, PS3, PSP, Wii U, RetroArch, anche portatili nelle cartelle librerie), giochi portatili / standalone e cartelle standard di Windows (`Documents`, `AppData`, `Saved Games`).
 - **Euristica per giochi non in lista**: riconosce automaticamente cartelle con segnali di salvataggio (anche nuovi launcher, fork di emulatori e varianti `Preview`/`Beta`/`Demo`) escludendo cache, log e app non di gioco.
 - **Backup verificato e storico**: salva in `Corrente/` con compressione ZIP massima (Deflate lv. 9) o LZMA, verifica CRC32 e SHA-256 di ogni file e mantiene da `1` a `10` versioni precedenti (`Precedente_1`…`Precedente_N`), con pausa e annullamento sicuro.
-- **Sincronizzazione multi-PC**: adatta automaticamente percorsi utente, account Steam/Bedrock e librerie su dischi diversi, conserva i giochi presenti solo su altri PC e segnala i conflitti con scelta per voce (inclusa la clonazione di entrambi i mondi Minecraft).
+- **Sincronizzazione multi-PC**: adatta automaticamente percorsi utente, account Steam/Ubisoft Connect/Bedrock e librerie su dischi diversi, conserva i giochi presenti solo su altri PC e segnala i conflitti con scelta per voce (inclusa la clonazione di entrambi i mondi Minecraft).
 - **Ripristino guidato**: estrae da qualsiasi snapshot nei percorsi originali o in una cartella a scelta, con verifica SHA-256 prima della sostituzione dei file e copia di sicurezza `.pre_restore_*` opzionale.
 - **Raggruppamento, filtri e icone**: unisce più percorsi dello stesso gioco in schede espandibili, offre filtri multipli e ricerca rapida, scarica miniature dei giochi (disattivabile) e supporta l'aggiunta/esclusione manuale di cartelle.
 - **Multi-lingua**: Italiano e Inglese inclusi, rilevamento automatico della lingua di Windows e supporto a file di traduzione esterni in `data/locales/<codice>.json`.
 
 ## Avvio rapido (Release pronta all'uso)
 
-1. Scarica `GameSaveVault-v1.8.1-win64.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
+1. Scarica `GameSaveVault-v1.9.0-win64.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
 2. Estrai tutto l'archivio in una cartella a scelta (es. su OneDrive o su un disco secondario), lasciando `GameSaveVault.exe` e la cartella `_internal\` insieme.
 3. Avvia **`GameSaveVault.exe`**.
 

@@ -1,4 +1,4 @@
-"""Requirement-driven opaque-box 4-tier E2E test suite for GameSaveVault v1.8.1.
+"""Requirement-driven opaque-box 4-tier E2E test suite for GameSaveVault v1.9.0.
 
 Covers all 9 feature areas (F1..F9) mapped to ORIGINAL_REQUEST.md (R1..R5),
 PROJECT.md (#1..#52), SCOPE.md, and todo_roadmap.md Sections 1..5:
