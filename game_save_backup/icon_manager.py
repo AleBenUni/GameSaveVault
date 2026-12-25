@@ -75,7 +75,7 @@ _WIKIPEDIA_TITLES: Dict[str, str] = {
 
 
 def _norm_icon_key(name: str) -> str:
-    base = re.sub(r"\s*\([^)]*\)\s*$", "", name.strip())
+    base = re.sub(r"(?:\s*\([^)]*\))+\s*$", "", name.strip())
     return re.sub(r"[^a-z0-9]+", "", base.lower()) or "game"
 
 
@@ -663,7 +663,7 @@ class IconManager:
                 return True
 
         # Next: Query Steam storesearch API (handles hashed 2025/2026 asset paths like Forza Horizon 6, RIDE 6, Upload Labs)
-        clean_title = re.sub(r"\s*\([^)]*\)\s*$", "", display_name.strip())
+        clean_title = re.sub(r"(?:\s*\([^)]*\))+\s*$", "", display_name.strip())
         if clean_title and not any(x in norm_title for x in ("goldberg", "steamcontroller", "mod")):
             search_url = (
                 "https://store.steampowered.com/api/storesearch/?term="

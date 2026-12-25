@@ -5990,7 +5990,15 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(seen_titles, ["Mario Kart 8 Deluxe (Switch / Yuzu)"])
         self.assertEqual(app._canvas_img_refs[-1], "art_title_mariokart8deluxe_d")
 
-        # Part 2: invalidate_icon drops stale AppID badge entries from _tk_cache on flush
+        # Part 2: ungrouped mode double-parenthesis icon lookup resolves the exact same cover art key
+        k_grouped, _ = mgr._resolve_pil_icon("Mario Kart 8 Deluxe (Switch / Yuzu)", SourceType.EMULATOR, None, True)
+        k_ungrouped, _ = mgr._resolve_pil_icon(
+            "Mario Kart 8 Deluxe (Switch / Yuzu) (Yuzu/00000001)", SourceType.EMULATOR, None, True
+        )
+        self.assertEqual(k_grouped, "art_title_mariokart8deluxe_d")
+        self.assertEqual(k_ungrouped, "art_title_mariokart8deluxe_d")
+
+        # Part 3: invalidate_icon drops stale AppID badge entries from _tk_cache on flush
         mgr._tk_cache["999999_d"] = object()  # type: ignore[assignment]
         mgr._tk_cache["999999_l"] = object()  # type: ignore[assignment]
         mgr.invalidate_icon("Portal 2 (Steam userdata/1)", "999999")
