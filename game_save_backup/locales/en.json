@@ -470,5 +470,15 @@
   "engine.restore_prep_prog": "[{idx}/{total}] Preparing & verifying {name}...",
   "engine.restore_extract_prog": "[{idx}/{total}] Extracting {name} ({f_idx}/{f_total})...",
   "engine.restore_cancelled": "Cancelled by user",
-  "engine.restore_unknown_date": "Unknown date"
+  "engine.restore_unknown_date": "Unknown date",
+  "engine.restore_cancelled_item": "Cancelled on: {name}",
+  "engine.restore_failed_item": "[{idx}/{total}] Restore failed: {name}",
+  "engine.restore_done_item": "[{idx}/{total}] Restored & verified: {name}",
+  "engine.unreadable_kept_prev": "Unreadable local files ({err}): kept previous backup",
+  "engine.empty_kept_prev": "Kept previous backup (local folder empty)",
+  "engine.empty_dir": "Empty folder (0 files)",
+  "engine.unreadable_kept_prev_archive": "Unreadable local files ({err}): kept previous archive",
+  "engine.err_kept_prev_archive": "{err} (previous archive kept)",
+  "engine.verify_failed_kept_prev": "Verification failed (previous archive kept): {err}",
+  "engine.verify_failed": "Verification failed: {err}"
 }

@@ -1461,9 +1461,9 @@ class BackupEngine:
                 pres_res = self._preserve_and_verify_previous(prev_item, log=log)
                 if read_warnings and pres_res.status != EntryStatus.ERROR:
                     pres_res.status = EntryStatus.WARNING
-                    status_detail = f"File locali illeggibili ({read_warnings[0]}): conservato backup precedente"
+                    status_detail = tr("engine.unreadable_kept_prev", err=read_warnings[0])
                 else:
-                    status_detail = "Conservato backup precedente (cartella locale vuota)"
+                    status_detail = tr("engine.empty_kept_prev")
                 if on_entry_status:
                     on_entry_status(entry, pres_res.status, status_detail)
                 return pres_res
@@ -1488,7 +1488,7 @@ class BackupEngine:
             empty_msg = "Cartella salvataggi vuota (0 file): nessun archivio creato."
             log("WARNING", f"[{entry.name}] {empty_msg}")
             if on_entry_status:
-                on_entry_status(entry, EntryStatus.WARNING, "Cartella vuota (0 file)")
+                on_entry_status(entry, EntryStatus.WARNING, tr("engine.empty_dir"))
             return GameBackupResult(
                 entry_id=entry.entry_id,
                 name=entry.name,
@@ -1677,7 +1677,7 @@ class BackupEngine:
                     pres_res = self._preserve_and_verify_previous(prev_item, log=log)
                     if pres_res.status != EntryStatus.ERROR and read_warnings:
                         pres_res.status = EntryStatus.WARNING
-                        warn_detail = f"File locali illeggibili ({read_warnings[0]}): conservato archivio precedente"
+                        warn_detail = tr("engine.unreadable_kept_prev_archive", err=read_warnings[0])
                         log("WARNING", f"[{entry.name}] {warn_detail}")
                         if on_entry_status:
                             on_entry_status(entry, EntryStatus.WARNING, warn_detail)
@@ -1734,7 +1734,7 @@ class BackupEngine:
                     pres_res.errors = [err_msg]
                     log("WARNING", f"[{entry.name}] Archivio precedente verificato conservato in Corrente.")
                     if on_entry_status:
-                        on_entry_status(entry, EntryStatus.ERROR, f"{err_msg} (archivio precedente conservato)")
+                        on_entry_status(entry, EntryStatus.ERROR, tr("engine.err_kept_prev_archive", err=err_msg))
                     return pres_res
             if on_entry_status:
                 on_entry_status(entry, EntryStatus.ERROR, err_msg)
@@ -1775,11 +1775,11 @@ class BackupEngine:
                         on_entry_status(
                             entry,
                             EntryStatus.ERROR,
-                            f"Verifica fallita (archivio precedente conservato): {err_summary}",
+                            tr("engine.verify_failed_kept_prev", err=err_summary),
                         )
                     return pres_res
             if on_entry_status:
-                on_entry_status(entry, EntryStatus.ERROR, f"Verifica fallita: {err_summary}")
+                on_entry_status(entry, EntryStatus.ERROR, tr("engine.verify_failed", err=err_summary))
             return GameBackupResult(
                 entry_id=entry.entry_id,
                 name=entry.name,

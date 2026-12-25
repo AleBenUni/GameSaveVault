@@ -6511,6 +6511,100 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertNotIn(normalize_path_key(fake_gc), found_paths)
         self.assertIn(normalize_path_key(real_gc), found_paths)
 
+    def test_inc07_residual_i18n_and_failed_restore_progress_text(self) -> None:
+        from game_save_backup import i18n
+        from game_save_backup.config_store import merge_entries
+        from game_save_backup.restore_engine import list_available_snapshots, restore_snapshot_entries
+
+        prev_lang = i18n.get_language()
+        try:
+            i18n.set_language("en")
+            dest = self.tmp / "Inc07_Vault"
+            cfg = BackupConfig(destination_dir=str(dest))
+            cfg.entries["inc07_missing"] = {
+                "entry_id": "inc07_missing",
+                "name": "MissingCustom",
+                "source_path": str(self.tmp / "Inc07_NoSuch1"),
+                "source_type": "Custom",
+                "root_label": "Custom",
+                "selected": True,
+                "is_custom": True,
+            }
+            cfg.entries["inc07_arch"] = {
+                "entry_id": "inc07_arch",
+                "name": "ArchivedFromPC1",
+                "source_path": str(self.tmp / "Inc07_NoSuch2"),
+                "source_type": "Official",
+                "root_label": "Official",
+                "selected": True,
+                "is_custom": False,
+            }
+            fake_man = {
+                "version": 2,
+                "timestamp": "2026-12-25 12:00:00",
+                "machine_id": "PC-1",
+                "entries": [
+                    {
+                        "entry_id": "inc07_arch",
+                        "name": "ArchivedFromPC1",
+                        "source_path": str(self.tmp / "Inc07_NoSuch2"),
+                        "source_type": "Official",
+                        "root_label": "Official",
+                        "zip_rel_path": "saves/a.zip",
+                        "verified_count": 2,
+                        "file_count": 2,
+                        "uncompressed_bytes": 10,
+                        "compressed_bytes": 5,
+                        "files": [],
+                    }
+                ],
+            }
+            merged = {e.entry_id: e for e in merge_entries([], cfg, current_manifest=fake_man)}
+            self.assertEqual(merged["inc07_missing"].status_detail, "Folder not found on this PC")
+            self.assertIn("Backup only from PC-1", merged["inc07_arch"].status_detail)
+            self.assertIn("auto-preserved", merged["inc07_arch"].status_detail)
+
+            # Successful and failed restore progress strings must be localized and accurate
+            src = self.tmp / "Inc07_Save"
+            self._make_file(src / "slot.sav", b"data")
+            e = SaveEntry(
+                entry_id=make_entry_id(src),
+                name="ProgGame",
+                source_path=str(src),
+                source_type=SourceType.CUSTOM,
+                root_label="Custom",
+                selected=True,
+            )
+            self.assertTrue(BackupEngine(dest).run_backup([e]).rotated)
+            snaps = list_available_snapshots(dest)
+            ok_msgs: List[str] = []
+            res_ok = restore_snapshot_entries(
+                snaps[0],
+                snaps[0].entries,
+                custom_target_root=self.tmp / "Inc07_OutOk",
+                create_safety_backup=False,
+                on_progress=lambda _f, t: ok_msgs.append(t),
+            )
+            self.assertTrue(res_ok[0].success)
+            self.assertTrue(any("Restored & verified: ProgGame" in m for m in ok_msgs), ok_msgs)
+
+            # Corrupt CRC/expected hash to force restore failure and verify failure progress text
+            bad_item = dict(snaps[0].entries[0])
+            bad_item["files"] = [dict(bad_item["files"][0], sha256="0" * 64)]
+            fail_msgs: List[str] = []
+            res_fail = restore_snapshot_entries(
+                snaps[0],
+                [bad_item],
+                custom_target_root=self.tmp / "Inc07_OutFail",
+                create_safety_backup=False,
+                on_progress=lambda _f, t: fail_msgs.append(t),
+            )
+            self.assertFalse(res_fail[0].success)
+            self.assertTrue(any("Restore failed: ProgGame" in m for m in fail_msgs), fail_msgs)
+            self.assertFalse(any("Restored & verified" in m for m in fail_msgs), fail_msgs)
+        finally:
+            i18n.set_language(prev_lang or "it")
+
 
 if __name__ == "__main__":
     unittest.main()

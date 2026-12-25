@@ -1476,13 +1476,20 @@ def merge_entries(
             if restored.in_current_backup:
                 restored.status = EntryStatus.ARCHIVED_ONLY
                 restored.sync_state = SyncState.BACKUP_ONLY
-                src_pc = f" da {restored.backup_machine_id}" if restored.backup_machine_id else ""
-                restored.status_detail = (
-                    f"Solo in backup{src_pc} • conservato automaticamente ({restored.backup_file_count or 0} file)"
-                )
+                if restored.backup_machine_id:
+                    restored.status_detail = tr(
+                        "engine.archived_auto_from",
+                        pc=restored.backup_machine_id,
+                        count=restored.backup_file_count or 0,
+                    )
+                else:
+                    restored.status_detail = tr(
+                        "engine.archived_auto",
+                        count=restored.backup_file_count or 0,
+                    )
             else:
                 restored.status = EntryStatus.MISSING
-                restored.status_detail = "Cartella non trovata su questo PC"
+                restored.status_detail = tr("engine.missing_dir")
 
         merged_by_id[eid] = restored
         step2_raw_paths[eid] = raw_saved_path

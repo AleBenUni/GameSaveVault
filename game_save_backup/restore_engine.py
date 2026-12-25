@@ -1039,11 +1039,12 @@ def restore_snapshot_entries(
             )
         )
         if on_progress:
-            msg_done = (
-                f"Interrotto su: {name}"
-                if was_cancelled
-                else f"[{idx}/{total}] Ripristinato e verificato: {name}"
-            )
+            if was_cancelled:
+                msg_done = tr("engine.restore_cancelled_item", name=name)
+            elif errors:
+                msg_done = tr("engine.restore_failed_item", idx=idx, total=total, name=name)
+            else:
+                msg_done = tr("engine.restore_done_item", idx=idx, total=total, name=name)
             on_progress(done_work_bytes / total_work_bytes, msg_done)
         if was_cancelled:
             break
