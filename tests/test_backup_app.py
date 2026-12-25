@@ -5917,6 +5917,85 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertFalse(app._cancel_modal_open)
         app.destroy.assert_not_called()
 
+    def test_bug12_double_paren_icon_refresh_and_online_appid_badge_invalidation(self) -> None:
+        from PIL import Image
+        from game_save_backup.icon_manager import ICON_SIZE, IconManager
+        from game_save_backup.ui import GameSaveBackupApp, _RowWidgets
+
+        cache_dir = self.tmp / "bug12_icons"
+        resolver = SteamResolver(self.data_dir / "bug12_steam.json", steam_roots_override=[])
+        mgr = IconManager(cache_dir, resolver)
+
+        # Save distinct red cover art under group.display_name key ('mariokart8deluxe')
+        red_art = cache_dir / "title_mariokart8deluxe.png"
+        Image.new("RGB", ICON_SIZE, (255, 0, 0)).save(red_art, format="PNG")
+
+        e_mk = SaveEntry(
+            entry_id="mk8_1",
+            name="Mario Kart 8 Deluxe (Switch / Yuzu) (Yuzu/00000001)",
+            source_path=str(self.tmp / "yuzu_mk8"),
+            source_type=SourceType.EMULATOR,
+            root_label="Yuzu",
+            selected=True,
+        )
+        seen_titles: List[str] = []
+
+        def _spy_get_tk_icon(display_name, source_type, appid, is_dark=True):
+            seen_titles.append(display_name)
+            key, _img = mgr._resolve_pil_icon(display_name, source_type, appid, is_dark=is_dark)
+            return key
+
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app.icon_manager = mgr
+        app._is_dark_mode = lambda: True
+        app._entries_by_id = {e_mk.entry_id: e_mk}
+        app._group_widgets = {}
+        app._canvas_img_refs = []
+        app._table_canvas = mock.Mock()
+        app._row_widgets = {
+            e_mk.entry_id: _RowWidgets(
+                entry_id=e_mk.entry_id,
+                y0=0,
+                y1=52,
+                card_id=1,
+                cb_id=2,
+                icon_id=3,
+                name_id=4,
+                sub_id=5,
+                path_id=6,
+                size_id=7,
+                status_id=8,
+                open_img_id=9,
+                open_txt_id=10,
+                info_img_id=11,
+                info_txt_id=12,
+                del_img_id=13,
+                del_txt_id=14,
+                row_bg_rgb=(27, 38, 59),
+                appid=None,
+                is_child=False,
+                cb_bbox=(0, 0, 1, 1),
+                name_x=10,
+                act_bbox=(0, 0, 1, 1),
+                open_bbox=(0, 0, 1, 1),
+                info_bbox=(0, 0, 1, 1),
+                del_bbox=(0, 0, 1, 1),
+                display_title="Mario Kart 8 Deluxe (Switch / Yuzu)",
+            )
+        }
+        with mock.patch.object(mgr, "get_tk_icon", side_effect=_spy_get_tk_icon):
+            app._refresh_icons_for_appid("Mario Kart 8 Deluxe (Switch / Yuzu)")
+        self.assertEqual(seen_titles, ["Mario Kart 8 Deluxe (Switch / Yuzu)"])
+        self.assertEqual(app._canvas_img_refs[-1], "art_title_mariokart8deluxe_d")
+
+        # Part 2: invalidate_icon drops stale AppID badge entries from _tk_cache on flush
+        mgr._tk_cache["999999_d"] = object()  # type: ignore[assignment]
+        mgr._tk_cache["999999_l"] = object()  # type: ignore[assignment]
+        mgr.invalidate_icon("Portal 2 (Steam userdata/1)", "999999")
+        mgr.flush_pending_invalidations()
+        self.assertNotIn("999999_d", mgr._tk_cache)
+        self.assertNotIn("999999_l", mgr._tk_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

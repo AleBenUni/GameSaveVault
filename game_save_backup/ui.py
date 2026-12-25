@@ -236,6 +236,7 @@ class _RowWidgets:
         info_bbox: Tuple[int, int, int, int],
         del_bbox: Tuple[int, int, int, int],
         name_max_w: int = 180,
+        display_title: Optional[str] = None,
     ) -> None:
         self.entry_id = entry_id
         self.y0 = y0
@@ -264,6 +265,7 @@ class _RowWidgets:
         self.info_bbox = info_bbox
         self.del_bbox = del_bbox
         self.name_max_w = name_max_w
+        self.display_title = display_title
 
 
 class _GroupWidgets:
@@ -3881,6 +3883,7 @@ class GameSaveBackupApp(ctk.CTk):
                                 entry.name = f"{resolved} {suffix}"
                             else:
                                 entry.name = resolved
+                            self.icon_manager.invalidate_icon(entry.name, entry.appid)
                             self._event_queue.put(
                                 ("ENTRY_UPDATED", dataclasses.replace(entry, warnings=list(entry.warnings)))
                             )
@@ -7125,6 +7128,7 @@ class GameSaveBackupApp(ctk.CTk):
             info_bbox=info_bbox,
             del_bbox=del_bbox,
             name_max_w=name_max_w,
+            display_title=(display_title or entry.name) if not is_child else None,
         )
         has_open_info = self._open_info_entry_id == entry.entry_id
         gap_after = 2 if has_open_info else (2 if is_child and not is_last_child else 4)
@@ -7365,7 +7369,14 @@ class GameSaveBackupApp(ctk.CTk):
         rw = self._row_widgets.get(entry.entry_id)
         if rw is not None:
             if not rw.is_child:
-                fitted_name, _ = self._fit_text_to_px(entry.name, self._name_font, rw.name_max_w)
+                if rw.display_title and rw.display_title.startswith("AppID ") and not entry.name.startswith("AppID "):
+                    rw.display_title = extract_base_game_name(entry) or entry.name
+                row_label = (
+                    rw.display_title
+                    if (rw.display_title and not rw.display_title.startswith("AppID "))
+                    else entry.name
+                )
+                fitted_name, _ = self._fit_text_to_px(row_label, self._name_font, rw.name_max_w)
                 self._table_canvas.itemconfigure(rw.name_id, text=fitted_name)
             rw.appid = entry.appid
             self._table_canvas.itemconfigure(
@@ -7380,7 +7391,8 @@ class GameSaveBackupApp(ctk.CTk):
                 fill=st_pair[1] if is_dark else st_pair[0],
             )
             if rw.icon_id is not None:
-                ic_photo = self.icon_manager.get_tk_icon(entry.name, entry.source_type, entry.appid, is_dark=is_dark)
+                icon_title = rw.display_title or extract_base_game_name(entry) or entry.name
+                ic_photo = self.icon_manager.get_tk_icon(icon_title, entry.source_type, entry.appid, is_dark=is_dark)
                 self._canvas_img_refs.append(ic_photo)
                 self._table_canvas.itemconfigure(rw.icon_id, image=ic_photo)
 
@@ -7416,8 +7428,14 @@ class GameSaveBackupApp(ctk.CTk):
         for eid, rw in self._row_widgets.items():
             e = self._entries_by_id.get(eid)
             if e is not None and rw.icon_id is not None:
-                if rw.appid == key_or_appid or e.name == key_or_appid or key_or_appid in e.name:
-                    ic_photo = self.icon_manager.get_tk_icon(e.name, e.source_type, e.appid, is_dark=is_dark)
+                icon_title = rw.display_title or extract_base_game_name(e) or e.name
+                if (
+                    rw.appid == key_or_appid
+                    or icon_title == key_or_appid
+                    or e.name == key_or_appid
+                    or key_or_appid in e.name
+                ):
+                    ic_photo = self.icon_manager.get_tk_icon(icon_title, e.source_type, e.appid, is_dark=is_dark)
                     self._canvas_img_refs.append(ic_photo)
                     self._table_canvas.itemconfigure(rw.icon_id, image=ic_photo)
         for gw in self._group_widgets.values():

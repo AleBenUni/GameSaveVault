@@ -718,6 +718,10 @@ class IconManager:
         except Exception:
             return False
 
+    def invalidate_icon(self, display_name: str, appid: Optional[str] = None) -> None:
+        """Schedule main-thread cache invalidation for a resolved game title and/or AppID."""
+        self._invalidate_keys(_norm_icon_key(display_name), appid)
+
     def _invalidate_keys(self, norm_title: str, appid: Optional[str]) -> None:
         # Defer destroying Tk PhotoImage references to the main thread via flush_pending_invalidations()
         with self._lock:
