@@ -79,6 +79,18 @@ def _norm_icon_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", base.lower()) or "game"
 
 
+MAX_HTTP_JSON_BYTES = 512 * 1024       # 512 KiB cap for Steam/Wikipedia API JSON
+MAX_HTTP_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB cap for downloaded cover art images
+
+
+def _read_limited_http(resp: object, max_bytes: int) -> Optional[bytes]:
+    """Read up to max_bytes from an HTTP response; return None if response exceeds max_bytes."""
+    raw = resp.read(max_bytes + 1)  # type: ignore[attr-defined]
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > max_bytes:
+        return None
+    return bytes(raw)
+
+
 def _make_opaque_rounded_thumbnail(
     img: Image.Image,
     size: Tuple[int, int] = ICON_SIZE,
@@ -661,14 +673,15 @@ class IconManager:
             try:
                 req = urllib.request.Request(search_url, headers={"User-Agent": "GameSaveVault/1.2"})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                items = data.get("items", [])
+                    raw_json = _read_limited_http(resp, MAX_HTTP_JSON_BYTES)
+                data = json.loads(raw_json.decode("utf-8", errors="ignore")) if raw_json else {}
+                items = data.get("items", []) if isinstance(data, dict) else []
                 for item in items:
                     item_id = str(item.get("id", ""))
                     item_norm = _norm_icon_key(str(item.get("name", "")))
                     if (appid and item_id == appid) or item_norm == norm_title or norm_title in item_norm:
-                        tiny_img = item.get("tiny_image")
-                        if tiny_img and self._download_and_save_url(str(tiny_img), target_png, timeout):
+                        tiny_img = str(item.get("tiny_image") or "")
+                        if tiny_img.lower().startswith("https://") and self._download_and_save_url(tiny_img, target_png, timeout):
                             self._invalidate_keys(norm_title, appid)
                             return True
             except Exception:
@@ -685,15 +698,16 @@ class IconManager:
             try:
                 req = urllib.request.Request(wiki_url, headers={"User-Agent": "GameSaveVault/1.2"})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                for item in data.get("items", []):
+                    raw_wiki = _read_limited_http(resp, MAX_HTTP_JSON_BYTES)
+                data = json.loads(raw_wiki.decode("utf-8", errors="ignore")) if raw_wiki else {}
+                for item in (data.get("items", []) if isinstance(data, dict) else []):
                     srcset = item.get("srcset")
                     if not srcset:
                         continue
                     raw_src = str(srcset[0].get("src", ""))
                     if raw_src.startswith("//"):
                         raw_src = "https:" + raw_src
-                    if raw_src.startswith("http") and self._download_and_save_url(raw_src, target_png, timeout):
+                    if raw_src.lower().startswith("https://") and self._download_and_save_url(raw_src, target_png, timeout):
                         self._invalidate_keys(norm_title, appid)
                         return True
             except Exception:
@@ -707,10 +721,14 @@ class IconManager:
         return self.fetch_game_icon_online(name, appid=appid, timeout=timeout)
 
     def _download_and_save_url(self, url: str, target_png: Path, timeout: float) -> bool:
+        if not str(url or "").lower().startswith("https://"):
+            return False
         req = urllib.request.Request(url, headers={"User-Agent": "GameSaveVault/1.2"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+                raw = _read_limited_http(resp, MAX_HTTP_IMAGE_BYTES)
+            if not raw:
+                return False
             with Image.open(io.BytesIO(raw)) as pil_img:
                 thumb = _make_opaque_rounded_thumbnail(pil_img, ICON_SIZE)
             thumb.save(target_png, format="PNG")

@@ -5996,6 +5996,60 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertNotIn("999999_d", mgr._tk_cache)
         self.assertNotIn("999999_l", mgr._tk_cache)
 
+    def test_bug13_locked_config_export_self_overwrite_blocked_and_http_guards(self) -> None:
+        from game_save_backup.icon_manager import (
+            MAX_HTTP_IMAGE_BYTES,
+            IconManager,
+        )
+        from game_save_backup.steam_resolver import MAX_STEAM_API_BYTES
+
+        # 1) ConfigStore.export_to refuses to overwrite locked config.json while allowing separate export path
+        cfg_path = self.tmp / "bug13_config.json"
+        orig_text = '{"version": 2, "destination_dir": "D:\\\\OriginalLocked"}'
+        cfg_path.write_text(orig_text, encoding="utf-8")
+        store = ConfigStore(cfg_path)
+        store.load_failed = True
+        store.load_failed_reason = "locked"
+        cfg = BackupConfig(destination_dir=str(self.tmp / "NewDest"), heavy_warning_mb=999)
+
+        with self.assertRaises(PermissionError):
+            store.export_to(cfg_path, cfg)
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig_text)
+
+        other_exp = self.tmp / "bug13_exported.json"
+        store.export_to(other_exp, cfg)
+        self.assertEqual(json.loads(other_exp.read_text(encoding="utf-8"))["heavy_warning_mb"], 999)
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), orig_text)
+
+        # 2) IconManager rejects plain http:// URLs and oversized image payloads
+        resolver = SteamResolver(self.data_dir / "bug13_steam.json", steam_roots_override=[])
+        mgr = IconManager(self.tmp / "bug13_icons", resolver)
+        out_png = self.tmp / "bug13_icons" / "out.png"
+        with mock.patch("urllib.request.urlopen") as open_spy:
+            self.assertFalse(mgr._download_and_save_url("http://example.com/icon.png", out_png, 2.0))
+            open_spy.assert_not_called()
+
+        class _OversizedResp:
+            def __init__(self, limit: int) -> None:
+                self._limit = limit
+
+            def read(self, n: int = -1) -> bytes:
+                return b"X" * (self._limit + 1 if n < 0 else n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=_OversizedResp(MAX_HTTP_IMAGE_BYTES)):
+            self.assertFalse(mgr._download_and_save_url("https://example.com/huge.png", out_png, 2.0))
+        self.assertFalse(out_png.exists())
+
+        # 3) SteamResolver rejects oversized API responses
+        with mock.patch("urllib.request.urlopen", return_value=_OversizedResp(MAX_STEAM_API_BYTES)):
+            self.assertIsNone(resolver.resolve_online("123456"))
+
 
 if __name__ == "__main__":
     unittest.main()

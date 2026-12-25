@@ -3637,7 +3637,11 @@ class GameSaveBackupApp(ctk.CTk):
         )
         if not dest or self._is_busy:
             return
-        self.config_store.export_to(Path(dest), self.config, self.entries)
+        try:
+            self.config_store.export_to(Path(dest), self.config, self.entries)
+        except (OSError, ValueError) as exc:
+            self._settings_feedback_lbl.configure(text=str(exc), text_color="#F87171")
+            return
         self._settings_feedback_lbl.configure(text=tr("settings.exported_ok", path=dest), text_color="#4ADE80")
 
     def _import_config(self) -> None:

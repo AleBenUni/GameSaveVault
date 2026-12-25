@@ -30,6 +30,8 @@ KNOWN_SPECIAL_APPIDS: Dict[str, str] = {
     "250820": "SteamVR",
 }
 
+MAX_STEAM_API_BYTES = 512 * 1024  # 512 KiB safety cap for Steam Store appdetails JSON
+
 
 class SteamResolver:
     """Resolves Steam AppIDs via local manifests, cache, and optional Steam Store API."""
@@ -229,7 +231,10 @@ class SteamResolver:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                raw_bytes = resp.read(MAX_STEAM_API_BYTES + 1)
+            if len(raw_bytes) > MAX_STEAM_API_BYTES:
+                raise ValueError("Steam Store API response exceeded size limit")
+            payload = json.loads(raw_bytes.decode("utf-8", errors="ignore"))
             if isinstance(payload, dict):
                 entry = payload.get(appid)
                 if isinstance(entry, dict) and entry.get("success") and isinstance(entry.get("data"), dict):

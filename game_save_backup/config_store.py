@@ -94,6 +94,7 @@ from .path_utils import (
     get_windows_roots,
     is_forbidden_library_or_dest_root,
     normalize_manifest_rel_path,
+    paths_overlap,
 )
 from .steam_resolver import SteamResolver
 
@@ -493,6 +494,10 @@ class ConfigStore:
                 self.last_load_error = None
 
     def export_to(self, target_file: Path, config: BackupConfig, entries: Optional[List[SaveEntry]] = None) -> None:
+        if self.load_failed and paths_overlap(Path(target_file), self.config_path):
+            raise PermissionError(
+                f"Esportazione bloccata: '{target_file}' coincide con il file di configurazione protetto."
+            )
         self.save(config, entries)
         with _CONFIG_IO_LOCK:
             payload = self._build_save_payload(config, entries)
