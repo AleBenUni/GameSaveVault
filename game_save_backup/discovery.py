@@ -2620,13 +2620,18 @@ class SaveDiscovery:
         ] + [(self.roots.roaming_appdata / "Dolphin Emulator", self.roots.roaming_appdata, "Roaming/Dolphin Emulator")]
         for cand in portable_cands:
             dol_user = cand / "User"
-            if _is_safe_real_dir(dol_user, cand) and (
+            has_dol_marker = (
                 _safe_is_file(cand / "portable.txt")
                 or _safe_is_file(cand / "Dolphin.exe")
-                or (_is_safe_real_dir(dol_user / "GC", dol_user) or _is_safe_real_dir(dol_user / "Wii", dol_user))
+                or _safe_is_file(cand / "DolphinQt.exe")
+                or "dolphin" in cand.name.lower()
+            )
+            if (
+                has_dol_marker
+                and _is_safe_real_dir(dol_user, cand)
+                and (_is_safe_real_dir(dol_user / "GC", dol_user) or _is_safe_real_dir(dol_user / "Wii", dol_user))
             ):
-                if _is_safe_real_dir(dol_user / "GC", dol_user) or _is_safe_real_dir(dol_user / "Wii", dol_user):
-                    dolphin_roots.append((dol_user, cand, f"Portatile/{cand.name}"))
+                dolphin_roots.append((dol_user, cand, f"Portatile/{cand.name}"))
         seen_dolphin: Set[str] = set()
         for dol_root, dol_anchor, dol_lbl in dolphin_roots:
             if not _is_safe_real_dir(dol_root, dol_anchor) or self._is_inside_excluded(dol_root):

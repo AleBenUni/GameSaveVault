@@ -6491,6 +6491,26 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(os.path.normcase(res[0].target_path), os.path.normcase(str(pf_conn)))
         self.assertEqual((pf_conn / "1.save").read_bytes(), b"ubisoft-pc1-data")
 
+    def test_inc06_dolphin_portable_requires_dolphin_marker(self) -> None:
+        from game_save_backup.discovery import normalize_path_key
+
+        emu_lib = self.tmp / "Inc06_EmuLib"
+        # Random non-Dolphin folder with User\GC and no portable.txt/Dolphin.exe/'dolphin' in name
+        fake_gc = emu_lib / "RandomGame" / "User" / "GC"
+        self._make_file(fake_gc / "data.bin", b"not-gc")
+        # Real portable Dolphin folder identified by Dolphin.exe
+        real_gc = emu_lib / "CustomGC" / "User" / "GC" / "USA"
+        self._make_file(emu_lib / "CustomGC" / "Dolphin.exe", b"MZ")
+        self._make_file(real_gc / "CardA.gci", b"real-gc")
+
+        resolver = SteamResolver(self.data_dir / "inc06_steam.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all(
+            game_library_roots=[str(emu_lib)], enable_heuristics=False
+        )
+        found_paths = {normalize_path_key(e.source_path) for e in entries}
+        self.assertNotIn(normalize_path_key(fake_gc), found_paths)
+        self.assertIn(normalize_path_key(real_gc), found_paths)
+
 
 if __name__ == "__main__":
     unittest.main()
