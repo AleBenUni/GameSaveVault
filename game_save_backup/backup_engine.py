@@ -91,6 +91,10 @@ _EXPLICIT_BEDROCK_XUID_RE = re.compile(
     r"\\([^\\]+)\\users\\(\d+)\\games\\com\.mojang\\",
     re.IGNORECASE,
 )
+_EXPLICIT_UBISOFT_ACC_RE = re.compile(
+    r"(?:^%UBISOFT_SAVEGAMES%\\([^\\]+)\\[^\\]+(?:\\.*)?$|(?:^|\\)(?:ubisoft game launcher|ubisoft connect)\\savegames\\([^\\]+)\\[^\\]+(?:\\.*)?$)",
+    re.IGNORECASE,
+)
 
 
 def safe_snapshot_zip_path(snapshot_dir: Path, zip_rel: str) -> Optional[Path]:
@@ -141,7 +145,7 @@ def _paths_overlap(path_a: Path | str, path_b: Path | str) -> bool:
 
 
 def _has_explicit_account_mismatch(path_a: str, path_b: str) -> bool:
-    """Return True if both paths embed an explicit Steam account ID or Bedrock XUID and they differ."""
+    """Return True if both paths embed an explicit Steam account ID, Bedrock XUID, or Ubisoft profile UUID and they differ."""
     if not path_a or not path_b:
         return False
     na = path_a.strip().replace("/", "\\")
@@ -154,6 +158,13 @@ def _has_explicit_account_mismatch(path_a: str, path_b: str) -> bool:
     mb_b = _EXPLICIT_BEDROCK_XUID_RE.search(nb)
     if ma_b and mb_b and (ma_b.group(1).lower(), ma_b.group(2)) != (mb_b.group(1).lower(), mb_b.group(2)):
         return True
+    ma_u = _EXPLICIT_UBISOFT_ACC_RE.search(na)
+    mb_u = _EXPLICIT_UBISOFT_ACC_RE.search(nb)
+    if ma_u and mb_u:
+        ua = (ma_u.group(1) or ma_u.group(2) or "").lower()
+        ub = (mb_u.group(1) or mb_u.group(2) or "").lower()
+        if ua and ub and ua != ub:
+            return True
     return False
 
 

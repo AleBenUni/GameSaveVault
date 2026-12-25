@@ -6384,6 +6384,45 @@ class TestGameSaveBackup(unittest.TestCase):
         finally:
             i18n.set_language(prev_lang or "it")
 
+    def test_reg02_ubisoft_cross_account_remove_never_deletes_other_account(self) -> None:
+        from game_save_backup import path_utils as pu
+        from game_save_backup.backup_engine import remove_entry_from_current_backup
+
+        dest = self.tmp / "Reg02_Vault"
+        pf1 = self.tmp / "Reg02_PC1_PF86"
+        acc1_dir = pf1 / "Ubisoft" / "Ubisoft Game Launcher" / "savegames" / "11111111-1111-1111-1111-111111111111" / "635"
+        self._make_file(acc1_dir / "1.save", b"acc1-progress")
+        e1 = SaveEntry(
+            entry_id=make_entry_id(acc1_dir),
+            name="Watch Dogs (Ubisoft Connect)",
+            source_path=str(acc1_dir),
+            source_type=SourceType.OFFICIAL,
+            root_label="Ubisoft Connect",
+            selected=True,
+        )
+        rep = BackupEngine(dest).run_backup([e1])
+        self.assertTrue(rep.rotated)
+        shutil.rmtree(pf1)
+
+        # Simulate PC-2 having ONLY acc2 (acc1 does not exist locally on PC-2)
+        pf2 = self.tmp / "Reg02_PC2_PF86"
+        ubi_sg2 = pf2 / "Ubisoft" / "Ubisoft Game Launcher" / "savegames"
+        acc2_dir = ubi_sg2 / "22222222-2222-2222-2222-222222222222" / "635"
+        self._make_file(acc2_dir / "1.save", b"acc2-local")
+        with mock.patch.object(pu, "_find_local_ubisoft_savegames_dirs", return_value=[ubi_sg2]):
+            pu._UBISOFT_ACC_MAP_CACHE = None
+            ok_rm, _ = remove_entry_from_current_backup(
+                dest,
+                entry_id=make_entry_id(acc2_dir),
+                source_path=str(acc2_dir),
+            )
+            self.assertTrue(ok_rm)
+
+        man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+        self.assertIsNotNone(man)
+        self.assertEqual(len(man["entries"]), 1)
+        self.assertEqual(man["entries"][0]["entry_id"], e1.entry_id)
+
 
 if __name__ == "__main__":
     unittest.main()
