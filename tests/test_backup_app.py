@@ -5428,6 +5428,120 @@ class TestGameSaveBackup(unittest.TestCase):
                 ok_bad, _ = _is_valid_original_restore_target(str(bad))
                 self.assertFalse(ok_bad, f"Unsafe Program Files target must stay blocked: {bad}")
 
+    def test_bug03_zip_bomb_streaming_cap_and_v2_missing_files_blocked(self) -> None:
+        import hashlib
+        from game_save_backup.backup_engine import verify_zip_against_records
+        from game_save_backup.models import VerifiedFileRecord
+        from game_save_backup.restore_engine import (
+            SnapshotInfo,
+            list_available_snapshots,
+            restore_snapshot_entries,
+        )
+
+        dest = self.tmp / "Bug03_Vault"
+        cur_dir = dest / CURRENT_DIR_NAME
+        zpath = cur_dir / "Custom" / "Bomb__000001.zip"
+        zpath.parent.mkdir(parents=True, exist_ok=True)
+        # 6 MiB all-zero payload compresses tiny (decompression bomb)
+        bomb_payload = b"\x00" * (6 * 1024 * 1024)
+        with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            zf.writestr("slot.sav", bomb_payload)
+
+        # 1) verify_zip_against_records rejects oversized stream without reading the full 6 MiB
+        tiny_rec = VerifiedFileRecord(
+            rel_path="slot.sav",
+            size=10,
+            mtime_ns=0,
+            sha256=hashlib.sha256(b"0123456789").hexdigest(),
+        )
+        ok_v, vcnt, errs_v = verify_zip_against_records(zpath, [tiny_rec])
+        self.assertFalse(ok_v)
+        self.assertEqual(vcnt, 0)
+        self.assertTrue(errs_v)
+
+        # 2) Even if ZipInfo.file_size header lies (claims 10 B), streaming cap aborts before writing 6 MiB to tmp_dest
+        target_dir = self.tmp / "Bug03_Target"
+        self._make_file(target_dir / "slot.sav", b"LOCAL_SAFE")
+        item_rec = {
+            "entry_id": "bug03_1",
+            "name": "BombGame",
+            "source_path": str(target_dir),
+            "zip_rel_path": "Custom/Bomb__000001.zip",
+            "uncompressed_bytes": 10,
+            "files": [tiny_rec.to_dict()],
+        }
+        snap_v2 = SnapshotInfo(
+            CURRENT_DIR_NAME, cur_dir, "2026-12-01", "deflate_max", [item_rec], 0, 10, version=2
+        )
+        written_tmp_bytes = [0]
+        orig_open = open
+
+        class _CountingWriter:
+            def __init__(self, f):
+                self._f = f
+
+            def write(self, b):
+                written_tmp_bytes[0] += len(b)
+                return self._f.write(b)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return self._f.__exit__(*a)
+
+        def _patched_open(p, mode="r", *a, **kw):
+            f = orig_open(p, mode, *a, **kw)
+            if "wb" in str(mode) and ".__gsv_tmp__" in str(p):
+                return _CountingWriter(f)
+            return f
+
+        orig_infolist = zipfile.ZipFile.infolist
+
+        def _lying_infolist(zf_self):
+            infos = orig_infolist(zf_self)
+            for inf in infos:
+                inf.file_size = 10  # forged header claiming 10 bytes!
+            return infos
+
+        with mock.patch("builtins.open", side_effect=_patched_open), mock.patch.object(
+            zipfile.ZipFile, "infolist", _lying_infolist
+        ):
+            res = restore_snapshot_entries(snap_v2, [item_rec], create_safety_backup=False)
+        self.assertFalse(res[0].success)
+        self.assertLessEqual(written_tmp_bytes[0], 10)
+        self.assertEqual((target_dir / "slot.sav").read_bytes(), b"LOCAL_SAFE")
+
+        # 3) Manifest v2 with files=None or omitted 'files' key MUST be blocked (no SHA-256 bypass)
+        manifest_v2 = {
+            "version": 2,
+            "timestamp": "2026-12-01 10:00:00",
+            "compression_mode": "deflate_max",
+            "entries": [
+                {
+                    "entry_id": "bug03_null",
+                    "name": "NullFilesV2",
+                    "source_path": str(target_dir),
+                    "zip_rel_path": "Custom/Bomb__000001.zip",
+                    "files": None,
+                },
+                {
+                    "entry_id": "bug03_omitted",
+                    "name": "OmittedFilesV2",
+                    "source_path": str(target_dir),
+                    "zip_rel_path": "Custom/Bomb__000001.zip",
+                },
+            ],
+        }
+        (cur_dir / "manifest.json").write_text(json.dumps(manifest_v2), encoding="utf-8")
+        snaps = list_available_snapshots(dest)
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0].version, 2)
+        for bad_item in snaps[0].entries:
+            res_b = restore_snapshot_entries(snaps[0], [bad_item], create_safety_backup=False)
+            self.assertFalse(res_b[0].success)
+            self.assertEqual((target_dir / "slot.sav").read_bytes(), b"LOCAL_SAFE")
+
 
 if __name__ == "__main__":
     unittest.main()

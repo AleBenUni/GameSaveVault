@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from .backup_engine import (
     CHUNK_SIZE,
     CURRENT_DIR_NAME,
+    MAX_UNVERIFIED_ENTRY_BYTES,
+    MAX_UNVERIFIED_MEMBER_BYTES,
     ZIP_READ_ERRORS,
     BackupEngine,
     make_zip_rel_path,
@@ -66,6 +69,7 @@ class SnapshotInfo:
     entries: List[dict]
     total_compressed_bytes: int
     total_uncompressed_bytes: int
+    version: int = 1
 
 
 @dataclass
@@ -502,6 +506,7 @@ def list_available_snapshots(destination_root: Path) -> List[SnapshotInfo]:
                 entries=clean_entries,
                 total_compressed_bytes=_safe_int(manifest.get("total_compressed_bytes"), 0, min_v=0),
                 total_uncompressed_bytes=_safe_int(manifest.get("total_uncompressed_bytes"), 0, min_v=0),
+                version=_safe_int(manifest.get("version"), 1, min_v=1),
             )
         )
     return snapshots
@@ -689,9 +694,14 @@ def restore_snapshot_entries(
         expected_records: List[VerifiedFileRecord] = []
         expected_map: Dict[str, VerifiedFileRecord] = {}
         expected_case_keys: Set[str] = set()
-        if raw_files is not None and not isinstance(raw_files, list):
+        if raw_files is None:
+            if _safe_int(getattr(snapshot, "version", 1), 1, min_v=1) >= 2:
+                manifest_errors.append(
+                    "Manifest v2 privo del campo 'files': ripristino bloccato per sicurezza."
+                )
+        elif not isinstance(raw_files, list):
             manifest_errors.append("Campo 'files' non valido nel manifest: ripristino bloccato.")
-        elif isinstance(raw_files, list):
+        else:
             for f in raw_files:
                 if not isinstance(f, dict):
                     manifest_errors.append("Record file non valido nel manifest.")
@@ -835,9 +845,10 @@ def restore_snapshot_entries(
                     errors.append("Nessun file trovato nell'archivio per questa voce.")
                 entry_total_uncomp = max(1, sum(max(1, i.file_size) for i, _ in file_pairs))
                 entry_done_uncomp = 0
+                entry_streamed_bytes = 0
                 total_files_in_entry = max(1, len(file_pairs))
 
-                # Phase 1: Stream all members into .__gsv_tmp__* (CRC-32 verified to EOF, size + SHA-256 checked)
+                # Phase 1: Stream all members into .__gsv_tmp__* (CRC-32 verified to EOF, byte-capped size + SHA-256 checked)
                 for f_idx, (info, pre_rel_norm) in enumerate(file_pairs, start=1):
                     if _wait_or_check_cancel(cancel_event, pause_event):
                         was_cancelled = True
@@ -872,19 +883,60 @@ def restore_snapshot_entries(
                         errors.append(f"File inatteso nell'archivio non dichiarato nel manifest: '{rel_norm}'")
                         break
 
+                    rec = expected_map.get(rel_norm)
+                    member_cap = max(0, int(rec.size)) if rec is not None else MAX_UNVERIFIED_MEMBER_BYTES
+                    if rec is not None and info.file_size > member_cap:
+                        errors.append(
+                            f"Verifica pre-commit fallita (dimensione) per '{rel_norm}'"
+                        )
+                        break
+                    if rec is None and (
+                        info.file_size > MAX_UNVERIFIED_MEMBER_BYTES
+                        or (entry_streamed_bytes + info.file_size) > MAX_UNVERIFIED_ENTRY_BYTES
+                    ):
+                        errors.append(
+                            f"Limite dimensione sicurezza superato durante il ripristino di '{rel_norm}'"
+                        )
+                        break
+
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     tmp_dest = dest_file.with_name(f".__gsv_tmp__{dest_file.name}")
                     current_tmp_dest = tmp_dest
                     aborted_mid_file = False
+                    oversize_aborted = False
+                    h = hashlib.sha256() if rec is not None else None
+                    actual_size = 0
                     with zf.open(info, "r") as src_s, open(tmp_dest, "wb") as dst_f:
                         while True:
                             if _wait_or_check_cancel(cancel_event, pause_event):
                                 aborted_mid_file = True
                                 break
-                            chunk = src_s.read(CHUNK_SIZE)
+                            read_n = min(CHUNK_SIZE, (member_cap - actual_size) + 1)
+                            chunk = src_s.read(read_n)
                             if not chunk:
                                 break
+                            if actual_size + len(chunk) > member_cap:
+                                if rec is not None:
+                                    errors.append(
+                                        f"Verifica pre-commit fallita (dimensione) per '{rel_norm}'"
+                                    )
+                                else:
+                                    errors.append(
+                                        f"Limite dimensione sicurezza superato durante il ripristino di '{rel_norm}'"
+                                    )
+                                oversize_aborted = True
+                                break
+                            if rec is None and (entry_streamed_bytes + len(chunk)) > MAX_UNVERIFIED_ENTRY_BYTES:
+                                errors.append(
+                                    f"Limite dimensione totale sicurezza superato durante il ripristino di '{name}'"
+                                )
+                                oversize_aborted = True
+                                break
                             dst_f.write(chunk)
+                            if h is not None:
+                                h.update(chunk)
+                            actual_size += len(chunk)
+                            entry_streamed_bytes += len(chunk)
                             entry_done_uncomp += len(chunk)
                             if on_progress:
                                 now_t = time.monotonic()
@@ -900,14 +952,14 @@ def restore_snapshot_entries(
                         was_cancelled = True
                         errors.append("Interrotto dall'utente")
                         break
+                    if oversize_aborted:
+                        break
 
                     if info.file_size == 0:
                         entry_done_uncomp += 1
 
-                    rec = expected_map.get(rel_norm)
                     if rec is not None:
-                        actual_size = tmp_dest.stat().st_size
-                        actual_hash = sha256_file(tmp_dest)
+                        actual_hash = h.hexdigest() if h is not None else sha256_file(tmp_dest)
                         if actual_size != rec.size:
                             errors.append(
                                 f"Verifica pre-commit fallita (dimensione) per '{rel_norm}'"
@@ -1032,6 +1084,7 @@ def sync_pull_entries_from_current(
         entries=clean_entries,
         total_compressed_bytes=_safe_int(manifest.get("total_compressed_bytes"), 0, min_v=0),
         total_uncompressed_bytes=_safe_int(manifest.get("total_uncompressed_bytes"), 0, min_v=0),
+        version=_safe_int(manifest.get("version"), 1, min_v=1),
     )
 
     by_id: Dict[str, dict] = {}
@@ -1224,12 +1277,15 @@ def import_legacy_zip_subfolder_to_current(
             if not matching:
                 return None
 
+            total_imported = 0
             with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, allowZip64=True) as dst_zf:
                 for info, rel_path in sorted(matching, key=lambda x: x[1]):
                     rel_case_k = normalize_manifest_rel_case_key(rel_path)
                     if rel_case_k in seen_case_keys:
                         return None
                     seen_case_keys.add(rel_case_k)
+                    if info.file_size > MAX_UNVERIFIED_MEMBER_BYTES or (total_imported + info.file_size) > MAX_UNVERIFIED_ENTRY_BYTES:
+                        return None
                     dt = info.date_time if (1980 <= info.date_time[0] <= 2107) else (1980, 1, 1, 0, 0, 0)
                     zinfo = zipfile.ZipInfo(filename=rel_path, date_time=dt)
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
@@ -1238,11 +1294,15 @@ def import_legacy_zip_subfolder_to_current(
                     size = 0
                     with src_zf.open(info, "r") as r_stream, dst_zf.open(zinfo, "w", force_zip64=True) as w_stream:
                         while True:
-                            chunk = r_stream.read(CHUNK_SIZE)
+                            read_n = min(CHUNK_SIZE, (MAX_UNVERIFIED_MEMBER_BYTES - size) + 1)
+                            chunk = r_stream.read(read_n)
                             if not chunk:
                                 break
+                            if (size + len(chunk)) > MAX_UNVERIFIED_MEMBER_BYTES or (total_imported + len(chunk)) > MAX_UNVERIFIED_ENTRY_BYTES:
+                                return None
                             h.update(chunk)
                             size += len(chunk)
+                            total_imported += len(chunk)
                             w_stream.write(chunk)
 
                     try:

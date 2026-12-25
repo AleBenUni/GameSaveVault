@@ -65,6 +65,8 @@ from .path_utils import (
 )
 
 CHUNK_SIZE = 1024 * 1024  # 1 MB streaming buffer
+MAX_UNVERIFIED_MEMBER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap for unverified/legacy ZIP members
+MAX_UNVERIFIED_ENTRY_BYTES = 8 * 1024 * 1024 * 1024   # 8 GiB total safety cap per unverified/legacy entry
 CURRENT_DIR_NAME = "Corrente"
 PREV_1_DIR_NAME = "Precedente_1"
 PREV_2_DIR_NAME = "Precedente_2"
@@ -741,11 +743,6 @@ def verify_zip_against_records(
 
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            bad_member = zf.testzip()
-            if bad_member is not None:
-                errors.append(f"CRC corrotto nell'archivio per il file: {bad_member}")
-                return False, 0, errors
-
             archive_files = [info for info in zf.infolist() if not info.is_dir()]
             archive_names: Set[str] = set()
             seen_case_keys: Set[str] = set()
@@ -775,25 +772,44 @@ def verify_zip_against_records(
                 sample = sorted(extra_in_zip)[:5]
                 errors.append(f"Trovati {len(extra_in_zip)} file inattesi nell'archivio (es. {', '.join(sample)})")
 
+            if errors:
+                return False, 0, errors
+
             verified_names: Set[str] = set()
             for info, norm_fn in info_norm_pairs:
                 rec = norm_expected_map.get(norm_fn)
                 if rec is None:
                     continue
+                max_sz = max(0, int(rec.size))
+                if info.file_size > max_sz:
+                    errors.append(
+                        f"Dimensione errata per '{info.filename}': attesi {max_sz} B, trovati {info.file_size} B"
+                    )
+                    continue
                 h = hashlib.sha256()
                 actual_size = 0
+                oversize = False
                 with zf.open(info, "r") as member_stream:
                     while True:
-                        chunk = member_stream.read(CHUNK_SIZE)
+                        read_n = min(CHUNK_SIZE, (max_sz - actual_size) + 1)
+                        chunk = member_stream.read(read_n)
                         if not chunk:
+                            break
+                        if actual_size + len(chunk) > max_sz:
+                            errors.append(
+                                f"Dimensione errata per '{info.filename}': attesi {max_sz} B, superato limite durante decompressione"
+                            )
+                            oversize = True
                             break
                         actual_size += len(chunk)
                         h.update(chunk)
 
+                if oversize:
+                    continue
                 actual_hash = h.hexdigest()
-                if actual_size != rec.size:
+                if actual_size != max_sz:
                     errors.append(
-                        f"Dimensione errata per '{info.filename}': attesi {rec.size} B, trovati {actual_size} B"
+                        f"Dimensione errata per '{info.filename}': attesi {max_sz} B, trovati {actual_size} B"
                     )
                 elif actual_hash != rec.sha256:
                     errors.append(f"SHA-256 non corrispondente per '{info.filename}'")
@@ -1853,6 +1869,8 @@ class BackupEngine:
                 comp_const = zipfile.ZIP_LZMA if self.compression_mode == "lzma" else zipfile.ZIP_DEFLATED
                 z_kwargs = {"compresslevel": 9} if comp_const == zipfile.ZIP_DEFLATED else {}
                 tmp_dst = dst_zip.with_suffix(".tmp.zip")
+                expected_size_map = {r.rel_path: max(0, int(r.size)) for r in expected_records if r.rel_path}
+                total_copied = 0
                 try:
                     with zipfile.ZipFile(src_zip, "r") as s_zf, zipfile.ZipFile(
                         tmp_dst, "w", compression=comp_const, allowZip64=True, **z_kwargs
@@ -1869,15 +1887,34 @@ class BackupEngine:
                             rel_out = norm_fn[len(sub_prefix) :]
                             if not rel_out:
                                 continue
+                            if expected_size_map and rel_out not in expected_size_map:
+                                raise zipfile.BadZipFile(f"File inatteso nell'archivio conservato: {rel_out}")
+                            member_cap = expected_size_map.get(rel_out, MAX_UNVERIFIED_MEMBER_BYTES)
+                            if info.file_size > member_cap:
+                                raise zipfile.BadZipFile(
+                                    f"Dimensione file '{rel_out}' oltre il limite atteso ({member_cap} B)"
+                                )
                             dt = info.date_time if (1980 <= info.date_time[0] <= 2107) else (1980, 1, 1, 0, 0, 0)
                             zinfo = zipfile.ZipInfo(filename=rel_out, date_time=dt)
                             zinfo.compress_type = comp_const
+                            copied = 0
                             with s_zf.open(info, "r") as r_st, d_zf.open(zinfo, "w", force_zip64=True) as w_st:
                                 while True:
-                                    chunk = r_st.read(CHUNK_SIZE)
+                                    read_n = min(CHUNK_SIZE, (member_cap - copied) + 1)
+                                    chunk = r_st.read(read_n)
                                     if not chunk:
                                         break
+                                    if copied + len(chunk) > member_cap:
+                                        raise zipfile.BadZipFile(
+                                            f"Dimensione file '{rel_out}' oltre il limite atteso ({member_cap} B)"
+                                        )
+                                    if not expected_size_map and (total_copied + len(chunk)) > MAX_UNVERIFIED_ENTRY_BYTES:
+                                        raise zipfile.BadZipFile(
+                                            f"Limite dimensione totale sicurezza superato per '{name}'"
+                                        )
                                     w_st.write(chunk)
+                                    copied += len(chunk)
+                                    total_copied += len(chunk)
                     os.replace(tmp_dst, dst_zip)
                 finally:
                     if _safe_exists(tmp_dst):
