@@ -6327,6 +6327,13 @@ class TestGameSaveBackup(unittest.TestCase):
             self.assertIn(normalize_path_key(expected), found_paths, f"Missing portable emulator save: {expected}")
         self.assertTrue(all(e.source_type == SourceType.EMULATOR for e in entries if normalize_path_key(e.source_path) in {normalize_path_key(p) for p in (sudachi_t, azahar_t, ryu_t, dol_gc, dol_wii, p2_mc, p2_ss)}))
 
+    def test_imp04_empty_run_backup_api_never_commits_empty_manifest(self) -> None:
+        dest = self.tmp / "Imp04_EmptyVault"
+        rep = BackupEngine(dest).run_backup([])
+        self.assertFalse(rep.rotated)
+        self.assertTrue(bool(rep.global_errors))
+        self.assertFalse((dest / CURRENT_DIR_NAME / "manifest.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
