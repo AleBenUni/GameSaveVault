@@ -855,6 +855,7 @@ class GameSaveBackupApp(ctk.CTk):
         self._active_modal_overlay: Optional[ctk.CTkToplevel] = None
         self._active_modal_cancel_cb: Optional[Callable[[], None]] = None
         self._active_modal_supersede_cb: Optional[Callable[[], None]] = None
+        self._cancel_modal_open: bool = False
         self._modal_auto_response: Optional[str] = None
         self._pending_push_override_ids: Set[str] = set()
         self._active_push_override_ids: Set[str] = set()
@@ -5104,6 +5105,15 @@ class GameSaveBackupApp(ctk.CTk):
     def _on_cancel_backup_click(self) -> None:
         if not self._is_busy or not (self._is_backup_running or self._is_sync_running):
             return
+        if bool(self.__dict__.get("_cancel_modal_open", False)):
+            overlay = self.__dict__.get("_active_modal_overlay")
+            if overlay is not None:
+                try:
+                    overlay.lift()
+                    overlay.focus_force()
+                except Exception:
+                    pass
+            return
         is_sync = self._is_sync_running
         was_paused = self._is_paused
         if not was_paused:
@@ -5133,14 +5143,18 @@ class GameSaveBackupApp(ctk.CTk):
                 ("cancel_now", tr("modal.cancel_backup_btn_stop"), "#DC2626", "#B91C1C"),
             ]
 
-        choice = self._show_in_app_modal(
-            title=modal_title,
-            message=modal_msg,
-            buttons=btn_specs,
-            accent_color="#EF4444",
-            icon_char="⏹",
-            default_close_key="keep_paused" if was_paused else "resume",
-        )
+        self._cancel_modal_open = True
+        try:
+            choice = self._show_in_app_modal(
+                title=modal_title,
+                message=modal_msg,
+                buttons=btn_specs,
+                accent_color="#EF4444",
+                icon_char="⏹",
+                default_close_key="keep_paused" if was_paused else "resume",
+            )
+        finally:
+            self._cancel_modal_open = False
         if choice == "_superseded" or not self._is_ui_alive() or self._cancel_event.is_set():
             return
         # Re-verify worker state: the background task may have completed or transitioned while the modal was open

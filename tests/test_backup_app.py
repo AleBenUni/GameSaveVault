@@ -5871,6 +5871,52 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(res.status, EntryStatus.PRESERVED, res.errors)
         self.assertEqual(res.verified_count, 1)
 
+    def test_bug11_cancel_backup_modal_blocks_reentrancy_from_on_close(self) -> None:
+        import threading
+        from game_save_backup.ui import GameSaveBackupApp
+
+        app = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        app._is_busy = True
+        app._is_backup_running = True
+        app._is_sync_running = False
+        app._is_paused = False
+        app._pause_started_ts = 0.0
+        app._paused_total_sec = 0.0
+        app._cancel_event = threading.Event()
+        app._pause_event = threading.Event()
+        app._modal_auto_response = None
+        app._cancel_modal_open = False
+        app._is_closing = False
+        app._is_ui_alive = lambda: True
+        app.pause_btn = mock.Mock()
+        app.cancel_btn = mock.Mock()
+        app.progress_label = mock.Mock()
+        app.eta_pill = mock.Mock()
+        app.destroy = mock.Mock()
+        overlay_mock = mock.Mock()
+        app._active_modal_overlay = overlay_mock
+
+        seen_default_close_keys: List[str] = []
+
+        def _fake_modal(**kwargs):
+            seen_default_close_keys.append(str(kwargs.get("default_close_key")))
+            # Simulate WM_DELETE_WINDOW (_on_close) firing while cancel modal #1 is still open
+            app._on_close()
+            # Simulate user pressing Esc -> returns modal #1's default_close_key
+            return str(kwargs.get("default_close_key"))
+
+        app._show_in_app_modal = _fake_modal
+        app._on_cancel_backup_click()
+
+        # Modal must only be created once, preserving default_close_key='resume', and backup must resume (not stuck paused)
+        self.assertEqual(seen_default_close_keys, ["resume"])
+        overlay_mock.lift.assert_called_once()
+        overlay_mock.focus_force.assert_called_once()
+        self.assertFalse(app._is_paused)
+        self.assertFalse(app._pause_event.is_set())
+        self.assertFalse(app._cancel_modal_open)
+        app.destroy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
