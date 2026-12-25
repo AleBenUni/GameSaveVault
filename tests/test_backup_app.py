@@ -6334,6 +6334,56 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertTrue(bool(rep.global_errors))
         self.assertFalse((dest / CURRENT_DIR_NAME / "manifest.json").exists())
 
+    def test_imp05_engine_status_details_localized_in_english_and_italian(self) -> None:
+        from game_save_backup import i18n
+        from game_save_backup.backup_engine import analyze_entries
+        from game_save_backup.config_store import merge_entries
+
+        prev_lang = i18n.get_language()
+        try:
+            dest = self.tmp / "Imp05_Vault"
+            save_dir = self.tmp / "Imp05_Game"
+            self._make_file(save_dir / "slot.sav", b"payload-1")
+            e = SaveEntry(
+                entry_id=make_entry_id(save_dir),
+                name="LocGame",
+                source_path=str(save_dir),
+                source_type=SourceType.CUSTOM,
+                root_label="Custom",
+                selected=True,
+            )
+            missing_e = SaveEntry(
+                entry_id="imp05_missing",
+                name="MissingGame",
+                source_path=str(self.tmp / "DoesNotExist_Imp05"),
+                source_type=SourceType.CUSTOM,
+                root_label="Custom",
+                selected=True,
+            )
+            BackupEngine(dest).run_backup([e])
+            man = load_manifest_if_exists(dest / CURRENT_DIR_NAME)
+
+            # Switch to English -> engine status_detail strings must be in English
+            i18n.set_language("en")
+            analyze_entries([e, missing_e], 500, current_manifest=man)
+            self.assertIn("Synced ✓", e.status_detail)
+            self.assertEqual(missing_e.status_detail, "Folder not found on this PC")
+
+            shutil.rmtree(save_dir)
+            merged_en = merge_entries([], BackupConfig(destination_dir=str(dest)), man)
+            self.assertEqual(len(merged_en), 1)
+            self.assertIn("Backup only", merged_en[0].status_detail)
+            self.assertIn("auto-preserved", merged_en[0].status_detail)
+
+            # Switch back to Italian -> exact Italian strings preserved
+            i18n.set_language("it")
+            analyze_entries([missing_e], 500, current_manifest=man)
+            self.assertEqual(missing_e.status_detail, "Cartella non trovata su questo PC")
+            merged_it = merge_entries([], BackupConfig(destination_dir=str(dest)), man)
+            self.assertIn("Solo in backup", merged_it[0].status_detail)
+        finally:
+            i18n.set_language(prev_lang or "it")
+
 
 if __name__ == "__main__":
     unittest.main()

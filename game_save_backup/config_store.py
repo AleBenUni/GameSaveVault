@@ -81,6 +81,7 @@ def _atomic_write_text(target: Path, content: str, retries: int = 4) -> None:
             pass
 
 from .discovery import normalize_path_key, suggest_default_game_roots
+from .i18n import tr
 from .minecraft_utils import (
     expand_legacy_minecraft_manifest,
     is_legacy_monolithic_minecraft_path,
@@ -1574,10 +1575,17 @@ def merge_entries(
         _attach_manifest_metadata(entry, mitem, manifest_ts, manifest_machine)
         if not exists_now:
             entry.sync_state = SyncState.BACKUP_ONLY
-            src_pc = f" da {entry.backup_machine_id}" if entry.backup_machine_id else ""
-            entry.status_detail = (
-                f"Solo in backup{src_pc} • conservato automaticamente ({entry.backup_file_count or 0} file)"
-            )
+            if entry.backup_machine_id:
+                entry.status_detail = tr(
+                    "engine.archived_auto_from",
+                    pc=entry.backup_machine_id,
+                    count=entry.backup_file_count or 0,
+                )
+            else:
+                entry.status_detail = tr(
+                    "engine.archived_auto",
+                    count=entry.backup_file_count or 0,
+                )
         merged_by_id[eid] = entry
         for exk in m_exact_keys:
             exact_seen_keys.setdefault(exk, [])

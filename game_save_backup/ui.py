@@ -5662,7 +5662,7 @@ class GameSaveBackupApp(ctk.CTk):
             entry.status_detail = ""
         elif entry.warnings:
             entry.status = EntryStatus.WARNING
-            entry.status_detail = f"{len(entry.warnings)} percorsi non leggibili durante l'analisi"
+            entry.status_detail = tr("engine.unreadable_paths", count=len(entry.warnings))
         else:
             entry.status = EntryStatus.READY
             if entry.sync_state == SyncState.CONFLICT:

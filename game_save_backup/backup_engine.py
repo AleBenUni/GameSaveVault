@@ -36,6 +36,7 @@ from .config_store import (
     unmark_rotation_active,
 )
 from .discovery import normalize_path_key
+from .i18n import tr
 from .minecraft_utils import (
     _bucket_legacy_member,
     classify_legacy_minecraft_container,
@@ -568,15 +569,23 @@ def analyze_entries(
                 entry.in_current_backup = True
                 entry.status = EntryStatus.ARCHIVED_ONLY
                 entry.sync_state = SyncState.BACKUP_ONLY
-                src_pc = f" da {entry.backup_machine_id}" if entry.backup_machine_id else ""
-                entry.status_detail = (
-                    f"Solo in backup{src_pc} • {entry.backup_file_count or 0} file "
-                    f"({format_bytes(entry.backup_compressed_bytes)})"
-                )
+                if entry.backup_machine_id:
+                    entry.status_detail = tr(
+                        "engine.archived_only_from",
+                        pc=entry.backup_machine_id,
+                        count=entry.backup_file_count or 0,
+                        size=format_bytes(entry.backup_compressed_bytes),
+                    )
+                else:
+                    entry.status_detail = tr(
+                        "engine.archived_only",
+                        count=entry.backup_file_count or 0,
+                        size=format_bytes(entry.backup_compressed_bytes),
+                    )
             else:
                 entry.status = EntryStatus.MISSING
                 entry.sync_state = SyncState.UNKNOWN
-                entry.status_detail = "Cartella non trovata su questo PC"
+                entry.status_detail = tr("engine.missing_dir")
         else:
             entry.exists = True
             total_b, fcount, latest_mt, file_tuples, errs = _inspect_local_dir(p, cancel_event=cancel_event)
@@ -700,32 +709,56 @@ def analyze_entries(
 
             if errs and fcount == 0:
                 entry.status = EntryStatus.INACCESSIBLE
-                entry.status_detail = f"Accesso negato o errore lettura: {errs[0]}"
+                entry.status_detail = tr("engine.inaccessible", err=errs[0])
             elif total_b > threshold_bytes:
                 entry.status = EntryStatus.HEAVY
-                entry.status_detail = (
-                    f"Cartella pesante ({format_bytes(total_b)} > {heavy_warning_mb} MB) - controlla se contiene mod/replay"
+                entry.status_detail = tr(
+                    "engine.heavy_dir",
+                    size=format_bytes(total_b),
+                    limit=heavy_warning_mb,
                 )
             elif entry.is_candidate and not entry.selected:
                 entry.status = EntryStatus.CANDIDATE
-                entry.status_detail = entry.notes or "Trovato con scansione euristica"
+                entry.status_detail = entry.notes or tr("engine.heuristic_found")
             elif errs:
                 entry.status = EntryStatus.WARNING
-                entry.status_detail = f"{len(errs)} percorsi non leggibili durante l'analisi"
+                entry.status_detail = tr("engine.unreadable_paths", count=len(errs))
             else:
                 entry.status = EntryStatus.READY
                 if entry.sync_state == SyncState.CONFLICT:
-                    src_pc = f" vs {entry.backup_machine_id}" if entry.backup_machine_id else " vs altro PC"
-                    entry.status_detail = f"⚠ Conflitto Multi-PC (locale{src_pc}) • {fcount} file ({format_bytes(total_b)})"
+                    if entry.backup_machine_id:
+                        entry.status_detail = tr(
+                            "engine.conflict_detail_pc",
+                            pc=entry.backup_machine_id,
+                            count=fcount,
+                            size=format_bytes(total_b),
+                        )
+                    else:
+                        entry.status_detail = tr(
+                            "engine.conflict_detail_other",
+                            count=fcount,
+                            size=format_bytes(total_b),
+                        )
                 elif entry.sync_state == SyncState.BACKUP_NEWER:
-                    src_pc = f" da {entry.backup_machine_id}" if entry.backup_machine_id else ""
-                    entry.status_detail = f"⬇ Backup più recente{src_pc} • {fcount} file ({format_bytes(total_b)})"
+                    if entry.backup_machine_id:
+                        entry.status_detail = tr(
+                            "engine.backup_newer_pc",
+                            pc=entry.backup_machine_id,
+                            count=fcount,
+                            size=format_bytes(total_b),
+                        )
+                    else:
+                        entry.status_detail = tr(
+                            "engine.backup_newer",
+                            count=fcount,
+                            size=format_bytes(total_b),
+                        )
                 elif entry.sync_state == SyncState.IN_SYNC:
-                    entry.status_detail = f"Sincronizzato ✓ • {fcount} file ({format_bytes(total_b)})"
+                    entry.status_detail = tr("engine.in_sync", count=fcount, size=format_bytes(total_b))
                 elif entry.sync_state == SyncState.LOCAL_NEWER:
-                    entry.status_detail = f"⬆ Locale più recente • {fcount} file ({format_bytes(total_b)})"
+                    entry.status_detail = tr("engine.local_newer", count=fcount, size=format_bytes(total_b))
                 else:
-                    entry.status_detail = f"{fcount} file ({format_bytes(total_b)})"
+                    entry.status_detail = tr("engine.file_summary", count=fcount, size=format_bytes(total_b))
 
         if progress_cb is not None:
             progress_cb(idx, total, entry)
@@ -1187,9 +1220,12 @@ class BackupEngine:
             w_entry = local_weights[idx_local]
             base_frac = completed_weight / total_weight
             span_frac = w_entry / total_weight
-            set_progress(base_frac, f"Analisi e hashing ({idx_local + 1}/{len(selected_local)}): {entry.name}...")
+            set_progress(
+                base_frac,
+                tr("engine.backup_hashing_prog", idx=idx_local + 1, total=len(selected_local), name=entry.name),
+            )
             if on_entry_status:
-                on_entry_status(entry, EntryStatus.RUNNING, "Lettura e hashing SHA-256...")
+                on_entry_status(entry, EntryStatus.RUNNING, tr("engine.backup_hashing_status"))
 
             result = self._backup_and_verify_single(
                 entry=entry,
@@ -1210,7 +1246,7 @@ class BackupEngine:
             report.results.append(result)
             self._tally_result(report, result)
             completed_weight += w_entry
-            set_progress(completed_weight / total_weight, f"Completato: {entry.name}")
+            set_progress(completed_weight / total_weight, tr("engine.backup_done_item", name=entry.name))
 
         # 2. Preserve & verify previously backed-up games (e.g. uninstalled or unchecked)
         if not report.cancelled:
@@ -1224,9 +1260,9 @@ class BackupEngine:
                 entry_obj = entry_by_id.get(eid)
                 name = entry_obj.name if entry_obj else str(prev_item.get("name", eid))
                 base_frac = completed_weight / total_weight
-                set_progress(base_frac, f"Conservazione e verifica: {name}...")
+                set_progress(base_frac, tr("engine.preserve_prog", name=name))
                 if entry_obj and on_entry_status:
-                    on_entry_status(entry_obj, EntryStatus.VERIFYING, "Verifica archivio conservato...")
+                    on_entry_status(entry_obj, EntryStatus.VERIFYING, tr("engine.preserve_status"))
 
                 result = self._preserve_and_verify_previous(prev_item, log=log)
                 if entry_obj and on_entry_status:
@@ -1236,24 +1272,24 @@ class BackupEngine:
                         on_entry_status(
                             entry_obj,
                             EntryStatus.ARCHIVED_ONLY,
-                            f"Conservato & Verificato ({result.verified_count}/{result.file_count} file)",
+                            tr("engine.preserved_verified", verified=result.verified_count, total=result.file_count),
                         )
                     else:
                         on_entry_status(
                             entry_obj,
                             EntryStatus.PRESERVED,
-                            f"Conservato & Verificato ({result.verified_count}/{result.file_count} file)",
+                            tr("engine.preserved_verified", verified=result.verified_count, total=result.file_count),
                         )
 
                 report.results.append(result)
                 self._tally_result(report, result)
                 completed_weight += w_pres
-                set_progress(completed_weight / total_weight, f"Verificato: {name}")
+                set_progress(completed_weight / total_weight, tr("engine.verified_item", name=name))
 
         report.total_entries = len(report.results)
 
         if report.cancelled:
-            log("INFO", "Backup interrotto dall'utente: file temporanei rimossi, i backup già salvati sono rimasti intatti.")
+            log("INFO", tr("engine.cancelled_log"))
             try:
                 self._rmtree_resilient(self.staging_dir)
             except OSError:
@@ -1273,7 +1309,7 @@ class BackupEngine:
                     md["status"] = EntryStatus.PRESERVED.value
                 manifest_entries.append(md)
         if not manifest_entries:
-            msg = "Nessun backup valido prodotto in questa sessione: rotazione annullata per proteggere Corrente."
+            msg = tr("engine.no_valid_backup")
             log("WARNING" if (report.error_count == 0 and report.warning_count == 0) else "ERROR", msg)
             report.global_errors.append(msg)
             try:
@@ -1297,7 +1333,7 @@ class BackupEngine:
         manifest_path.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Rotate: Precedente_N <- ... <- Precedente_1 <- Corrente <- _InCorso
-        set_progress(0.98, "Rotazione sicura delle cartelle (Corrente -> Precedente_1 -> Precedente_2)...")
+        set_progress(0.98, tr("engine.rotating_prog"))
         ok_rot, rot_err = self._rotate_snapshots()
         if ok_rot:
             report.rotated = True
@@ -1305,8 +1341,8 @@ class BackupEngine:
             if self._last_rotation_warning:
                 log("WARNING", self._last_rotation_warning)
             else:
-                log("INFO", "Rotazione completata: Corrente aggiornato, mantenuti i backup precedenti.")
-            set_progress(1.0, "Operazione completata!")
+                log("INFO", tr("engine.rotation_done_log"))
+            set_progress(1.0, tr("engine.completed_prog"))
         else:
             report.global_errors.append(rot_err)
             log("ERROR", rot_err)
@@ -1466,13 +1502,13 @@ class BackupEngine:
             if prev_zip_path is not None and _safe_is_file(prev_zip_path):
                 try:
                     if on_entry_status:
-                        on_entry_status(entry, EntryStatus.VERIFYING, "File invariati, verifica copia...")
-                    progress_cb(0.6, f"{entry.name}: copia archivio invariato...")
+                        on_entry_status(entry, EntryStatus.VERIFYING, tr("engine.unchanged_verifying"))
+                    progress_cb(0.6, tr("engine.unchanged_copying", name=entry.name))
                     shutil.copy2(prev_zip_path, dest_zip)
                     ok, vcount, verrs = verify_zip_against_records(dest_zip, records)
                     if ok:
                         comp_size = dest_zip.stat().st_size
-                        detail = f"Invariato • Verificato ({vcount}/{len(records)} file)"
+                        detail = tr("engine.unchanged_verified", verified=vcount, total=len(records))
                         if on_entry_status:
                             on_entry_status(entry, EntryStatus.UNCHANGED, detail)
                         log("INFO", f"[{entry.name}] {detail}")
@@ -1527,7 +1563,7 @@ class BackupEngine:
         was_cancelled_in_zip = False
         has_orphan_member = False
         if on_entry_status:
-            on_entry_status(entry, EntryStatus.RUNNING, f"Compressione archivio ({len(records)} file)...")
+            on_entry_status(entry, EntryStatus.RUNNING, tr("engine.compressing_status", count=len(records)))
         try:
             with zipfile.ZipFile(tmp_zip, "w", allowZip64=True, **zip_kwargs) as zf:
                 for idx, rec in enumerate(records, start=1):
@@ -1568,7 +1604,14 @@ class BackupEngine:
                                         f_frac = (idx - 0.5) / max(1, len(records))
                                         progress_cb(
                                             0.14 + 0.71 * (0.8 * b_frac + 0.2 * f_frac),
-                                            f"{entry.name}: compressione {idx}/{len(records)} ({format_bytes(compressed_so_far_bytes)}/{format_bytes(total_rec_bytes)})",
+                                            tr(
+                                                "engine.compressing_prog_bytes",
+                                                name=entry.name,
+                                                idx=idx,
+                                                total=len(records),
+                                                done=format_bytes(compressed_so_far_bytes),
+                                                total_bytes=format_bytes(total_rec_bytes),
+                                            ),
                                         )
                                     chunk = src_f.read(CHUNK_SIZE)
                         if was_cancelled_in_zip or (cancel_event is not None and cancel_event.is_set()):
@@ -1593,7 +1636,7 @@ class BackupEngine:
                         f_frac = idx / max(1, len(records))
                         progress_cb(
                             0.14 + 0.71 * (0.8 * b_frac + 0.2 * f_frac),
-                            f"{entry.name}: compressione {idx}/{len(records)}",
+                            tr("engine.compressing_prog", name=entry.name, idx=idx, total=len(records)),
                         )
 
             if was_cancelled_in_zip or (cancel_event is not None and cancel_event.is_set()):
@@ -1698,8 +1741,8 @@ class BackupEngine:
 
         # Step 4: Full ZIP + SHA-256 verification
         if on_entry_status:
-            on_entry_status(entry, EntryStatus.VERIFYING, f"Verifica SHA-256 ({len(written_records)} file)...")
-        progress_cb(0.85, f"{entry.name}: verifica integrità SHA-256...")
+            on_entry_status(entry, EntryStatus.VERIFYING, tr("engine.verifying_sha_status", count=len(written_records)))
+        progress_cb(0.85, tr("engine.verifying_sha_prog", name=entry.name))
 
         ok_ver, verified_count, ver_errors = verify_zip_against_records(dest_zip, written_records)
         if not ok_ver:
@@ -1781,7 +1824,7 @@ class BackupEngine:
                         on_entry_status(
                             entry,
                             EntryStatus.WARNING,
-                            f"{len(read_warnings)} file bloccati — conservato backup precedente completo",
+                            tr("engine.locked_kept_prev", count=len(read_warnings)),
                         )
                     return pres_res
                 # Previous archive was missing or corrupted: restore our newly verified partial ZIP onto dest_zip
@@ -1806,10 +1849,20 @@ class BackupEngine:
                             warnings=read_warnings,
                             errors=[err_msg],
                         )
-            detail = f"Verificato {verified_count}/{len(written_records)} file ({len(read_warnings)} saltati)"
+            detail = tr(
+                "engine.verified_partial",
+                verified=verified_count,
+                total=len(written_records),
+                skipped=len(read_warnings),
+            )
             status = EntryStatus.WARNING
         else:
-            detail = f"Verificato OK ({verified_count}/{len(written_records)} file • {format_bytes(comp_size)})"
+            detail = tr(
+                "engine.verified_ok",
+                verified=verified_count,
+                total=len(written_records),
+                size=format_bytes(comp_size),
+            )
             status = EntryStatus.OK
             log("INFO", f"[{entry.name}] {detail}")
 

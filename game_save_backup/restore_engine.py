@@ -37,6 +37,7 @@ from .config_store import (
     load_manifest_status,
 )
 from .discovery import make_entry_id, normalize_path_key
+from .i18n import tr
 from .minecraft_utils import (
     expand_legacy_minecraft_manifest,
     is_ignored_temp_or_safety_dir,
@@ -503,7 +504,7 @@ def list_available_snapshots(destination_root: Path) -> List[SnapshotInfo]:
             SnapshotInfo(
                 slot_name=slot,
                 slot_dir=slot_dir,
-                timestamp=str(manifest.get("timestamp") or "Data sconosciuta"),
+                timestamp=str(manifest.get("timestamp") or tr("engine.restore_unknown_date")),
                 compression_mode=str(manifest.get("compression_mode") or "deflate_max"),
                 entries=clean_entries,
                 total_compressed_bytes=_safe_int(manifest.get("total_compressed_bytes"), 0, min_v=0),
@@ -603,7 +604,7 @@ def restore_snapshot_entries(
                     name=name_c,
                     target_path="",
                     success=False,
-                    errors=["Interrotto dall'utente"],
+                    errors=[tr("engine.restore_cancelled")],
                     cancelled=True,
                 )
             )
@@ -674,7 +675,7 @@ def restore_snapshot_entries(
         if on_progress:
             on_progress(
                 done_work_bytes / total_work_bytes,
-                f"[{idx}/{total}] Preparazione e verifica {name}...",
+                tr("engine.restore_prep_prog", idx=idx, total=total, name=name),
             )
 
         zip_path = safe_snapshot_zip_path(snapshot.slot_dir, zip_rel)
@@ -854,7 +855,7 @@ def restore_snapshot_entries(
                 for f_idx, (info, pre_rel_norm) in enumerate(file_pairs, start=1):
                     if _wait_or_check_cancel(cancel_event, pause_event):
                         was_cancelled = True
-                        errors.append("Interrotto dall'utente")
+                        errors.append(tr("engine.restore_cancelled"))
                         break
                     if pre_rel_norm is not None:
                         rel_norm = pre_rel_norm
@@ -948,11 +949,18 @@ def restore_snapshot_entries(
                                     overall_frac = (done_work_bytes + item_weight * sub_frac) / total_work_bytes
                                     on_progress(
                                         overall_frac,
-                                        f"[{idx}/{total}] Estrazione {name} ({f_idx}/{total_files_in_entry})...",
+                                        tr(
+                                            "engine.restore_extract_prog",
+                                            idx=idx,
+                                            total=total,
+                                            name=name,
+                                            f_idx=f_idx,
+                                            f_total=total_files_in_entry,
+                                        ),
                                     )
                     if aborted_mid_file:
                         was_cancelled = True
-                        errors.append("Interrotto dall'utente")
+                        errors.append(tr("engine.restore_cancelled"))
                         break
                     if oversize_aborted:
                         break
