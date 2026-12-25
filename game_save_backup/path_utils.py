@@ -436,9 +436,9 @@ def canonical_portable_path(raw_path: str) -> str:
         return f"%STEAM_USERDATA%\\{acc_id}\\{appid}"
 
     # Normalize Ubisoft Connect savegames paths across drives/installs while preserving profile UUID:
-    # ...\Ubisoft Game Launcher\savegames\<user_uuid>\<game_id>(\...)? -> %UBISOFT_SAVEGAMES%\<user_uuid>\<game_id>(\...)?
+    # ...\Ubisoft Game Launcher\savegames\<user_uuid>\<game_id>(\...)? (or Ubisoft Connect\savegames) -> %UBISOFT_SAVEGAMES%\<user_uuid>\<game_id>(\...)?
     m_ubi = re.search(
-        r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+        r"(?:^|\\)(?:ubisoft game launcher|ubisoft connect)\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
         norm_enc,
         flags=re.IGNORECASE,
     )
@@ -464,7 +464,7 @@ def extract_ubisoft_account_agnostic_key(raw_path: str) -> Optional[str]:
         rest = m_tok.group(3)
         return f"ubisoft_savegames::{game_id}::{rest}" if rest else f"ubisoft_savegames::{game_id}"
     m_raw = re.search(
-        r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+        r"(?:^|\\)(?:ubisoft game launcher|ubisoft connect)\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
         norm,
         flags=re.IGNORECASE,
     )
@@ -958,13 +958,20 @@ def _find_local_ubisoft_savegames_dirs(use_registry: bool = True) -> List[Path]:
         [
             roots["PROGRAMFILES_X86"] / "Ubisoft" / "Ubisoft Game Launcher" / "savegames",
             roots["PROGRAMFILES"] / "Ubisoft" / "Ubisoft Game Launcher" / "savegames",
+            roots["PROGRAMFILES_X86"] / "Ubisoft" / "Ubisoft Connect" / "savegames",
+            roots["PROGRAMFILES"] / "Ubisoft" / "Ubisoft Connect" / "savegames",
+            roots["PROGRAMFILES_X86"] / "Ubisoft Connect" / "savegames",
+            roots["PROGRAMFILES"] / "Ubisoft Connect" / "savegames",
         ]
     )
     for drv in get_local_drives():
         try:
             candidates.append(drv / "Ubisoft" / "Ubisoft Game Launcher" / "savegames")
             candidates.append(drv / "Ubisoft Game Launcher" / "savegames")
+            candidates.append(drv / "Ubisoft" / "Ubisoft Connect" / "savegames")
+            candidates.append(drv / "Ubisoft Connect" / "savegames")
             candidates.append(drv / "Program Files (x86)" / "Ubisoft" / "Ubisoft Game Launcher" / "savegames")
+            candidates.append(drv / "Program Files (x86)" / "Ubisoft" / "Ubisoft Connect" / "savegames")
         except OSError:
             continue
 
@@ -1052,7 +1059,7 @@ def remap_ubisoft_savegames_path(
         rest = m_tok.group(3) or ""
     else:
         m_raw = re.search(
-            r"(?:^|\\)ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
+            r"(?:^|\\)(?:ubisoft game launcher|ubisoft connect)\\savegames\\([^\\]+)\\([^\\]+)(?:\\(.*))?$",
             s,
             flags=re.IGNORECASE,
         )

@@ -6423,6 +6423,74 @@ class TestGameSaveBackup(unittest.TestCase):
         self.assertEqual(len(man["entries"]), 1)
         self.assertEqual(man["entries"][0]["entry_id"], e1.entry_id)
 
+    def test_inc05_cross_pc_restore_remaps_non_token_ubisoft_and_connect_folder(self) -> None:
+        from game_save_backup import path_utils as pu
+        from game_save_backup.config_store import _extract_account_scope
+        from game_save_backup.restore_engine import (
+            _is_valid_original_restore_target,
+            list_available_snapshots,
+            restore_snapshot_entries,
+        )
+
+        # 1) Ubisoft Connect custom folder name is canonicalized, scoped, and allowed in Program Files
+        conn_path = r"D:\Ubisoft Connect\savegames\aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\635"
+        self.assertEqual(
+            pu.canonical_portable_path(conn_path),
+            r"%UBISOFT_SAVEGAMES%\aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\635",
+        )
+        self.assertEqual(pu.extract_ubisoft_account_agnostic_key(conn_path), "ubisoft_savegames::635")
+        self.assertEqual(_extract_account_scope(conn_path), ("ubisoft", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+
+        pf_pc2 = self.tmp / "Inc05_PF86"
+        pf_conn = pf_pc2 / "Ubisoft" / "Ubisoft Connect" / "savegames" / "uuid-pc2" / "635"
+        with mock.patch.dict(
+            os.environ,
+            {"ProgramFiles(x86)": str(pf_pc2), "ProgramFiles": str(self.tmp / "Inc05_PF"), "ProgramW6432": str(self.tmp / "Inc05_PF")},
+        ):
+            pu._WIN_ROOTS_CACHE = None
+            ok_pf, err_pf = _is_valid_original_restore_target(str(pf_conn))
+            self.assertTrue(ok_pf, err_pf)
+
+        # 2) Non-% secondary-drive Ubisoft manifest path remaps to PC-2's active Ubisoft profile during original-path restore
+        dest = self.tmp / "Inc05_Vault"
+        src_pc1 = self.tmp / "Inc05_Src" / "Ubisoft" / "Ubisoft Game Launcher" / "savegames" / "uuid-pc1" / "635"
+        self._make_file(src_pc1 / "1.save", b"ubisoft-pc1-data")
+        e1 = SaveEntry(
+            entry_id=make_entry_id(src_pc1),
+            name="Watch Dogs (Ubisoft Connect)",
+            source_path=str(src_pc1),
+            source_type=SourceType.OFFICIAL,
+            root_label="Ubisoft Connect",
+            selected=True,
+        )
+        self.assertTrue(BackupEngine(dest).run_backup([e1]).rotated)
+        man_path = dest / CURRENT_DIR_NAME / "manifest.json"
+        man_data = json.loads(man_path.read_text(encoding="utf-8"))
+        man_data["entries"][0]["source_path"] = r"Z:\Ubisoft\Ubisoft Connect\savegames\uuid-pc1\635"
+        man_path.write_text(json.dumps(man_data, indent=2), encoding="utf-8")
+
+        ubi_sg_pc2 = pf_pc2 / "Ubisoft" / "Ubisoft Connect" / "savegames"
+        (ubi_sg_pc2 / "uuid-pc2").mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(
+            os.environ,
+            {"ProgramFiles(x86)": str(pf_pc2), "ProgramFiles": str(self.tmp / "Inc05_PF"), "ProgramW6432": str(self.tmp / "Inc05_PF")},
+        ):
+            pu._WIN_ROOTS_CACHE = None
+            pu._UBISOFT_SAVEGAMES_CACHE = None
+            pu._UBISOFT_ACC_MAP_CACHE = None
+            with mock.patch.object(pu, "_find_local_ubisoft_savegames_dirs", return_value=[ubi_sg_pc2]):
+                snaps = list_available_snapshots(dest)
+                res = restore_snapshot_entries(
+                    snaps[0],
+                    snaps[0].entries,
+                    custom_target_root=None,
+                    create_safety_backup=False,
+                )
+        self.assertEqual(len(res), 1)
+        self.assertTrue(res[0].success, res[0].errors)
+        self.assertEqual(os.path.normcase(res[0].target_path), os.path.normcase(str(pf_conn)))
+        self.assertEqual((pf_conn / "1.save").read_bytes(), b"ubisoft-pc1-data")
+
 
 if __name__ == "__main__":
     unittest.main()

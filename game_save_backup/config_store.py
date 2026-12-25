@@ -32,11 +32,11 @@ _BEDROCK_MANIFEST_XUID_RE = re.compile(
     re.IGNORECASE,
 )
 _UBISOFT_LOCAL_ACC_RE = re.compile(
-    r"^(.*\\ubisoft game launcher\\savegames\\)([^\\]+)(?:\\.+)?$",
+    r"^(.*\\(?:ubisoft game launcher|ubisoft connect)\\savegames\\)([^\\]+)(?:\\.+)?$",
     re.IGNORECASE,
 )
 _UBISOFT_MANIFEST_ACC_RE = re.compile(
-    r"(?:^%UBISOFT_SAVEGAMES%\\([^\\]+)\\([^\\]+)(?:\\.*)?$|\\ubisoft game launcher\\savegames\\([^\\]+)\\([^\\]+)(?:\\.*)?$)",
+    r"(?:^%UBISOFT_SAVEGAMES%\\([^\\]+)\\([^\\]+)(?:\\.*)?$|\\(?:ubisoft game launcher|ubisoft connect)\\savegames\\([^\\]+)\\([^\\]+)(?:\\.*)?$)",
     re.IGNORECASE,
 )
 

@@ -128,7 +128,7 @@ def _cleanup_temp_restore_files(root_dir: Path) -> None:
 _PF_ALLOWED_SAVE_RE = re.compile(
     r"^\\(?:"
     r"steam\\(?:userdata\\\d+\\\d+(?:\\|$)|steamapps\\common\\[^\\]+\\.+)"
-    r"|ubisoft\\ubisoft game launcher\\savegames\\[^\\]+\\[^\\]+(?:\\|$)"
+    r"|(?:ubisoft\\)?(?:ubisoft game launcher|ubisoft connect)\\savegames\\[^\\]+\\[^\\]+(?:\\|$)"
     r"|epic games\\[^\\]+\\.+"
     r"|gog galaxy\\games\\[^\\]+\\.+"
     r"|gog games\\[^\\]+\\.+"
@@ -564,18 +564,14 @@ def restore_snapshot_entries(
         s_raw = str(s_it.get("source_path") or "").strip()
         if not s_raw:
             continue
-        s_dec = (
-            decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
-            if s_raw.startswith("%")
-            else s_raw
-        )
+        s_dec = decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
         s_norm = normalize_path_key(s_dec)
         if s_norm:
             snapshot_targets.setdefault(s_norm, set()).add(s_eid)
 
     def _decode_target_with_collision_guard(raw_p: str, eid_cur: str, force_preserve: bool) -> str:
         s_raw = (raw_p or "").strip()
-        if not s_raw.startswith("%"):
+        if not s_raw:
             return raw_p
         if force_preserve:
             return decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
@@ -1131,11 +1127,7 @@ def sync_pull_entries_from_current(
         s_eid = str(item.get("entry_id") or "")
         s_raw = str(item.get("source_path") or "").strip()
         if s_raw:
-            s_dec = (
-                decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
-                if s_raw.startswith("%")
-                else s_raw
-            )
+            s_dec = decode_portable_path(s_raw, game_library_roots=game_library_roots, preserve_explicit_account=True)
             s_norm = normalize_path_key(s_dec)
             if s_norm:
                 snapshot_targets.setdefault(s_norm, set()).add(s_eid)
