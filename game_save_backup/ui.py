@@ -543,6 +543,8 @@ class _ThemedSelect(ctk.CTkFrame):
         if not self._values:
             return
         root = self._root_window
+        if getattr(root, "_active_modal_overlay", None) is not None:
+            return
         root._close_floating_popups(except_select=self)
         self._is_open = True
         self._arrow_badge.configure(text="▴")
@@ -4492,6 +4494,8 @@ class GameSaveBackupApp(ctk.CTk):
         if self._filter_popup_open and self._filter_popup is not None:
             self._close_filter_menu()
             return
+        if self.__dict__.get("_active_modal_overlay") is not None:
+            return
 
         self._close_floating_popups(keep_filter=True)
         self._filter_popup_open = True
@@ -7353,8 +7357,16 @@ class GameSaveBackupApp(ctk.CTk):
         self._on_toggle_group(group, new_sel)
 
     def _fit_status_text(self, raw_text: str) -> str:
-        """Fit status text to Column 5 using bold _hdr_font so it never overlaps Column 6 action buttons."""
+        """Fit status text to actual Column 5 width using bold _hdr_font without overlapping Column 6 actions."""
         st_max_px = max(40, self._col_status_w - 20)
+        try:
+            target_w = self._compute_target_table_width()
+            bounds = self._compute_column_bounds(target_w)
+            c5_x0, c5_x1 = bounds[5]
+            act_x0_limit = (target_w - 14 - self._pill_group_w) - 10
+            st_max_px = max(40, min(c5_x1 - 8, act_x0_limit) - (c5_x0 + 8))
+        except Exception:
+            pass
         fitted, _ = self._fit_text_to_px(raw_text, self._hdr_font, st_max_px)
         return fitted
 

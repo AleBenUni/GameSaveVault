@@ -4360,6 +4360,37 @@ class TestE2ETier4RealWorldScenarios(_E2EBaseTestCase):
         finally:
             cleanup()
 
+    def test_E2E_IMP03_floating_popups_blocked_under_modal_and_dynamic_status_width(self) -> None:
+        dest = self.tmp / "Vault_IMP03"
+        app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_IMP03", dest_dir=dest)
+        try:
+            self._drain_initial_scan(app)
+            # 1) Programmatic _toggle_filter_menu and _ThemedSelect.open must be no-op while a modal is active
+            app._active_modal_overlay = object()  # type: ignore[assignment]
+            app._toggle_filter_menu()
+            self.assertFalse(app._filter_popup_open)
+            self.assertIsNone(app._filter_popup)
+
+            app.show_page("settings")
+            app.update()
+            app._set_theme_select.open()
+            self.assertFalse(app._set_theme_select._is_open)
+            self.assertIsNone(app._set_theme_select._popup)
+            app._active_modal_overlay = None
+
+            # 2) Narrowing _col_path_w on a 1200px table viewport expands bounds[5] and lets _fit_status_text fit a wider string
+            app.show_page("backup")
+            app.update()
+            long_status = "●  Sincronizzato con successo • 128 file verificati su PC-Principale"
+            with mock.patch.object(app._table_canvas, "winfo_width", return_value=1200):
+                app._col_path_w = None
+                fitted_default = app._fit_status_text(long_status)
+                app._col_path_w = 160
+                fitted_wide = app._fit_status_text(long_status)
+            self.assertGreater(len(fitted_wide), len(fitted_default))
+        finally:
+            cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()
