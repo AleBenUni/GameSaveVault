@@ -132,6 +132,10 @@ _PF_ALLOWED_SAVE_RE = re.compile(
     r"|epic games\\[^\\]+\\.+"
     r"|gog galaxy\\games\\[^\\]+\\.+"
     r"|gog games\\[^\\]+\\.+"
+    r"|ea games\\[^\\]+\\.+"
+    r"|origin games\\[^\\]+\\.+"
+    r"|amazon games\\library\\[^\\]+\\.+"
+    r"|battle\.net\\[^\\]+\\.+"
     r")",
     re.IGNORECASE,
 )

@@ -112,7 +112,20 @@ KNOWN_GAME_CATALOG: Dict[str, Tuple[str, Optional[str]]] = {
     "bullyscholarshipedition": ("Bully: Scholarship Edition", "12200"),
     "minecraftdungeons": ("Minecraft Dungeons", "1672970"),
     "minecraftlegends": ("Minecraft Legends", "1928870"),
-    # Console Emulators (Switch / 3DS)
+    # EA / BioWare & Battle.net titles
+    "thesims4": ("The Sims 4", "1222670"),
+    "needforspeedheat": ("Need for Speed Heat", "1222680"),
+    "needforspeedunbound": ("Need for Speed Unbound", "1846380"),
+    "masseffectlegendaryedition": ("Mass Effect Legendary Edition", "1328670"),
+    "deadspace2023": ("Dead Space", "1693980"),
+    "diabloii": ("Diablo II", None),
+    "diabloiiresurrected": ("Diablo II: Resurrected", None),
+    "diabloiii": ("Diablo III", None),
+    "diabloiv": ("Diablo IV", "2344520"),
+    "starcraftii": ("StarCraft II", None),
+    "warcraftiii": ("Warcraft III", None),
+    "overwatch": ("Overwatch 2", "2357570"),
+    # Console Emulators (Switch / 3DS / Xbox 360 / PS Vita)
     "mariokart8deluxe": ("Mario Kart 8 Deluxe (Switch / Yuzu)", None),
     "0100152000022000": ("Mario Kart 8 Deluxe (Switch / Yuzu)", None),
     "littlefriendspuppyisland": ("Little Friends: Puppy Island (Switch / Yuzu)", "2172900"),
@@ -120,6 +133,12 @@ KNOWN_GAME_CATALOG: Dict[str, Tuple[str, Optional[str]]] = {
     "supermario3dland": ("Super Mario 3D Land (3DS / Citra)", None),
     "00031600": ("Super Mario 3D Land (3DS / Citra)", None),
     "0004000000031600": ("Super Mario 3D Land (3DS / Citra)", None),
+    "4d5307e6": ("Halo 3 (Xbox 360 / Xenia)", None),
+    "4d53085b": ("Halo: Reach (Xbox 360 / Xenia)", None),
+    "5454082b": ("Red Dead Redemption (Xbox 360 / Xenia)", None),
+    "pcse00120": ("Persona 4 Golden (PS Vita / Vita3K)", "1113000"),
+    "pcsb00245": ("Persona 4 Golden (PS Vita / Vita3K)", "1113000"),
+    "pcse00023": ("Gravity Rush (PS Vita / Vita3K)", None),
 }
 
 # Reverse lookup by Steam AppID -> Official Display Title
@@ -131,6 +150,7 @@ APPID_TO_CANONICAL_NAME: Dict[str, str] = {
 _TRAILING_TAG_RE = re.compile(
     r"\s*\(("
     r"Documents[^)]*|AppData/[^)]*|Saved Games[^)]*|Rockstar[^)]*|Epic[^)]*|GOG[^)]*|Heroic[^)]*|"
+    r"EA App|EA/BioWare|Battle\.net|Amazon Games|itch\.io|Playnite|"
     r"Steam userdata/[^)]+|Public/[^)]+|Docs/[^)]+|"
     r"Goldberg[^)]*|GSE[^)]*|SmartSteamEmu[^)]*|EMPRESS[^)]*|"
     r"FLT[^)]*|SKIDROW[^)]*|CPY[^)]*|OnlineFix[^)]*|CreamAPI[^)]*|"
@@ -138,7 +158,8 @@ _TRAILING_TAG_RE = re.compile(
     r"Cartella Gioco[^)]*|Xbox/Store[^)]*|Ubisoft Connect|Personalizzato|Users|2Minecraft[^)]*|Mondi|Legacy UWP[^)]*|"
     r"Yuzu[^)]*|Sudachi[^)]*|Suyu[^)]*|Eden[^)]*|Citra[^)]*|Azahar[^)]*|Lime3DS[^)]*|Ryujinx[^)]*|"
     r"Dolphin[^)]*|PCSX2[^)]*|RPCS3[^)]*|PPSSPP[^)]*|Cemu[^)]*|RetroArch[^)]*|"
-    r"(?:Switch|3DS|Wii U|PS3|PSP):[^)]*|"
+    r"DuckStation[^)]*|Xenia[^)]*|Vita3K[^)]*|DeSmuME[^)]*|melonDS[^)]*|mGBA[^)]*|Flycast[^)]*|ScummVM[^)]*|"
+    r"(?:Switch|3DS|Wii U|PS3|PSP|Xbox 360|PS Vita):[^)]*|"
     r"Godot|Ren'Py|Vecchi Backup[^)]*|"
     r"[^)]*portatile|Saves|SaveGames|SaveData|Save|Profile|OfflineStorage|userdata|GhostLap"
     r")\)\s*$",

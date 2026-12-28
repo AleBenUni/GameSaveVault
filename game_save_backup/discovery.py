@@ -407,61 +407,31 @@ IGNORED_VENDOR_NAMES: Set[str] = {
     "unrealengine",
     "unrealenginelauncher",
     "wemod",
-    "wand",
-    "whirlwindfx",
-    "moza",
-    "moza pit house",
-    "moza racing",
-    "moza firmware manager",
-    "moza updater",
-    "motec",
     "qbittorrent",
     "jdownloader 2",
     "filezilla",
     "malwarebytes",
     "mbam",
-    "ghelper",
-    "geek uninstaller",
-    "rapidcrc",
-    "upscayl",
-    "upscayl-updater",
     "vencord",
     "easyanticheat",
     "sentry",
-    "dlss swapper",
-    "dji studio",
-    "frameview",
     "asus",
     "asus_framework",
     "creative",
     "creative_technology_ltd",
     "cisco packet tracer",
     "packettracer",
-    "embarcadero",
     "eclipse",
-    "digidna",
-    "amuletteam",
-    "deskreen",
     "samsung",
-    "abb industrial it",
     "asp.net",
     "awstoolkit",
-    "patch_my_pc,_llc",
     "gnupg",
     "winsparkle",
     "install4j",
     "virtualstore",
     "toastnotificationmanagercompat",
-    "vortxengine",
-    "ryuuopensteamtool",
-    "fh6allinonetrainer",
-    "forza_mods_aio",
-    "f1-2022_steam_client",
-    "revolusound mod manager",
     "modelli di office personalizzati",
-    "my cheat tables",
     "scan",
-    "sidesync",
     "gameanalytics",
     "slickui",
     "splash",
@@ -469,20 +439,14 @@ IGNORED_VENDOR_NAMES: Set[str] = {
     "comms",
     "dbg",
     "neo",
-    "acloader",
-    "acsdkinslog",
     "downloaded installations",
     "package cache",
     "temporary internet files",
     "windowsoobeapphost",
     "firebase-heartbeat",
     "__firapp_default",
-    "com.bridge.dev",
-    "com.ryuu.manifest-tool",
     "google-vscode-extension",
-    "vscode-beggar",
     "cloud-code",
-    "unmined",
     "rstudio",
     "godot",
     "renpy",
@@ -500,6 +464,20 @@ IGNORED_VENDOR_NAMES: Set[str] = {
     "gdlauncher_carbon",
     ".lunarclient",
     "lunarclient",
+    "ea desktop",
+    "electronic arts",
+    "ea games",
+    "amazon games",
+    "itch",
+    "playnite",
+    "duckstation",
+    "xenia",
+    "vita3k",
+    "melonds",
+    "desmume",
+    "mgba",
+    "flycast",
+    "scummvm",
 }
 
 # Roots handled by dedicated scanners (skipped in top-level heuristic candidate scanning)
@@ -509,6 +487,9 @@ DEDICATED_SCANNER_ROOTS: Set[str] = {
     "minecraft bedrock",
     "minecraft bedrock preview",
     "rockstar games",
+    "electronic arts",
+    "ea games",
+    "bioware",
     "yuzu",
     "sudachi",
     "suyu",
@@ -524,6 +505,14 @@ DEDICATED_SCANNER_ROOTS: Set[str] = {
     "ppsspp",
     "cemu",
     "retroarch",
+    "duckstation",
+    "xenia",
+    "vita3k",
+    "melonds",
+    "desmume",
+    "mgba",
+    "flycast",
+    "scummvm",
     "multimc",
     "atlauncher",
     "gdlauncher",
@@ -533,6 +522,9 @@ DEDICATED_SCANNER_ROOTS: Set[str] = {
     "mojang",
     "dungeons",
     "legends",
+    "amazon games",
+    "itch",
+    "playnite",
 }
 
 # Obsolete manual Bedrock duplicate containers explicitly excluded from active discovery
@@ -1189,6 +1181,422 @@ def _collect_heroic_installs(roaming_appdata: Path) -> Tuple[List[Path], List[Tu
     return lib_roots, games
 
 
+def _collect_ea_installs(roots: SystemRoots) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect EA App / Origin library roots and (title, install_dir) pairs from INI configs, registry, and standard paths."""
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(raw: object) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        p = Path(raw.strip())
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, raw_path: object) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        p = Path(raw_path.strip())
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+
+    # EA Desktop user_*.ini -> user.downloadinplacedir=...
+    ea_desktop_dir = roots.local_appdata / "Electronic Arts" / "EA Desktop"
+    if _is_safe_real_dir(ea_desktop_dir, roots.local_appdata):
+        try:
+            for de in os.scandir(ea_desktop_dir):
+                if (
+                    _entry_is_file(de)
+                    and not is_reparse_or_link(de)
+                    and de.name.lower().startswith("user_")
+                    and de.name.lower().endswith(".ini")
+                ):
+                    try:
+                        txt = Path(de.path).read_text(encoding="utf-8", errors="ignore")
+                        for ln in txt.splitlines():
+                            if "=" not in ln:
+                                continue
+                            k, v = ln.split("=", 1)
+                            if k.strip().lower() == "user.downloadinplacedir" and v.strip():
+                                _add_lib(v.strip().strip('"'))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    if roots.use_system_registry and os.name == "nt":
+        try:
+            import winreg
+
+            for parent_sub in (
+                r"SOFTWARE\WOW6432Node\EA Games",
+                r"SOFTWARE\EA Games",
+                r"SOFTWARE\WOW6432Node\Origin Games",
+                r"SOFTWARE\Origin Games",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, parent_sub) as pk:
+                        idx = 0
+                        while True:
+                            try:
+                                sub_name = winreg.EnumKey(pk, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(pk, sub_name) as gk:
+                                    g_path = ""
+                                    for val_k in ("Install Dir", "InstallDir", "InstallLocation"):
+                                        try:
+                                            v, _ = winreg.QueryValueEx(gk, val_k)
+                                            if v:
+                                                g_path = str(v).strip()
+                                                break
+                                        except OSError:
+                                            continue
+                                    if g_path:
+                                        g_title = sub_name
+                                        try:
+                                            dn, _ = winreg.QueryValueEx(gk, "DisplayName")
+                                            if dn:
+                                                g_title = str(dn).strip()
+                                        except OSError:
+                                            pass
+                                        _add_game(g_title, g_path)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    for pf in (roots.program_files, roots.program_files_x86):
+        _add_lib(str(pf / "EA Games"))
+        _add_lib(str(pf / "Origin Games"))
+    for drv in get_local_drives():
+        _add_lib(str(drv / "EA Games"))
+        _add_lib(str(drv / "Origin Games"))
+
+    return lib_roots, games
+
+
+def _collect_battlenet_installs(roots: SystemRoots) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect Battle.net library roots and installed Blizzard titles."""
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(raw: object) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        p = Path(raw.strip())
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, raw_path: object) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        p = Path(raw_path.strip())
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+
+    bnet_cfg = roots.roaming_appdata / "Battle.net" / "Battle.net.config"
+    if _is_safe_real_dir(bnet_cfg.parent, roots.roaming_appdata) and _safe_is_file(bnet_cfg) and not is_reparse_or_link(bnet_cfg):
+        try:
+            cfg = json.loads(bnet_cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                client = cfg.get("Client")
+                if isinstance(client, dict):
+                    inst = client.get("Install")
+                    if isinstance(inst, dict):
+                        _add_lib(inst.get("DefaultInstallPath"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            pass
+
+    if roots.use_system_registry and os.name == "nt":
+        try:
+            import winreg
+
+            for reg_sub in (
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_sub) as pk:
+                        idx = 0
+                        while True:
+                            try:
+                                sub_name = winreg.EnumKey(pk, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(pk, sub_name) as uk:
+                                    pub, _ = winreg.QueryValueEx(uk, "Publisher")
+                                    if "blizzard" not in str(pub or "").lower():
+                                        continue
+                                    loc, _ = winreg.QueryValueEx(uk, "InstallLocation")
+                                    dn = sub_name
+                                    try:
+                                        dn_v, _ = winreg.QueryValueEx(uk, "DisplayName")
+                                        if dn_v:
+                                            dn = str(dn_v).strip()
+                                    except OSError:
+                                        pass
+                                    if dn.lower() != "battle.net":
+                                        _add_game(dn, str(loc or ""))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    for pf in (roots.program_files_x86, roots.program_files):
+        _add_lib(str(pf / "Battle.net"))
+    for drv in get_local_drives():
+        _add_lib(str(drv / "Battle.net"))
+
+    return lib_roots, games
+
+
+def _collect_amazon_games_installs(roots: SystemRoots) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect Amazon Games library roots and (title, install_dir) pairs from GameInstallInfo.sqlite."""
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(raw: object) -> None:
+        if not isinstance(raw, str) or not raw.strip():
+            return
+        p = Path(raw.strip())
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, raw_path: object) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        p = Path(raw_path.strip())
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+
+    amz_db = roots.local_appdata / "Amazon Games" / "Data" / "Games" / "Sql" / "GameInstallInfo.sqlite"
+    if _is_safe_real_dir(amz_db.parent, roots.local_appdata) and _safe_is_file(amz_db) and not is_reparse_or_link(amz_db):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            db_uri = f"{amz_db.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+            cur = conn.cursor()
+            cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(DbSet)").fetchall()}
+            if {"ProductTitle", "InstallDirectory"}.issubset(cols):
+                has_inst_col = "Installed" in cols
+                sql = (
+                    "SELECT ProductTitle, InstallDirectory, Installed FROM DbSet"
+                    if has_inst_col
+                    else "SELECT ProductTitle, InstallDirectory, 1 FROM DbSet"
+                )
+                for title, idir, is_inst in cur.execute(sql).fetchall():
+                    if has_inst_col and not is_inst:
+                        continue
+                    if idir:
+                        _add_game(title, str(idir))
+                        p_dir = Path(str(idir).strip())
+                        if p_dir.parent != p_dir:
+                            _add_lib(str(p_dir.parent))
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    for drv in get_local_drives():
+        _add_lib(str(drv / "Amazon Games" / "Library"))
+    for pf in (roots.program_files, roots.program_files_x86):
+        _add_lib(str(pf / "Amazon Games" / "Library"))
+
+    return lib_roots, games
+
+
+def _collect_itch_installs(roots: SystemRoots) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect itch.io desktop library roots and (title, install_dir) pairs from butler.db."""
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(p: Path) -> None:
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, p: Path) -> None:
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+
+    itch_db = roots.roaming_appdata / "itch" / "db" / "butler.db"
+    if _is_safe_real_dir(itch_db.parent, roots.roaming_appdata) and _safe_is_file(itch_db) and not is_reparse_or_link(itch_db):
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            db_uri = f"{itch_db.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
+            cur = conn.cursor()
+            loc_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(install_locations)").fetchall()}
+            loc_map: Dict[str, Path] = {}
+            if {"id", "path"}.issubset(loc_cols):
+                for lid, lpath in cur.execute("SELECT id, path FROM install_locations").fetchall():
+                    if lid is not None and lpath:
+                        lp = Path(str(lpath).strip())
+                        loc_map[str(lid)] = lp
+                        _add_lib(lp)
+            cave_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(caves)").fetchall()}
+            game_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(games)").fetchall()}
+            if {"game_id", "install_location_id", "install_folder_name"}.issubset(cave_cols):
+                titles_by_gid: Dict[str, str] = {}
+                if {"id", "title"}.issubset(game_cols):
+                    for gid, title in cur.execute("SELECT id, title FROM games").fetchall():
+                        if gid is not None and title:
+                            titles_by_gid[str(gid)] = str(title)
+                for gid, lid, folder_name in cur.execute(
+                    "SELECT game_id, install_location_id, install_folder_name FROM caves"
+                ).fetchall():
+                    base_lp = loc_map.get(str(lid))
+                    if base_lp is None or not folder_name:
+                        continue
+                    cand_dir = base_lp / str(folder_name).strip()
+                    if _is_safe_real_dir(cand_dir, base_lp):
+                        _add_game(titles_by_gid.get(str(gid), "") or cand_dir.name, cand_dir)
+        except (OSError, sqlite3.Error, ValueError):
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+
+    return lib_roots, games
+
+
+def _collect_playnite_installs(
+    roots: SystemRoots,
+    portable_roots: Optional[Iterable[Path]] = None,
+) -> Tuple[List[Path], List[Tuple[str, Path]]]:
+    """Collect installed games from Playnite library JSON files (Roaming + portable)."""
+    lib_roots: List[Path] = []
+    seen_roots: Set[str] = set()
+    games: List[Tuple[str, Path]] = []
+    seen_games: Set[str] = set()
+
+    def _add_lib(p: Path) -> None:
+        if not _is_safe_real_dir(p):
+            return
+        rk = normalize_path_key(p)
+        if rk not in seen_roots:
+            seen_roots.add(rk)
+            lib_roots.append(p)
+
+    def _add_game(raw_title: object, raw_path: object) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        p = Path(raw_path.strip())
+        if not _is_safe_real_dir(p):
+            return
+        title = _clean_launcher_title(raw_title) or p.name
+        gk = normalize_path_key(p)
+        if gk not in seen_games:
+            seen_games.add(gk)
+            games.append((title, p))
+        if p.parent != p:
+            _add_lib(p.parent)
+
+    games_dirs: List[Tuple[Path, Path]] = [
+        (roots.roaming_appdata / "Playnite" / "library" / "games", roots.roaming_appdata)
+    ]
+    for cand in portable_roots or []:
+        if (
+            _safe_is_file(cand / "Playnite.DesktopApp.exe")
+            or _safe_is_file(cand / "Playnite.FullscreenApp.exe")
+            or "playnite" in cand.name.lower()
+        ):
+            games_dirs.append((cand / "library" / "games", cand))
+
+    seen_gdirs: Set[str] = set()
+    for gdir, anchor in games_dirs:
+        if not _is_safe_real_dir(gdir, anchor):
+            continue
+        gk_dir = normalize_path_key(gdir)
+        if gk_dir in seen_gdirs:
+            continue
+        seen_gdirs.add(gk_dir)
+        try:
+            count = 0
+            with os.scandir(gdir) as it:
+                for de in it:
+                    if count >= 2000:
+                        break
+                    if not _entry_is_file(de) or is_reparse_or_link(de) or not de.name.lower().endswith(".json"):
+                        continue
+                    count += 1
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                        if st.st_size > 256 * 1024:
+                            continue
+                        obj = json.loads(Path(de.path).read_text(encoding="utf-8-sig"))
+                    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    if not bool(obj.get("IsInstalled", False)):
+                        continue
+                    _add_game(obj.get("Name"), obj.get("InstallDirectory"))
+        except OSError:
+            continue
+
+    return lib_roots, games
+
+
 def suggest_default_game_roots(
     steam_resolver: Optional[SteamResolver] = None,
     roots: Optional[SystemRoots] = None,
@@ -1244,6 +1652,36 @@ def suggest_default_game_roots(
     heroic_roots, heroic_installs = _collect_heroic_installs(roots.roaming_appdata)
     candidates.extend(heroic_roots)
     for _, install_dir in heroic_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    ea_roots, ea_installs = _collect_ea_installs(roots)
+    candidates.extend(ea_roots)
+    for _, install_dir in ea_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    bnet_roots, bnet_installs = _collect_battlenet_installs(roots)
+    candidates.extend(bnet_roots)
+    for _, install_dir in bnet_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    amz_roots, amz_installs = _collect_amazon_games_installs(roots)
+    candidates.extend(amz_roots)
+    for _, install_dir in amz_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    itch_roots, itch_installs = _collect_itch_installs(roots)
+    candidates.extend(itch_roots)
+    for _, install_dir in itch_installs:
+        if install_dir.parent != install_dir:
+            candidates.append(install_dir.parent)
+
+    playnite_roots, playnite_installs = _collect_playnite_installs(roots)
+    candidates.extend(playnite_roots)
+    for _, install_dir in playnite_installs:
         if install_dir.parent != install_dir:
             candidates.append(install_dir.parent)
 
@@ -1375,12 +1813,19 @@ class SaveDiscovery:
         epic_installs = _collect_epic_manifests(self.roots.program_data)
         _, gog_installs = _collect_gog_installs(self.roots)
         _, heroic_installs = _collect_heroic_installs(self.roots.roaming_appdata)
+        _, ea_installs = _collect_ea_installs(self.roots)
+        _, bnet_installs = _collect_battlenet_installs(self.roots)
+        _, amz_installs = _collect_amazon_games_installs(self.roots)
+        _, itch_installs = _collect_itch_installs(self.roots)
+        portable_launcher_cands = self._iter_portable_candidates(game_library_roots)
+        _, playnite_installs = _collect_playnite_installs(self.roots, portable_roots=portable_launcher_cands)
 
         # 1. Dedicated & official platforms
         self._discover_minecraft(game_library_roots=game_library_roots)
         self._discover_steam_userdata()
         self._discover_ubisoft()
         self._discover_rockstar_games()
+        self._discover_ea_and_battlenet_saves()
         self._discover_uwp_xbox(enable_heuristics=enable_heuristics)
 
         # 2. Standalone / DRM-Free / SteamEmu in Roaming & Public\Documents & Documents + Console Emulators
@@ -1388,25 +1833,31 @@ class SaveDiscovery:
         self._discover_public_and_docs_emulators()
         self._discover_console_emulators(game_library_roots=game_library_roots)
 
-        # Seed dynamic aliases from Steam, Epic, GOG, Heroic, and discovered entries BEFORE Step 3/4/5
+        # Seed dynamic aliases from Steam, Epic, GOG, Heroic, EA, Battle.net, Amazon, itch, Playnite BEFORE Step 3/4/5
         pre_step3_pairs: List[Tuple[str, Optional[str]]] = []
         for aid, sname in self.steam_resolver._local_names.items():
             pre_step3_pairs.append((sname, aid))
         for aid, sname in self.steam_resolver.cached_items_snapshot():
             pre_step3_pairs.append((sname, aid))
-        for title, _ in epic_installs:
-            pre_step3_pairs.append((title, None))
-        for title, _ in gog_installs:
-            pre_step3_pairs.append((title, None))
-        for title, _ in heroic_installs:
+        all_launcher_installs = (
+            epic_installs
+            + gog_installs
+            + heroic_installs
+            + ea_installs
+            + bnet_installs
+            + amz_installs
+            + itch_installs
+            + playnite_installs
+        )
+        for title, _ in all_launcher_installs:
             pre_step3_pairs.append((title, None))
         for ent in self._entries:
             pre_step3_pairs.append((ent.name, ent.appid))
         set_runtime_game_aliases(pre_step3_pairs)
 
-        # 3. Portable emulators inside Epic/GOG/Heroic installs & game library folders ("percorso dell'app")
+        # 3. Portable saves inside launcher installs & game library folders ("percorso dell'app")
         probed_install_keys: Set[str] = set()
-        for title, install_dir in epic_installs + gog_installs + heroic_installs:
+        for title, install_dir in all_launcher_installs:
             if (
                 self._is_inside_excluded(install_dir)
                 or is_reparse_or_link(install_dir)
@@ -2207,6 +2658,76 @@ class SaveDiscovery:
                         appid=resolved_appid,
                     )
 
+    def _discover_ea_and_battlenet_saves(self) -> None:
+        """Discover per-title EA App / Origin / BioWare and Battle.net / Blizzard save folders in Documents."""
+        ea_skip = {"ea desktop", "origin", "ea app", "launcher", "cache", "logs"}
+        for docs_root in self.roots.document_roots():
+            for vendor_dir_name, tag_lbl in (
+                ("Electronic Arts", "EA App"),
+                ("EA Games", "EA App"),
+                ("BioWare", "EA/BioWare"),
+            ):
+                vendor_root = docs_root / vendor_dir_name
+                if not _is_safe_real_dir(vendor_root, docs_root) or self._is_inside_excluded(vendor_root):
+                    continue
+                try:
+                    children = sorted(os.scandir(vendor_root), key=lambda x: x.name.lower())
+                except OSError:
+                    continue
+                for child_de in children:
+                    if (
+                        not _entry_is_dir(child_de)
+                        or is_reparse_or_link(child_de)
+                        or self._is_inside_excluded(child_de.path)
+                    ):
+                        continue
+                    clow = child_de.name.lower()
+                    if (
+                        clow in ea_skip
+                        or clow in NON_GAME_STUDIO_SUBFOLDERS
+                        or clow in NON_GAME_SUBTREE_DIRS
+                        or clow.startswith(".")
+                        or is_ignored_temp_or_safety_dir(child_de.name)
+                    ):
+                        continue
+                    cpath = Path(child_de.path)
+                    if not self._dir_has_any_content(cpath):
+                        continue
+                    pretty, appid = resolve_canonical_game_info(child_de.name)
+                    self._add_entry(
+                        f"{pretty} ({tag_lbl})",
+                        cpath,
+                        SourceType.OFFICIAL,
+                        f"Documents/{vendor_dir_name}",
+                        appid=appid,
+                    )
+
+            for bnet_folder in (
+                "Diablo II",
+                "Diablo III",
+                "Diablo IV",
+                "StarCraft",
+                "StarCraft II",
+                "Warcraft III",
+                "Heroes of the Storm",
+                "Overwatch",
+                "Hearthstone",
+            ):
+                bp = docs_root / bnet_folder
+                if (
+                    _is_safe_real_dir(bp, docs_root)
+                    and not self._is_inside_excluded(bp)
+                    and self._dir_has_any_content(bp)
+                ):
+                    pretty, appid = resolve_canonical_game_info(bnet_folder)
+                    self._add_entry(
+                        f"{pretty} (Battle.net)",
+                        bp,
+                        SourceType.OFFICIAL,
+                        "Documents/Battle.net",
+                        appid=appid,
+                    )
+
     def _discover_uwp_xbox(self, *, enable_heuristics: bool = True) -> None:
         packages_dir = self.roots.local_appdata / "Packages"
         if not _is_safe_real_dir(packages_dir, self.roots.local_appdata):
@@ -2948,6 +3469,379 @@ class SaveDiscovery:
                     and self._dir_has_any_content(sub_p)
                 ):
                     self._add_entry(disp, sub_p, SourceType.EMULATOR, ra_lbl)
+
+        # 9b. DuckStation (PS1: Documents, Roaming, Local + portable)
+        duck_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "DuckStation", d, "Documents/DuckStation") for d in self.roots.document_roots()]
+            + [
+                (self.roots.roaming_appdata / "DuckStation", self.roots.roaming_appdata, "Roaming/DuckStation"),
+                (self.roots.local_appdata / "DuckStation", self.roots.local_appdata, "AppData/Local/DuckStation"),
+            ]
+        )
+        for cand in portable_cands:
+            has_duck_marker = (
+                _safe_is_file(cand / "duckstation-qt-x64-ReleaseLTCG.exe")
+                or _safe_is_file(cand / "duckstation-qt-x64.exe")
+                or _safe_is_file(cand / "duckstation.exe")
+                or "duckstation" in cand.name.lower()
+            )
+            if has_duck_marker and (
+                _is_safe_real_dir(cand / "memcards", cand) or _is_safe_real_dir(cand / "savestates", cand)
+            ):
+                duck_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_duck: Set[str] = set()
+        for dk_root, dk_anchor, dk_lbl in duck_roots:
+            if not _is_safe_real_dir(dk_root, dk_anchor) or self._is_inside_excluded(dk_root):
+                continue
+            dk_k = normalize_path_key(dk_root)
+            if dk_k in seen_duck:
+                continue
+            seen_duck.add(dk_k)
+            for sub_name, disp in (
+                ("memcards", "DuckStation Memory Cards (DuckStation)"),
+                ("savestates", "DuckStation Save States (DuckStation)"),
+            ):
+                sub_p = dk_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, dk_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, dk_lbl)
+
+        # 9c. Xenia / Xenia Canary (Xbox 360: Documents/Local/Roaming + portable content\<XUID>\<TitleID>)
+        xenia_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "Xenia" / "content", d, "Documents/Xenia") for d in self.roots.document_roots()]
+            + [
+                (self.roots.local_appdata / "Xenia" / "content", self.roots.local_appdata, "AppData/Local/Xenia"),
+                (self.roots.roaming_appdata / "Xenia" / "content", self.roots.roaming_appdata, "Roaming/Xenia"),
+            ]
+        )
+        for cand in portable_cands:
+            has_xenia_marker = (
+                _safe_is_file(cand / "xenia.exe")
+                or _safe_is_file(cand / "xenia_canary.exe")
+                or _safe_is_file(cand / "xenia-canary.exe")
+                or _safe_is_file(cand / "xenia.config.toml")
+                or _safe_is_file(cand / "xenia-canary.config.toml")
+                or "xenia" in cand.name.lower()
+            )
+            if has_xenia_marker and _is_safe_real_dir(cand / "content", cand):
+                xenia_roots.append((cand / "content", cand, f"Portatile/{cand.name}"))
+        seen_xenia: Set[str] = set()
+        for x_content, x_anchor, x_lbl in xenia_roots:
+            if not _is_safe_real_dir(x_content, x_anchor) or self._is_inside_excluded(x_content):
+                continue
+            xk = normalize_path_key(x_content)
+            if xk in seen_xenia:
+                continue
+            seen_xenia.add(xk)
+            try:
+                for xuid_de in sorted(os.scandir(x_content), key=lambda x: x.name.lower()):
+                    if not _entry_is_dir(xuid_de) or is_reparse_or_link(xuid_de) or xuid_de.name.startswith("."):
+                        continue
+                    for tid_de in sorted(os.scandir(xuid_de.path), key=lambda x: x.name.lower()):
+                        if (
+                            not _entry_is_dir(tid_de)
+                            or is_reparse_or_link(tid_de)
+                            or self._is_inside_excluded(tid_de.path)
+                            or tid_de.name.startswith(".")
+                            or is_ignored_temp_or_safety_dir(tid_de.name)
+                        ):
+                            continue
+                        tpath = Path(tid_de.path)
+                        if not self._dir_has_any_content(tpath):
+                            continue
+                        pretty, appid = _resolve_console_title_name(
+                            (tid_de.name,),
+                            f"Xbox 360 Title {tid_de.name.upper()}",
+                        )
+                        self._add_entry(
+                            f"{pretty} (Xenia/{xuid_de.name[:8]})",
+                            tpath,
+                            SourceType.EMULATOR,
+                            x_lbl,
+                            appid=appid,
+                        )
+            except OSError:
+                pass
+
+        # 9d. Vita3K (PS Vita: Roaming/Local + config.yml pref-path + portable ux0\user\00\savedata)
+        vita_roots: List[Tuple[Path, Optional[Path], str]] = [
+            (
+                self.roots.roaming_appdata / "Vita3K" / "Vita3K" / "ux0" / "user" / "00" / "savedata",
+                self.roots.roaming_appdata,
+                "Roaming/Vita3K",
+            ),
+            (
+                self.roots.local_appdata / "Vita3K" / "Vita3K" / "ux0" / "user" / "00" / "savedata",
+                self.roots.local_appdata,
+                "AppData/Local/Vita3K",
+            ),
+        ]
+        vita_cfg = self.roots.roaming_appdata / "Vita3K" / "Vita3K" / "config.yml"
+        if _safe_is_file(vita_cfg) and not is_reparse_or_link(vita_cfg):
+            try:
+                for ln in vita_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    m_pref = re.match(r"^\s*pref-path\s*:\s*(.+)$", ln, flags=re.IGNORECASE)
+                    if m_pref:
+                        pref_p = Path(m_pref.group(1).strip().strip('"').strip("'"))
+                        if _is_safe_real_dir(pref_p):
+                            vita_roots.append((pref_p / "ux0" / "user" / "00" / "savedata", pref_p, "Vita3K"))
+                        break
+            except OSError:
+                pass
+        for cand in portable_cands:
+            for rel_vita in (Path("ux0") / "user" / "00" / "savedata", Path("data") / "ux0" / "user" / "00" / "savedata"):
+                v_sd = cand / rel_vita
+                if _is_safe_real_dir(v_sd, cand):
+                    vita_roots.append((v_sd, cand, f"Portatile/{cand.name}"))
+        seen_vita: Set[str] = set()
+        for v_sd, v_anchor, v_lbl in vita_roots:
+            if not _is_safe_real_dir(v_sd, v_anchor) or self._is_inside_excluded(v_sd):
+                continue
+            vk = normalize_path_key(v_sd)
+            if vk in seen_vita:
+                continue
+            seen_vita.add(vk)
+            try:
+                for tid_de in sorted(os.scandir(v_sd), key=lambda x: x.name.lower()):
+                    if (
+                        not _entry_is_dir(tid_de)
+                        or is_reparse_or_link(tid_de)
+                        or self._is_inside_excluded(tid_de.path)
+                        or tid_de.name.startswith(".")
+                        or is_ignored_temp_or_safety_dir(tid_de.name)
+                    ):
+                        continue
+                    tpath = Path(tid_de.path)
+                    if not self._dir_has_any_content(tpath):
+                        continue
+                    pretty, appid = _resolve_console_title_name((tid_de.name,), f"PS Vita {tid_de.name.upper()}")
+                    self._add_entry(
+                        f"{pretty} (Vita3K)",
+                        tpath,
+                        SourceType.EMULATOR,
+                        v_lbl,
+                        appid=appid,
+                    )
+            except OSError:
+                pass
+
+        # 9e. DeSmuME (Nintendo DS: Battery & States in Roaming/Documents + portable)
+        desmume_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "DeSmuME", d, "Documents/DeSmuME") for d in self.roots.document_roots()]
+            + [(self.roots.roaming_appdata / "DeSmuME", self.roots.roaming_appdata, "Roaming/DeSmuME")]
+        )
+        for cand in portable_cands:
+            has_des_marker = "desmume" in cand.name.lower() or any(
+                _safe_is_file(cand / exe_n)
+                for exe_n in ("DeSmuME.exe", "DeSmuME_0.9.13_x64.exe", "DeSmuME_VS2019_x64_release.exe")
+            )
+            if not has_des_marker:
+                try:
+                    with os.scandir(cand) as it_d:
+                        has_des_marker = any(
+                            _entry_is_file(f) and f.name.lower().startswith("desmume") and f.name.lower().endswith(".exe")
+                            for f in it_d
+                        )
+                except OSError:
+                    pass
+            if has_des_marker and (
+                _is_safe_real_dir(cand / "Battery", cand) or _is_safe_real_dir(cand / "States", cand)
+            ):
+                desmume_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_desmume: Set[str] = set()
+        for dm_root, dm_anchor, dm_lbl in desmume_roots:
+            if not _is_safe_real_dir(dm_root, dm_anchor) or self._is_inside_excluded(dm_root):
+                continue
+            dmk = normalize_path_key(dm_root)
+            if dmk in seen_desmume:
+                continue
+            seen_desmume.add(dmk)
+            for sub_name, disp in (
+                ("Battery", "DeSmuME Saves (DeSmuME/Battery)"),
+                ("States", "DeSmuME Save States (DeSmuME/States)"),
+            ):
+                sub_p = dm_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, dm_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, dm_lbl)
+
+        # 9f. melonDS (Nintendo DS: Roaming/Local/Documents + portable saves/states & melonDS.ini/toml)
+        melonds_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "melonDS", d, "Documents/melonDS") for d in self.roots.document_roots()]
+            + [
+                (self.roots.roaming_appdata / "melonDS", self.roots.roaming_appdata, "Roaming/melonDS"),
+                (self.roots.local_appdata / "melonDS", self.roots.local_appdata, "AppData/Local/melonDS"),
+            ]
+        )
+        for cand in portable_cands:
+            if (
+                _safe_is_file(cand / "melonDS.exe")
+                or _safe_is_file(cand / "melonDS.ini")
+                or _safe_is_file(cand / "melonDS.toml")
+                or "melonds" in cand.name.lower()
+            ):
+                melonds_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_melonds: Set[str] = set()
+        for md_root, md_anchor, md_lbl in melonds_roots:
+            if not _is_safe_real_dir(md_root, md_anchor) or self._is_inside_excluded(md_root):
+                continue
+            mdk = normalize_path_key(md_root)
+            if mdk in seen_melonds:
+                continue
+            seen_melonds.add(mdk)
+            for sub_name, disp in (
+                ("saves", "melonDS Saves (melonDS)"),
+                ("states", "melonDS Save States (melonDS)"),
+            ):
+                sub_p = md_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, md_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, md_lbl)
+            for cfg_name in ("melonDS.ini", "melonDS.toml"):
+                cfg_p = md_root / cfg_name
+                if _safe_is_file(cfg_p) and not is_reparse_or_link(cfg_p):
+                    try:
+                        for ln in cfg_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                            if "=" not in ln:
+                                continue
+                            k_cfg, v_cfg = ln.split("=", 1)
+                            kl = k_cfg.strip().lower()
+                            if kl in ("savefilepath", "savestatepath"):
+                                raw_v = v_cfg.strip().strip('"').strip("'")
+                                if not raw_v:
+                                    continue
+                                target_p = Path(raw_v) if Path(raw_v).is_absolute() else (md_root / raw_v)
+                                if (
+                                    _is_safe_real_dir(target_p)
+                                    and not self._is_inside_excluded(target_p)
+                                    and not is_forbidden_library_or_dest_root(target_p, allow_temp=True)[0]
+                                    and self._dir_has_any_content(target_p)
+                                ):
+                                    lbl_d = "melonDS Saves (melonDS)" if kl == "savefilepath" else "melonDS Save States (melonDS)"
+                                    self._add_entry(lbl_d, target_p, SourceType.EMULATOR, md_lbl)
+                    except OSError:
+                        pass
+
+        # 9g. mGBA (GBA: Roaming/Documents + portable saves/states & config.ini)
+        mgba_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "mGBA", d, "Documents/mGBA") for d in self.roots.document_roots()]
+            + [(self.roots.roaming_appdata / "mGBA", self.roots.roaming_appdata, "Roaming/mGBA")]
+        )
+        for cand in portable_cands:
+            if (
+                _safe_is_file(cand / "mGBA.exe")
+                or _safe_is_file(cand / "mgba-sdl.exe")
+                or "mgba" in cand.name.lower()
+            ):
+                mgba_roots.append((cand, cand, f"Portatile/{cand.name}"))
+        seen_mgba: Set[str] = set()
+        for mg_root, mg_anchor, mg_lbl in mgba_roots:
+            if not _is_safe_real_dir(mg_root, mg_anchor) or self._is_inside_excluded(mg_root):
+                continue
+            mgk = normalize_path_key(mg_root)
+            if mgk in seen_mgba:
+                continue
+            seen_mgba.add(mgk)
+            for sub_name, disp in (("saves", "mGBA Saves (mGBA)"), ("states", "mGBA Save States (mGBA)")):
+                sub_p = mg_root / sub_name
+                if (
+                    _is_safe_real_dir(sub_p, mg_root)
+                    and not self._is_inside_excluded(sub_p)
+                    and self._dir_has_any_content(sub_p)
+                ):
+                    self._add_entry(disp, sub_p, SourceType.EMULATOR, mg_lbl)
+            mg_cfg = mg_root / "config.ini"
+            if _safe_is_file(mg_cfg) and not is_reparse_or_link(mg_cfg):
+                try:
+                    for ln in mg_cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if "=" not in ln:
+                            continue
+                        k_cfg, v_cfg = ln.split("=", 1)
+                        kl = k_cfg.strip().lower()
+                        if kl in ("savegamepath", "savestatepath"):
+                            raw_v = v_cfg.strip().strip('"').strip("'")
+                            if not raw_v:
+                                continue
+                            target_p = Path(raw_v) if Path(raw_v).is_absolute() else (mg_root / raw_v)
+                            if (
+                                _is_safe_real_dir(target_p)
+                                and not self._is_inside_excluded(target_p)
+                                and not is_forbidden_library_or_dest_root(target_p, allow_temp=True)[0]
+                                and self._dir_has_any_content(target_p)
+                            ):
+                                lbl_m = "mGBA Saves (mGBA)" if kl == "savegamepath" else "mGBA Save States (mGBA)"
+                                self._add_entry(lbl_m, target_p, SourceType.EMULATOR, mg_lbl)
+                except OSError:
+                    pass
+
+        # 9h. Flycast (Dreamcast: Roaming/Local/Documents + portable data\)
+        flycast_roots: List[Tuple[Path, Path, str]] = (
+            [(d / "Flycast" / "data", d, "Documents/Flycast") for d in self.roots.document_roots()]
+            + [
+                (self.roots.roaming_appdata / "Flycast" / "data", self.roots.roaming_appdata, "Roaming/Flycast"),
+                (self.roots.local_appdata / "Flycast" / "data", self.roots.local_appdata, "AppData/Local/Flycast"),
+            ]
+        )
+        for cand in portable_cands:
+            if (
+                (_safe_is_file(cand / "flycast.exe") or "flycast" in cand.name.lower())
+                and _is_safe_real_dir(cand / "data", cand)
+            ):
+                flycast_roots.append((cand / "data", cand, f"Portatile/{cand.name}"))
+        seen_flycast: Set[str] = set()
+        for fc_data, fc_anchor, fc_lbl in flycast_roots:
+            if not _is_safe_real_dir(fc_data, fc_anchor) or self._is_inside_excluded(fc_data):
+                continue
+            fck = normalize_path_key(fc_data)
+            if fck in seen_flycast:
+                continue
+            seen_flycast.add(fck)
+            if self._dir_has_any_content(fc_data):
+                self._add_entry("Flycast VMU Saves (Flycast)", fc_data, SourceType.EMULATOR, fc_lbl)
+
+        # 9i. ScummVM (Roaming/Documents + scummvm.ini savepath + portable)
+        scumm_roots: List[Tuple[Path, Optional[Path], str]] = (
+            [(d / "ScummVM" / "Saved games", d, "Documents/ScummVM") for d in self.roots.document_roots()]
+            + [(self.roots.roaming_appdata / "ScummVM" / "Saved games", self.roots.roaming_appdata, "Roaming/ScummVM")]
+        )
+        scumm_ini = self.roots.roaming_appdata / "ScummVM" / "scummvm.ini"
+        if _safe_is_file(scumm_ini) and not is_reparse_or_link(scumm_ini):
+            try:
+                for ln in scumm_ini.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if "=" not in ln:
+                        continue
+                    k_s, v_s = ln.split("=", 1)
+                    if k_s.strip().lower() == "savepath" and v_s.strip():
+                        sp = Path(v_s.strip().strip('"').strip("'"))
+                        if _is_safe_real_dir(sp) and not is_forbidden_library_or_dest_root(sp, allow_temp=True)[0]:
+                            scumm_roots.append((sp, None, "ScummVM"))
+            except OSError:
+                pass
+        for cand in portable_cands:
+            if _safe_is_file(cand / "scummvm.exe") or "scummvm" in cand.name.lower():
+                for sub_s in ("Saved games", "saves"):
+                    sp = cand / sub_s
+                    if _is_safe_real_dir(sp, cand):
+                        scumm_roots.append((sp, cand, f"Portatile/{cand.name}"))
+        seen_scumm: Set[str] = set()
+        for sc_dir, sc_anchor, sc_lbl in scumm_roots:
+            if not _is_safe_real_dir(sc_dir, sc_anchor) or self._is_inside_excluded(sc_dir):
+                continue
+            sck = normalize_path_key(sc_dir)
+            if sck in seen_scumm:
+                continue
+            seen_scumm.add(sck)
+            if self._dir_has_any_content(sc_dir):
+                self._add_entry("ScummVM Saves (ScummVM)", sc_dir, SourceType.EMULATOR, sc_lbl)
 
         # Godot & Ren'Py dedicated per-game user save roots
         self._scan_engine_per_game_root(

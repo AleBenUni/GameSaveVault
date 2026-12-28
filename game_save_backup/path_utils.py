@@ -693,7 +693,7 @@ def extract_game_dir_relative_tail(
 
     # Check explicit game library marker directories anywhere in the path
     m_marker = re.search(
-        r"(?:^|\\)(?:games|giochi|xboxgames|repacks|epic games|gog games|gog galaxy\\games|steamapps\\common)\\([^\\]+\\.+)$",
+        r"(?:^|\\)(?:games|giochi|xboxgames|repacks|epic games|gog games|gog galaxy\\games|ea games|origin games|amazon games\\library|battle\.net|steamapps\\common)\\([^\\]+\\.+)$",
         norm,
         flags=re.IGNORECASE,
     )
@@ -1138,6 +1138,10 @@ def _get_standard_drive_library_roots() -> List[Path]:
                 "Epic Games",
                 "GOG Games",
                 "GOG Galaxy\\Games",
+                "EA Games",
+                "Origin Games",
+                "Amazon Games\\Library",
+                "Battle.net",
                 "SteamLibrary\\steamapps\\common",
             ):
                 cand_root = drv / sub

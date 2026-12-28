@@ -6605,6 +6605,197 @@ class TestGameSaveBackup(unittest.TestCase):
         finally:
             i18n.set_language(prev_lang or "it")
 
+    def test_p4_new_pc_launchers_discovery_and_restore_whitelist(self) -> None:
+        import sqlite3
+        from game_save_backup import path_utils as pu
+        from game_save_backup.discovery import normalize_path_key, suggest_default_game_roots
+        from game_save_backup.restore_engine import _is_valid_original_restore_target
+
+        # 1) EA App / BioWare Documents saves + EA Desktop user_*.ini library
+        ea_sims = self.roots.documents / "Electronic Arts" / "The Sims 4"
+        ea_me = self.roots.documents / "BioWare" / "Mass Effect Legendary Edition"
+        self._make_file(ea_sims / "saves" / "Slot_00000002.save", b"sims4")
+        self._make_file(ea_me / "Save" / "ME1.pcsav", b"me1")
+        ea_lib = self.tmp / "EA Games"
+        ea_port_save = ea_lib / "NeedForSpeed" / "Saves"
+        self._make_file(ea_port_save / "profile.sav", b"nfs")
+        self._make_file(
+            self.roots.local_appdata / "Electronic Arts" / "EA Desktop" / "user_12345.ini",
+            f"user.downloadinplacedir={ea_lib}\n".encode("utf-8"),
+        )
+
+        # 2) Battle.net Documents saves + Battle.net.config
+        d3_dir = self.roots.documents / "Diablo III"
+        self._make_file(d3_dir / "D3Prefs.txt", b"prefs")
+        bnet_lib = self.tmp / "Battle.net"
+        bnet_lib.mkdir(parents=True, exist_ok=True)
+        self._make_file(
+            self.roots.roaming_appdata / "Battle.net" / "Battle.net.config",
+            json.dumps({"Client": {"Install": {"DefaultInstallPath": str(bnet_lib)}}}).encode("utf-8"),
+        )
+
+        # 3) Amazon Games GameInstallInfo.sqlite -> portable Saves
+        amz_game = self.tmp / "Amazon Games" / "Library" / "NewWorldIndie"
+        amz_save = amz_game / "Saves"
+        self._make_file(amz_save / "slot1.sav", b"amz")
+        amz_db = self.roots.local_appdata / "Amazon Games" / "Data" / "Games" / "Sql" / "GameInstallInfo.sqlite"
+        amz_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(amz_db) as conn:
+            conn.execute("CREATE TABLE DbSet (ProductTitle TEXT, InstallDirectory TEXT, Installed INTEGER)")
+            conn.execute("INSERT INTO DbSet VALUES (?, ?, 1)", ("New World Indie", str(amz_game)))
+
+        # 4) itch.io butler.db -> portable Saves
+        itch_loc = self.tmp / "ItchLib"
+        itch_game = itch_loc / "celeste-classic"
+        itch_save = itch_game / "Saves"
+        self._make_file(itch_save / "0.celeste", b"itch")
+        itch_db = self.roots.roaming_appdata / "itch" / "db" / "butler.db"
+        itch_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(itch_db) as conn:
+            conn.execute("CREATE TABLE install_locations (id TEXT, path TEXT)")
+            conn.execute("CREATE TABLE games (id INTEGER, title TEXT)")
+            conn.execute("CREATE TABLE caves (game_id INTEGER, install_location_id TEXT, install_folder_name TEXT)")
+            conn.execute("INSERT INTO install_locations VALUES ('loc1', ?)", (str(itch_loc),))
+            conn.execute("INSERT INTO games VALUES (42, 'Celeste Classic')")
+            conn.execute("INSERT INTO caves VALUES (42, 'loc1', 'celeste-classic')")
+
+        # 5) Playnite library\games\*.json -> portable Saves
+        play_game = self.tmp / "PlayniteGames" / "HollowKnightPortable"
+        play_save = play_game / "Saves"
+        self._make_file(play_save / "user1.dat", b"hk")
+        play_json = self.roots.roaming_appdata / "Playnite" / "library" / "games" / "g1.json"
+        self._make_file(
+            play_json,
+            json.dumps({"Name": "Hollow Knight", "IsInstalled": True, "InstallDirectory": str(play_game)}).encode("utf-8"),
+        )
+
+        resolver = SteamResolver(self.data_dir / "p4_launchers_steam.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all(
+            game_library_roots=[], enable_heuristics=False
+        )
+        found_paths = {normalize_path_key(e.source_path) for e in entries}
+        for exp in (ea_sims, ea_me, d3_dir, amz_save, itch_save, play_save):
+            self.assertIn(normalize_path_key(exp), found_paths, f"Missing launcher save: {exp}")
+
+        suggested = {normalize_path_key(p) for p in suggest_default_game_roots(resolver, self.roots)}
+        for exp_root in (ea_lib, bnet_lib, itch_loc):
+            self.assertIn(normalize_path_key(exp_root), suggested, f"Missing suggested root: {exp_root}")
+
+        # Cross-PC tail & Program Files restore whitelist for EA / Origin / Amazon / Battle.net
+        self.assertEqual(
+            pu.extract_game_dir_relative_tail(r"D:\EA Games\MassEffect\Saves"),
+            r"MassEffect\Saves",
+        )
+        self.assertEqual(
+            pu.extract_game_dir_relative_tail(r"D:\Amazon Games\Library\Indie\Saves"),
+            r"Indie\Saves",
+        )
+        pf_dir = self.tmp / "P4_PF"
+        with mock.patch.dict(
+            os.environ,
+            {"ProgramFiles": str(pf_dir), "ProgramFiles(x86)": str(pf_dir), "ProgramW6432": str(pf_dir)},
+        ):
+            pu._WIN_ROOTS_CACHE = None
+            for rel in (
+                r"EA Games\GameA\Saves",
+                r"Origin Games\GameB\Saves",
+                r"Amazon Games\Library\GameC\Saves",
+                r"Battle.net\GameD\Saves",
+            ):
+                ok_pf, err_pf = _is_valid_original_restore_target(str(pf_dir / rel))
+                self.assertTrue(ok_pf, f"Expected allowed PF save path {rel}: {err_pf}")
+
+    def test_p4_new_console_emulators_standard_and_portable(self) -> None:
+        from game_save_backup.discovery import normalize_path_key
+
+        emu_lib = self.tmp / "P4_PortableEmus"
+        # Standard installs
+        duck_std = self.roots.documents / "DuckStation" / "memcards"
+        self._make_file(duck_std / "shared_card_1.mcd", b"ps1")
+        xenia_std = self.roots.documents / "Xenia" / "content" / "0000000000000000" / "4d5307e6"
+        self._make_file(xenia_std / "00000001" / "save.bin", b"halo3")
+        vita_std = self.roots.roaming_appdata / "Vita3K" / "Vita3K" / "ux0" / "user" / "00" / "savedata" / "PCSE00120"
+        self._make_file(vita_std / "data0001.bin", b"p4g")
+        des_std = self.roots.roaming_appdata / "DeSmuME" / "Battery"
+        self._make_file(des_std / "game.dsv", b"nds")
+        melon_std = self.roots.roaming_appdata / "melonDS" / "saves"
+        self._make_file(melon_std / "game.sav", b"melon")
+        mgba_std = self.roots.roaming_appdata / "mGBA" / "saves"
+        self._make_file(mgba_std / "poke.sav", b"gba")
+        fly_std = self.roots.roaming_appdata / "Flycast" / "data"
+        self._make_file(fly_std / "vmu_save_A1.bin", b"dc")
+        scumm_std = self.roots.roaming_appdata / "ScummVM" / "Saved games"
+        self._make_file(scumm_std / "monkey.001", b"scumm")
+
+        # Portable installs under game_library_roots
+        self._make_file(emu_lib / "DuckPort" / "duckstation.exe", b"MZ")
+        duck_p = emu_lib / "DuckPort" / "savestates"
+        self._make_file(duck_p / "slot1.sav", b"ps1p")
+
+        self._make_file(emu_lib / "XeniaCanary" / "xenia_canary.exe", b"MZ")
+        xenia_p = emu_lib / "XeniaCanary" / "content" / "E0000123456789AB" / "5454082b"
+        self._make_file(xenia_p / "save.dat", b"rdr360")
+
+        vita_p = emu_lib / "VitaPort" / "ux0" / "user" / "00" / "savedata" / "PCSE00023"
+        self._make_file(vita_p / "save.bin", b"gr")
+
+        self._make_file(emu_lib / "DeSmuME_Port" / "DeSmuME_0.9.13_x64.exe", b"MZ")
+        des_p = emu_lib / "DeSmuME_Port" / "States"
+        self._make_file(des_p / "s1.ds0", b"ndsp")
+
+        self._make_file(emu_lib / "melonDS_Port" / "melonDS.exe", b"MZ")
+        melon_p = emu_lib / "melonDS_Port" / "states"
+        self._make_file(melon_p / "s1.ml1", b"mp")
+
+        self._make_file(emu_lib / "mGBA_Port" / "mGBA.exe", b"MZ")
+        mgba_p = emu_lib / "mGBA_Port" / "states"
+        self._make_file(mgba_p / "s1.ss1", b"gp")
+
+        self._make_file(emu_lib / "Flycast_Port" / "flycast.exe", b"MZ")
+        fly_p = emu_lib / "Flycast_Port" / "data"
+        self._make_file(fly_p / "vmu_save_B1.bin", b"dcp")
+
+        self._make_file(emu_lib / "Scumm_Port" / "scummvm.exe", b"MZ")
+        scumm_p = emu_lib / "Scumm_Port" / "Saved games"
+        self._make_file(scumm_p / "mi2.001", b"sp")
+
+        resolver = SteamResolver(self.data_dir / "p4_emus_steam.json", steam_roots_override=[])
+        entries = SaveDiscovery(self.roots, resolver).discover_all(
+            game_library_roots=[str(emu_lib)], enable_heuristics=False
+        )
+        by_path = {normalize_path_key(e.source_path): e for e in entries}
+        expected_all = (
+            duck_std, xenia_std, vita_std, des_std, melon_std, mgba_std, fly_std, scumm_std,
+            duck_p, xenia_p, vita_p, des_p, melon_p, mgba_p, fly_p, scumm_p,
+        )
+        for exp in expected_all:
+            k = normalize_path_key(exp)
+            self.assertIn(k, by_path, f"Missing emulator save: {exp}")
+            self.assertEqual(by_path[k].source_type, SourceType.EMULATOR)
+
+        self.assertIn("Halo 3", by_path[normalize_path_key(xenia_std)].name)
+        self.assertIn("Persona 4 Golden", by_path[normalize_path_key(vita_std)].name)
+        self.assertIn("Red Dead Redemption", by_path[normalize_path_key(xenia_p)].name)
+
+    def test_p5_tracked_icon_vendor_cleanup_and_workflows(self) -> None:
+        from game_save_backup.discovery import IGNORED_VENDOR_NAMES, SEED_FOLDERS
+
+        repo_root = Path(__file__).resolve().parent.parent
+        ico = repo_root / "assets" / "app_icon.ico"
+        self.assertTrue(ico.is_file(), "assets/app_icon.ico must be tracked in repository")
+        self.assertEqual(ico.read_bytes()[:4], b"\x00\x00\x01\x00")
+
+        self.assertIn("MOD", SEED_FOLDERS["Documents"])
+        for removed in ("fh6allinonetrainer", "forza_mods_aio", "ryuuopensteamtool", "vscode-beggar"):
+            self.assertNotIn(removed, IGNORED_VENDOR_NAMES)
+
+        ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
+        rel_yml = repo_root / ".github" / "workflows" / "release.yml"
+        self.assertTrue(ci_yml.is_file())
+        self.assertTrue(rel_yml.is_file())
+        self.assertIn("unittest discover -s tests", ci_yml.read_text(encoding="utf-8"))
+        self.assertIn("assets/app_icon.ico", rel_yml.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
