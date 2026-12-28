@@ -6,6 +6,8 @@
 
 App desktop per Windows che trova automaticamente i salvataggi dei giochi, li comprime con verifica SHA-256 e storico versioni, e li sincronizza o ripristina anche su più PC.
 
+![GameSaveVault](assets/screenshot.png)
+
 ## Funzionalità principali
 
 - **Rilevamento automatico**: individua salvataggi di Steam, Epic Games, GOG Galaxy, Heroic, EA App / Origin, Battle.net, Amazon Games, itch.io, Playnite, Rockstar Games, Ubisoft Connect, Xbox / Microsoft Store, Minecraft (Java, Bedrock, Bedrock Preview, edizioni future, launcher terzi, Dungeons e Legends), emulatori console (Switch, 3DS, GameCube/Wii, PS1/PS2/PS3/PSP/PS Vita, Xbox 360, DS/GBA, Dreamcast, Wii U, RetroArch, ScummVM — anche portatili nelle cartelle librerie), giochi portatili / standalone e cartelle standard di Windows (`Documents`, `AppData`, `Saved Games`).
@@ -59,7 +61,7 @@ GameSaveVault/
 ├── app.py                   # Entry point e avvio senza console
 ├── Avvia GameSaveVault.pyw  # Launcher rapido Windows
 ├── build.ps1                # Script di compilazione locale Windows
-├── assets/                  # Icona applicazione (app_icon.ico) e metadati eseguibile (version_info.txt)
+├── assets/                  # Icona applicazione (app_icon.ico), metadati eseguibile (version_info.txt) e screenshot (screenshot.png)
 ├── game_save_backup/        # Logica di scansione, backup, ripristino, sync e interfaccia
 │   └── locales/             # Traduzioni incluse (it.json, en.json)
 ├── .github/workflows/       # CI test automatici e build Release Windows su tag
