@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v1.9.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies and PyInstaller
+        run: python -m pip install --upgrade pip -r requirements.txt pyinstaller
+
+      - name: Run test suite gate
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -B -m unittest discover -s tests -q
+
+      - name: Build portable Windows executable
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -B -m PyInstaller --noconfirm --clean --onedir --windowed `
+            --name GameSaveVault `
+            --icon assets/app_icon.ico `
+            --collect-data customtkinter `
+            --add-data "game_save_backup/locales;game_save_backup/locales" `
+            --add-data "assets/app_icon.ico;assets" `
+            --hidden-import sqlite3 `
+            --hidden-import PIL._tkinter_finder `
+            --hidden-import game_save_backup.i18n `
+            --hidden-import game_save_backup.minecraft_utils `
+            app.py
+
+      - name: Package zip archive and verify contents
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          $zipName = "GameSaveVault-$tag-win64.zip"
+          Compress-Archive -Path "dist/GameSaveVault/GameSaveVault.exe", "dist/GameSaveVault/_internal" -DestinationPath $zipName -CompressionLevel Optimal
+          python -B -c @"
+          import zipfile
+          with zipfile.ZipFile('$zipName', 'r') as zf:
+              names = [n.replace('\\', '/') for n in zf.namelist()]
+              assert 'GameSaveVault.exe' in names
+              assert '_internal/game_save_backup/locales/it.json' in names
+              assert '_internal/game_save_backup/locales/en.json' in names
+              assert not any(n.lower().startswith('data/') or 'config.json' in n.lower() for n in names)
+              print(f'ZIP_VERIFIED entries={len(names)}')
+          "@
+          $sha = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash
+          "$sha  $zipName" | Set-Content -Path "$zipName.sha256" -Encoding ASCII
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $exists = gh release view "$env:TAG" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$env:TAG" "$env:ZIP_NAME" "$env:ZIP_NAME.sha256" --clobber
+          } else {
+            gh release create "$env:TAG" "$env:ZIP_NAME" "$env:ZIP_NAME.sha256" --title "GameSaveVault $env:TAG" --generate-notes
+          }

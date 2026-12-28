@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip -r requirements.txt
+
+      - name: AST syntax and i18n parity check
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -B -c @"
+          import ast, json, pathlib, re
+
+          root = pathlib.Path('.')
+          py_files = sorted(p for p in root.rglob('*.py') if '_internal' not in p.parts and '.git' not in p.parts)
+          for p in py_files:
+              ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p))
+
+          it = json.loads((root / 'game_save_backup/locales/it.json').read_text(encoding='utf-8'))
+          en = json.loads((root / 'game_save_backup/locales/en.json').read_text(encoding='utf-8'))
+          assert set(it) == set(en), f'Key mismatch: {set(it) ^ set(en)}'
+
+          ph_re = re.compile(r'\{([a-zA-Z_][a-zA-Z0-9_]*)(?::[^}]*)?\}')
+          for k in it:
+              assert set(ph_re.findall(it[k])) == set(ph_re.findall(en[k])), f'Placeholder mismatch for {k}'
+
+          missing_tr = []
+          for p in py_files:
+              if 'tests' in p.parts:
+                  continue
+              tree = ast.parse(p.read_text(encoding='utf-8-sig'), filename=str(p))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call):
+                      fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else None)
+                      if fn == 'tr' and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                          if node.args[0].value not in it:
+                              missing_tr.append((str(p), node.lineno, node.args[0].value))
+          assert not missing_tr, f'Missing i18n keys: {missing_tr}'
+          assert (root / 'assets/app_icon.ico').is_file(), 'Missing assets/app_icon.ico'
+          print(f'AST_OK={len(py_files)} I18N_OK={len(it)}')
+          "@
+
+      - name: Run full unit and E2E test suite
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -B -m unittest discover -s tests -v

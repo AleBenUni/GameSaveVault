@@ -6,6 +6,7 @@ import ctypes
 import dataclasses
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -820,7 +821,16 @@ class GameSaveBackupApp(ctk.CTk):
         self.minsize(780, 560)
         self.configure(fg_color=BG_APP)
 
-        self._app_ico_path = ensure_app_ico(self.data_dir / "app_icon.ico")
+        meipass_dir = getattr(sys, "_MEIPASS", None)
+        icon_candidates = [
+            Path(meipass_dir) / "assets" / "app_icon.ico" if meipass_dir else None,
+            self.app_dir / "assets" / "app_icon.ico",
+        ]
+        bundled_ico = next((p for p in icon_candidates if p is not None and p.is_file()), None)
+        if bundled_ico is not None:
+            self._app_ico_path = bundled_ico
+        else:
+            self._app_ico_path = ensure_app_ico(self.data_dir / "app_icon.ico")
         try:
             self._app_icon_photo = self.icon_manager.get_logo_photo(128, bg_rgb=None)
             self._app_icon_photo_sm = self.icon_manager.get_logo_photo(48, bg_rgb=None)

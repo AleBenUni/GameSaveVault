@@ -1,4 +1,4 @@
-"""Requirement-driven opaque-box 4-tier E2E test suite for GameSaveVault v1.9.0.
+"""Requirement-driven opaque-box 4-tier E2E test suite for GameSaveVault v1.10.0.
 
 Covers all 9 feature areas (F1..F9) mapped to ORIGINAL_REQUEST.md (R1..R5),
 PROJECT.md (#1..#52), SCOPE.md, and todo_roadmap.md Sections 1..5:
@@ -3100,6 +3100,7 @@ class TestE2ETier2BoundaryAndNegative(_E2EBaseTestCase):
         self._write_file(save_dir / "s.sav", b"1")
         app, cleanup = self._launch_real_app(self.data_dir, self.tmp / "App_T2_F6_05", dest_dir=dest)
         try:
+            self._drain_initial_scan(app)
             worker_e = self._make_entry(save_dir, "WorkerOriginal", SourceType.SYSTEM, "Docs")
             from dataclasses import replace as dc_replace
 
@@ -3614,6 +3615,7 @@ class TestE2ETier3Pairwise(_E2EBaseTestCase):
             raw_config_text="{corrupt-on-boot",
         )
         try:
+            self._drain_initial_scan(app)
             self.assertTrue(app.config_store.load_failed)
             self.assertEqual(app.config_store.load_failed_reason, "corrupt")
             imp_cfg = self.tmp / "valid_t3_06.json"
