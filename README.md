@@ -4,7 +4,7 @@ App desktop per Windows che trova automaticamente i salvataggi dei giochi, li co
 
 ## Funzionalità principali
 
-- **Rilevamento automatico**: individua salvataggi di Steam, Epic Games, GOG Galaxy, Heroic, Rockstar Games, Ubisoft Connect, Xbox / Microsoft Store, Minecraft (Java, Bedrock, Bedrock Preview, edizioni future, launcher terzi, Dungeons e Legends), emulatori console (Switch, 3DS, GameCube/Wii, PS2, PS3, PSP, Wii U, RetroArch, anche portatili nelle cartelle librerie), giochi portatili / standalone e cartelle standard di Windows (`Documents`, `AppData`, `Saved Games`).
+- **Rilevamento automatico**: individua salvataggi di Steam, Epic Games, GOG Galaxy, Heroic, EA App / Origin, Battle.net, Amazon Games, itch.io, Playnite, Rockstar Games, Ubisoft Connect, Xbox / Microsoft Store, Minecraft (Java, Bedrock, Bedrock Preview, edizioni future, launcher terzi, Dungeons e Legends), emulatori console (Switch, 3DS, GameCube/Wii, PS1/PS2/PS3/PSP/PS Vita, Xbox 360, DS/GBA, Dreamcast, Wii U, RetroArch, ScummVM — anche portatili nelle cartelle librerie), giochi portatili / standalone e cartelle standard di Windows (`Documents`, `AppData`, `Saved Games`).
 - **Euristica per giochi non in lista**: riconosce automaticamente cartelle con segnali di salvataggio (anche nuovi launcher, fork di emulatori e varianti `Preview`/`Beta`/`Demo`) escludendo cache, log e app non di gioco.
 - **Backup verificato e storico**: salva in `Corrente/` con compressione ZIP massima (Deflate lv. 9) o LZMA, verifica CRC32 e SHA-256 di ogni file e mantiene da `1` a `10` versioni precedenti (`Precedente_1`…`Precedente_N`), con pausa e annullamento sicuro.
 - **Sincronizzazione multi-PC**: adatta automaticamente percorsi utente, account Steam/Ubisoft Connect/Bedrock e librerie su dischi diversi, conserva i giochi presenti solo su altri PC e segnala i conflitti con scelta per voce (inclusa la clonazione di entrambi i mondi Minecraft).
@@ -14,7 +14,7 @@ App desktop per Windows che trova automaticamente i salvataggi dei giochi, li co
 
 ## Avvio rapido (Release pronta all'uso)
 
-1. Scarica `GameSaveVault-v1.9.0-win64.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
+1. Scarica `GameSaveVault-v1.10.0-win64.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
 2. Estrai tutto l'archivio in una cartella a scelta (es. su OneDrive o su un disco secondario), lasciando `GameSaveVault.exe` e la cartella `_internal\` insieme.
 3. Avvia **`GameSaveVault.exe`**.
 
@@ -45,7 +45,7 @@ Per generare la build portatile Windows (`dist\GameSaveVault\`):
 
 ```powershell
 python -m pip install -r requirements.txt pyinstaller
-python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name GameSaveVault --collect-data customtkinter --add-data "game_save_backup/locales;game_save_backup/locales" --hidden-import sqlite3 --hidden-import PIL._tkinter_finder --hidden-import game_save_backup.i18n --hidden-import game_save_backup.minecraft_utils app.py
+python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name GameSaveVault --icon assets/app_icon.ico --collect-data customtkinter --add-data "game_save_backup/locales;game_save_backup/locales" --add-data "assets/app_icon.ico;assets" --hidden-import sqlite3 --hidden-import PIL._tkinter_finder --hidden-import game_save_backup.i18n --hidden-import game_save_backup.minecraft_utils app.py
 ```
 
 ## Struttura della repository
@@ -54,8 +54,10 @@ python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name GameSave
 GameSaveVault/
 ├── app.py                   # Entry point e avvio senza console
 ├── Avvia GameSaveVault.pyw  # Launcher rapido Windows
+├── assets/                  # Icona applicazione (app_icon.ico)
 ├── game_save_backup/        # Logica di scansione, backup, ripristino, sync e interfaccia
 │   └── locales/             # Traduzioni incluse (it.json, en.json)
+├── .github/workflows/       # CI test automatici e build Release Windows su tag
 ├── tests/                   # Suite di test automatici
 ├── requirements.txt         # Dipendenze Python
 ├── CHANGELOG.md             # Cronologia versioni

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.0]
+- Aggiunto supporto ai launcher PC **EA App / Origin**, **Battle.net**, **Amazon Games**, **itch.io** e **Playnite** (rilevamento salvataggi, librerie di installazione, rimappatura percorsi e ripristino da `Program Files`).
+- Aggiunto supporto agli emulatori **DuckStation** (PS1), **Xenia / Xenia Canary** (Xbox 360), **Vita3K** (PS Vita), **DeSmuME** e **melonDS** (Nintendo DS), **mGBA** (GBA), **Flycast** (Dreamcast) e **ScummVM**, sia standard sia portatili nelle cartelle librerie.
+- Esteso il catalogo dei nomi riconosciuti per titoli EA/BioWare, Battle.net, Xbox 360 e PS Vita.
+- Ripulito l'elenco dei filtri automatici rimuovendo voci strettamente locali e mantenuta l'inclusione di `assets/app_icon.ico` nel pacchetto.
+- Aggiunti i workflow GitHub Actions per test automatici su ogni push/PR e build/rilascio automatico Windows su tag `v*`.
+
 ## [1.9.0]
 - Aggiunto supporto multi-PC completo per Ubisoft Connect: rilevamento da Registro di Windows, rimappatura automatica tra UUID profilo/dischi diversi (inclusa la cartella `Ubisoft Connect`) e isolamento anti-cancellazione tra account differenti.
 - Esteso il rilevamento portatile nelle cartelle librerie agli emulatori della famiglia Yuzu (Yuzu, Sudachi, Suyu, Eden), 3DS (Citra, Azahar, Lime3DS), Ryujinx, Dolphin (con controllo esplicito dei file di Dolphin) e PCSX2.
