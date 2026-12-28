@@ -361,9 +361,11 @@ class _E2EBaseTestCase(unittest.TestCase):
         p_roots = mock.patch.object(ui_mod.SystemRoots, "from_environment", return_value=r)
         p_steam = mock.patch.object(SteamResolver, "_find_steam_roots_from_system", return_value=sdirs)
         p_icon = mock.patch.object(IconManager, "fetch_game_icon_online", return_value=False)
+        p_upd = mock.patch.object(GameSaveBackupApp, "_start_update_check", return_value=None)
         p_roots.start()
         p_steam.start()
         p_icon.start()
+        p_upd.start()
 
         app = GameSaveBackupApp(data_dir, app_dir)
         app.withdraw()
@@ -390,7 +392,7 @@ class _E2EBaseTestCase(unittest.TestCase):
                         except Exception:
                             pass
             finally:
-                for p in (p_icon, p_steam, p_roots):
+                for p in (p_upd, p_icon, p_steam, p_roots):
                     try:
                         p.stop()
                     except Exception:

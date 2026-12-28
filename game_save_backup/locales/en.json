@@ -51,6 +51,7 @@
   "app.header_status_from_other": "from {src_pc} • PC: {pc}",
   "app.header_status_this_pc": "PC: {pc}",
   "app.header_status_ok": "●  Current: {count} games ({ts})  •  {pc_info}",
+  "app.update_available_btn": "⬇ Update {version}",
   "app.startup_config_error": "⚠ Problem loading config.json: {error}",
   "nav.backup": "Saves",
   "nav.add": "Add",

@@ -38,7 +38,7 @@ def _hide_console_if_standalone() -> None:
 _hide_console_if_standalone()
 
 REQUIRED_PACKAGES: List[Tuple[str, str]] = [
-    ("customtkinter", "customtkinter>=5.2.0"),
+    ("customtkinter", "customtkinter>=5.2.0,<6.0"),
     ("PIL", "Pillow>=10.0.0"),
 ]
 
@@ -104,7 +104,7 @@ def ensure_dependencies() -> bool:
         from tkinter import messagebox, ttk
 
         splash_root = tk.Tk()
-        splash_root.title("GameSaveBackup - Primo avvio")
+        splash_root.title("GameSaveVault - Primo avvio")
         splash_root.geometry("420x120")
         splash_root.resizable(False, False)
         tk.Label(

@@ -11,3 +11,5 @@ dist/
 *.exe
 _internal/
 *.zip
+*.sha256
+release_notes.md

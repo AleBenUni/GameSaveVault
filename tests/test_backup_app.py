@@ -6791,10 +6791,160 @@ class TestGameSaveBackup(unittest.TestCase):
 
         ci_yml = repo_root / ".github" / "workflows" / "ci.yml"
         rel_yml = repo_root / ".github" / "workflows" / "release.yml"
+        build_ps1 = repo_root / "build.ps1"
+        ver_info = repo_root / "assets" / "version_info.txt"
         self.assertTrue(ci_yml.is_file())
         self.assertTrue(rel_yml.is_file())
+        self.assertTrue(build_ps1.is_file())
+        self.assertTrue(ver_info.is_file())
         self.assertIn("unittest discover -s tests", ci_yml.read_text(encoding="utf-8"))
-        self.assertIn("assets/app_icon.ico", rel_yml.read_text(encoding="utf-8"))
+        self.assertIn("assets/app_icon.ico", build_ps1.read_text(encoding="utf-8"))
+        self.assertIn("assets/version_info.txt", build_ps1.read_text(encoding="utf-8"))
+        rel_text = rel_yml.read_text(encoding="utf-8")
+        self.assertIn(".\\build.ps1", rel_text)
+        self.assertIn("GameSaveVault.zip", rel_text)
+        self.assertIn("softprops/action-gh-release@v3", rel_text)
+
+    def test_update_checker_semver_url_and_github_payload(self) -> None:
+        import urllib.error
+        from game_save_backup import __version__
+        from game_save_backup.update_checker import (
+            UpdateInfo,
+            check_for_update,
+            compare_versions,
+            is_newer_version,
+            is_valid_github_release_url,
+            parse_github_release_payload,
+            parse_semver,
+        )
+
+        # 1) Semantic version parsing & comparison
+        self.assertEqual(parse_semver("1.11.0"), (1, 11, 0))
+        self.assertEqual(parse_semver("v1.11.0"), (1, 11, 0))
+        self.assertEqual(parse_semver("V2.0.1+build4"), (2, 0, 1))
+        self.assertIsNone(parse_semver("v1.12.0-rc.1"))
+        self.assertIsNone(parse_semver("not-a-version"))
+        self.assertIsNone(parse_semver(""))
+
+        self.assertEqual(compare_versions("v1.11.0", "1.11.0"), 0)
+        self.assertEqual(compare_versions("v1.11", "1.11.0"), 0)
+        self.assertEqual(compare_versions("v1.11.1", "1.11.0"), 1)
+        self.assertEqual(compare_versions("v1.12.0", "1.11.9"), 1)
+        self.assertEqual(compare_versions("v2.0.0", "1.99.99"), 1)
+        self.assertEqual(compare_versions("v1.10.0", "1.11.0"), -1)
+        self.assertIsNone(compare_versions("v1.12.0-beta1", "1.11.0"))
+
+        self.assertTrue(is_newer_version("v1.12.0", "1.11.0"))
+        self.assertFalse(is_newer_version("v1.11.0", "1.11.0"))
+        self.assertFalse(is_newer_version("v1.10.9", "1.11.0"))
+        self.assertFalse(is_newer_version("v1.12.0-beta.1", "1.11.0"))
+
+        # 2) URL validation (HTTPS on github.com only)
+        valid_url = "https://github.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0"
+        self.assertTrue(is_valid_github_release_url(valid_url))
+        self.assertTrue(is_valid_github_release_url("https://www.github.com/AleBenUni/GameSaveVault/releases/latest"))
+        for bad_url in (
+            "",
+            "http://github.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0",
+            "https://evil.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0",
+            "https://github.com.evil.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0",
+            "https://user:pass@github.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0",
+            "https://github.com:8443/AleBenUni/GameSaveVault/releases/tag/v1.12.0",
+            "https://github.com/",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "https://github.com/AleBenUni/GameSaveVault/releases/tag/v1.12.0\n",
+        ):
+            self.assertFalse(is_valid_github_release_url(bad_url), f"Should reject URL: {bad_url!r}")
+
+        # 3) GitHub release JSON payload parsing
+        newer_payload = {
+            "tag_name": "v1.12.0",
+            "html_url": valid_url,
+            "draft": False,
+            "prerelease": False,
+        }
+        parsed = parse_github_release_payload(newer_payload, current_version="1.11.0")
+        self.assertEqual(parsed, UpdateInfo(tag_name="v1.12.0", version="1.12.0", html_url=valid_url))
+
+        # Draft & prerelease ignored
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "draft": True}, current_version="1.11.0"))
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "prerelease": True}, current_version="1.11.0"))
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "tag_name": "v1.12.0-rc1"}, current_version="1.11.0"))
+
+        # Equal or lower versions ignored
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "tag_name": "v1.11.0"}, current_version="1.11.0"))
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "tag_name": "v1.10.0"}, current_version="1.11.0"))
+
+        # Invalid URL or non-dict ignored
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "html_url": "http://github.com/a/b"}, current_version="1.11.0"))
+        self.assertIsNone(parse_github_release_payload({**newer_payload, "html_url": "https://evil.example/x"}, current_version="1.11.0"))
+        self.assertIsNone(parse_github_release_payload(["not", "a", "dict"], current_version="1.11.0"))
+
+        # 4) Silent HTTP check (User-Agent header + offline/error handling)
+        captured_req = {}
+
+        class _FakeResp:
+            def __init__(self, body: bytes, final_url: str) -> None:
+                self._body = body
+                self._final_url = final_url
+
+            def geturl(self) -> str:
+                return self._final_url
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body[:n] if n >= 0 else self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=4.0):
+            captured_req["ua"] = req.get_header("User-agent")
+            captured_req["timeout"] = timeout
+            return _FakeResp(json.dumps(newer_payload).encode("utf-8"), req.full_url)
+
+        with mock.patch("game_save_backup.update_checker.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res = check_for_update(current_version="1.11.0", timeout=3.5)
+        self.assertEqual(res, UpdateInfo(tag_name="v1.12.0", version="1.12.0", html_url=valid_url))
+        self.assertEqual(captured_req["ua"], "GameSaveVault/1.11.0")
+        self.assertEqual(captured_req["timeout"], 3.5)
+
+        with mock.patch(
+            "game_save_backup.update_checker.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("offline"),
+        ):
+            self.assertIsNone(check_for_update(current_version=__version__))
+
+        # 5) Verify User-Agent in steam_resolver and icon_manager + app.py REQUIRED_PACKAGES
+        import app as app_entry
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertIn(("customtkinter", "customtkinter>=5.2.0,<6.0"), app_entry.REQUIRED_PACKAGES)
+        self.assertIn("GameSaveVault - Primo avvio", (repo_root / "app.py").read_text(encoding="utf-8"))
+        self.assertIn(
+            f"GameSaveVault/{__version__}",
+            (repo_root / "game_save_backup" / "steam_resolver.py").read_text(encoding="utf-8")
+            .replace("{__version__}", __version__),
+        )
+        self.assertNotIn(
+            "GameSaveVault/1.2",
+            (repo_root / "game_save_backup" / "icon_manager.py").read_text(encoding="utf-8"),
+        )
+
+        # 6) Verify UI helper opens only validated GitHub HTTPS URLs
+        from game_save_backup.ui import GameSaveBackupApp
+        dummy = GameSaveBackupApp.__new__(GameSaveBackupApp)
+        dummy._available_update = UpdateInfo(tag_name="v1.12.0", version="1.12.0", html_url=valid_url)
+        with mock.patch("game_save_backup.ui.webbrowser.open") as mock_open:
+            dummy._open_update_release_url()
+            mock_open.assert_called_once_with(valid_url, new=2)
+
+        dummy._available_update = UpdateInfo(tag_name="v1.12.0", version="1.12.0", html_url="http://evil.com/x")
+        with mock.patch("game_save_backup.ui.webbrowser.open") as mock_open:
+            dummy._open_update_release_url()
+            mock_open.assert_not_called()
 
 
 if __name__ == "__main__":

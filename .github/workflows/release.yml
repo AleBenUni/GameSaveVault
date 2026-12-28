@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v1.9.0)"
+        description: "Existing git tag to build and publish (e.g. v1.11.0)"
         required: true
         type: string
 
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -40,29 +40,21 @@ jobs:
 
       - name: Build portable Windows executable
         shell: pwsh
-        run: |
-          $env:PYTHONDONTWRITEBYTECODE = "1"
-          python -B -m PyInstaller --noconfirm --clean --onedir --windowed `
-            --name GameSaveVault `
-            --icon assets/app_icon.ico `
-            --collect-data customtkinter `
-            --add-data "game_save_backup/locales;game_save_backup/locales" `
-            --add-data "assets/app_icon.ico;assets" `
-            --hidden-import sqlite3 `
-            --hidden-import PIL._tkinter_finder `
-            --hidden-import game_save_backup.i18n `
-            --hidden-import game_save_backup.minecraft_utils `
-            app.py
+        run: .\build.ps1
 
-      - name: Package zip archive and verify contents
+      - name: Package zip archive, verify contents, and extract release notes
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          $zipName = "GameSaveVault-$tag-win64.zip"
+          $zipName = "GameSaveVault.zip"
+          if (Test-Path $zipName) {
+            Remove-Item -Force $zipName
+          }
           Compress-Archive -Path "dist/GameSaveVault/GameSaveVault.exe", "dist/GameSaveVault/_internal" -DestinationPath $zipName -CompressionLevel Optimal
           python -B -c @"
           import zipfile
-          with zipfile.ZipFile('$zipName', 'r') as zf:
+          with zipfile.ZipFile('GameSaveVault.zip', 'r') as zf:
               names = [n.replace('\\', '/') for n in zf.namelist()]
               assert 'GameSaveVault.exe' in names
               assert '_internal/game_save_backup/locales/it.json' in names
@@ -70,19 +62,26 @@ jobs:
               assert not any(n.lower().startswith('data/') or 'config.json' in n.lower() for n in names)
               print(f'ZIP_VERIFIED entries={len(names)}')
           "@
-          $sha = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash
-          "$sha  $zipName" | Set-Content -Path "$zipName.sha256" -Encoding ASCII
-          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $tag = $env:RELEASE_TAG
+          $ver = [regex]::Escape($tag.TrimStart('v'))
+          $sha = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bt = [char]96
+          $shaLine = "**SHA-256 (" + $bt + "GameSaveVault.zip" + $bt + "):** " + $bt + $sha + $bt
+          $content = Get-Content -Raw CHANGELOG.md
+          $pattern = "(?ms)^## \[$ver\][^\r\n]*\r?\n(.*?)(?=^## \[|^\[[^\]]+\]:\s|\z)"
+          if ($content -match $pattern) {
+            $notes = $Matches[1].Trim() + "`n`n---`n" + $shaLine
+          } else {
+            $notes = $shaLine
+          }
+          Set-Content -Path release_notes.md -Value $notes -Encoding utf8
 
       - name: Publish GitHub Release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $exists = gh release view "$env:TAG" 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$env:TAG" "$env:ZIP_NAME" "$env:ZIP_NAME.sha256" --clobber
-          } else {
-            gh release create "$env:TAG" "$env:ZIP_NAME" "$env:ZIP_NAME.sha256" --title "GameSaveVault $env:TAG" --generate-notes
-          }
+        uses: softprops/action-gh-release@v3
+        with:
+          name: GameSaveVault ${{ inputs.tag || github.ref_name }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: GameSaveVault.zip
+          body_path: release_notes.md

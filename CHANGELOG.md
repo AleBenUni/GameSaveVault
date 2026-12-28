@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.11.0]
+- Aggiunto controllo silenzioso all'avvio di nuove versioni su GitHub Releases con badge cliccabile nella barra superiore per aprire la pagina di rilascio nel browser.
+- Aggiunto lo script locale `build.ps1` e i metadati versione dell'eseguibile Windows (`FileVersion`, descrizione e copyright).
+- Aggiornata la pipeline di rilascio GitHub Actions con archivio invariante `GameSaveVault.zip`, note di rilascio estratte automaticamente dal changelog e checksum SHA-256 nelle note.
+- Allineati i vincoli di dipendenza all'avvio automatico, il titolo della finestra di primo avvio e l'intestazione `User-Agent` delle richieste online alla versione corrente di GameSaveVault.
+
 ## [1.10.0]
 - Aggiunto supporto ai launcher PC **EA App / Origin**, **Battle.net**, **Amazon Games**, **itch.io** e **Playnite** (rilevamento salvataggi, librerie di installazione, rimappatura percorsi e ripristino da `Program Files`).
 - Aggiunto supporto agli emulatori **DuckStation** (PS1), **Xenia / Xenia Canary** (Xbox 360), **Vita3K** (PS Vita), **DeSmuME** e **melonDS** (Nintendo DS), **mGBA** (GBA), **Flycast** (Dreamcast) e **ScummVM**, sia standard sia portatili nelle cartelle librerie.
@@ -103,3 +109,16 @@ Prima release di **GameSaveVault**.
 - Risoluzione dei nomi Steam tramite manifest locali e cache offline opzionale.
 - Backup in `Corrente` con rotazione degli snapshot precedenti, compressione ZIP/LZMA e verifica CRC32 + SHA-256.
 - Ripristino guidato verso percorsi originali o personalizzati con copia di sicurezza opzionale e verifica SHA-256.
+
+[1.11.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.10.0...v1.11.0
+[1.10.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.9.0...v1.10.0
+[1.9.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.8.1...v1.9.0
+[1.8.1]: https://github.com/AleBenUni/GameSaveVault/compare/v1.8.0...v1.8.1
+[1.8.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.7.3...v1.8.0
+[1.7.3]: https://github.com/AleBenUni/GameSaveVault/compare/v1.7.2...v1.7.3
+[1.7.2]: https://github.com/AleBenUni/GameSaveVault/compare/v1.7.1...v1.7.2
+[1.7.1]: https://github.com/AleBenUni/GameSaveVault/compare/v1.7.0...v1.7.1
+[1.7.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.6.1...v1.7.0
+[1.6.1]: https://github.com/AleBenUni/GameSaveVault/compare/v1.6.0...v1.6.1
+[1.6.0]: https://github.com/AleBenUni/GameSaveVault/compare/v1.5.0...v1.6.0
+[1.5.0]: https://github.com/AleBenUni/GameSaveVault/releases/tag/v1.5.0

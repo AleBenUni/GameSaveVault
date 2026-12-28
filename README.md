@@ -1,5 +1,9 @@
 # GameSaveVault
 
+[![Release](https://img.shields.io/github/v/release/AleBenUni/GameSaveVault?label=Release&color=89b4fa)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-cba6f7)](https://github.com/AleBenUni/GameSaveVault/releases/latest)
+[![License](https://img.shields.io/github/license/AleBenUni/GameSaveVault?color=a6e3a1)](LICENSE)
+
 App desktop per Windows che trova automaticamente i salvataggi dei giochi, li comprime con verifica SHA-256 e storico versioni, e li sincronizza o ripristina anche su più PC.
 
 ## Funzionalità principali
@@ -10,11 +14,11 @@ App desktop per Windows che trova automaticamente i salvataggi dei giochi, li co
 - **Sincronizzazione multi-PC**: adatta automaticamente percorsi utente, account Steam/Ubisoft Connect/Bedrock e librerie su dischi diversi, conserva i giochi presenti solo su altri PC e segnala i conflitti con scelta per voce (inclusa la clonazione di entrambi i mondi Minecraft).
 - **Ripristino guidato**: estrae da qualsiasi snapshot nei percorsi originali o in una cartella a scelta, con verifica SHA-256 prima della sostituzione dei file e copia di sicurezza `.pre_restore_*` opzionale.
 - **Raggruppamento, filtri e icone**: unisce più percorsi dello stesso gioco in schede espandibili, offre filtri multipli e ricerca rapida, scarica miniature dei giochi (disattivabile) e supporta l'aggiunta/esclusione manuale di cartelle.
-- **Multi-lingua**: Italiano e Inglese inclusi, rilevamento automatico della lingua di Windows e supporto a file di traduzione esterni in `data/locales/<codice>.json`.
+- **Multi-lingua e aggiornamenti**: Italiano e Inglese inclusi con rilevamento automatico della lingua di Windows, supporto a traduzioni esterne in `data/locales/<codice>.json` e notifica discreta all'avvio quando è disponibile una nuova release su GitHub.
 
-## Avvio rapido (Release pronta all'uso)
+## Avvio rapido
 
-1. Scarica `GameSaveVault-v1.10.0-win64.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
+1. Scarica `GameSaveVault.zip` dalla pagina [**Releases**](https://github.com/AleBenUni/GameSaveVault/releases/latest).
 2. Estrai tutto l'archivio in una cartella a scelta (es. su OneDrive o su un disco secondario), lasciando `GameSaveVault.exe` e la cartella `_internal\` insieme.
 3. Avvia **`GameSaveVault.exe`**.
 
@@ -45,7 +49,7 @@ Per generare la build portatile Windows (`dist\GameSaveVault\`):
 
 ```powershell
 python -m pip install -r requirements.txt pyinstaller
-python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name GameSaveVault --icon assets/app_icon.ico --collect-data customtkinter --add-data "game_save_backup/locales;game_save_backup/locales" --add-data "assets/app_icon.ico;assets" --hidden-import sqlite3 --hidden-import PIL._tkinter_finder --hidden-import game_save_backup.i18n --hidden-import game_save_backup.minecraft_utils app.py
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 ## Struttura della repository
@@ -54,7 +58,8 @@ python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name GameSave
 GameSaveVault/
 ├── app.py                   # Entry point e avvio senza console
 ├── Avvia GameSaveVault.pyw  # Launcher rapido Windows
-├── assets/                  # Icona applicazione (app_icon.ico)
+├── build.ps1                # Script di compilazione locale Windows
+├── assets/                  # Icona applicazione (app_icon.ico) e metadati eseguibile (version_info.txt)
 ├── game_save_backup/        # Logica di scansione, backup, ripristino, sync e interfaccia
 │   └── locales/             # Traduzioni incluse (it.json, en.json)
 ├── .github/workflows/       # CI test automatici e build Release Windows su tag
@@ -66,6 +71,8 @@ GameSaveVault/
 ```
 
 ## Licenza e crediti
+
+Realizzato da [AleBenUni](https://github.com/AleBenUni).
 
 Distribuito sotto licenza **GNU General Public License v3.0 (GPLv3)** — vedi [LICENSE](LICENSE).
 

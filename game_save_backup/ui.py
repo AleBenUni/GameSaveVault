@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -17,8 +18,9 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageTk
 
-from . import i18n
+from . import __version__, i18n
 from .i18n import tr
+from .update_checker import UpdateInfo, check_for_update, is_valid_github_release_url
 from .backup_engine import (
     BackupEngine,
     _inspect_local_dir,
@@ -881,6 +883,8 @@ class GameSaveBackupApp(ctk.CTk):
 
         self._event_queue: queue.Queue = queue.Queue()
         self._worker_thread: Optional[threading.Thread] = None
+        self._update_check_thread: Optional[threading.Thread] = None
+        self._available_update: Optional[UpdateInfo] = None
         self._cancel_event = threading.Event()
         self._pause_event = threading.Event()
         self._is_busy = False
@@ -955,6 +959,7 @@ class GameSaveBackupApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_after(60, self._poll_events)
         self._schedule_after(140, self.start_scan)
+        self._schedule_after(600, self._start_update_check)
 
     def _schedule_after(self, delay_ms: int, callback: Callable[[], None]) -> Optional[str]:
         if not self._is_ui_alive():
@@ -1238,6 +1243,24 @@ class GameSaveBackupApp(ctk.CTk):
             btn.pack(side="left", padx=3)
             self._nav_buttons[key] = btn
 
+        # Discrete update notification badge (hidden until a newer GitHub Release is detected)
+        self.update_badge_btn = ctk.CTkButton(
+            self.app_bar,
+            text="",
+            height=30,
+            width=0,
+            corner_radius=CTRL_RADIUS,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=("#DCFCE7", "#14532D"),
+            hover_color=("#BBF7D0", "#166534"),
+            border_width=1,
+            border_color=("#4ADE80", "#22C55E"),
+            text_color=("#15803D", "#86EFAC"),
+            command=self._open_update_release_url,
+        )
+        self.update_badge_btn.grid(row=0, column=4, padx=(6, 0), pady=10, sticky="e")
+        self.update_badge_btn.grid_remove()
+
         # Compact right PC & Current Backup status pill
         self._status_pill = ctk.CTkFrame(
             self.app_bar,
@@ -1247,7 +1270,7 @@ class GameSaveBackupApp(ctk.CTk):
             corner_radius=CTRL_RADIUS,
             height=30,
         )
-        self._status_pill.grid(row=0, column=4, padx=(8, 12), pady=10, sticky="e")
+        self._status_pill.grid(row=0, column=5, padx=(8, 12), pady=10, sticky="e")
         self.header_backup_lbl = ctk.CTkLabel(
             self._status_pill,
             text=tr("app.header_status_init", pc=get_machine_id()),
@@ -1270,6 +1293,46 @@ class GameSaveBackupApp(ctk.CTk):
 
         self.show_page("backup")
         self._refresh_sidebar_backup_status()
+
+    def _start_update_check(self) -> None:
+        """Start a silent daemon thread checking GitHub Releases for a newer version."""
+        if not self._is_ui_alive():
+            return
+        existing = self.__dict__.get("_update_check_thread")
+        if existing is not None and existing.is_alive():
+            return
+
+        def _worker() -> None:
+            try:
+                info = check_for_update(current_version=__version__, timeout=4.0)
+                if info is not None and self._is_ui_alive():
+                    self._event_queue.put(("UPDATE_AVAILABLE", info))
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_worker, daemon=True)
+        self._update_check_thread = t
+        t.start()
+
+    def _show_update_badge(self, info: UpdateInfo) -> None:
+        if not is_valid_github_release_url(info.html_url):
+            return
+        self._available_update = info
+        btn = self.__dict__.get("update_badge_btn")
+        if btn is None:
+            return
+        lbl = tr("app.update_available_btn", version=info.tag_name)
+        btn.configure(text=lbl, width=self._btn_w(lbl, min_w=110, pad=18, small=True))
+        btn.grid(row=0, column=4, padx=(6, 0), pady=10, sticky="e")
+
+    def _open_update_release_url(self) -> None:
+        info = self.__dict__.get("_available_update")
+        if info is None or not is_valid_github_release_url(info.html_url):
+            return
+        try:
+            webbrowser.open(info.html_url, new=2)
+        except Exception:
+            pass
 
     def show_page(self, key: str) -> None:
         self._close_floating_popups()
@@ -3295,6 +3358,9 @@ class GameSaveBackupApp(ctk.CTk):
             if btn is not None:
                 lbl = tr(f"nav.{key}")
                 btn.configure(text=lbl, width=self._btn_w(lbl, min_w=76, pad=22))
+
+        if getattr(self, "_available_update", None) is not None:
+            self._show_update_badge(self._available_update)
 
         if hasattr(self, "_backup_title_lbl"):
             self._backup_title_lbl.configure(text=tr("backup.title"))
@@ -5867,6 +5933,9 @@ class GameSaveBackupApp(ctk.CTk):
                     elif kind == "ICON_UPDATED":
                         _, appid = ev
                         self._refresh_icons_for_appid(appid)
+                    elif kind == "UPDATE_AVAILABLE":
+                        _, info = ev
+                        self._show_update_badge(info)
                     elif kind == "ENTRY_STATUS":
                         if len(ev) >= 5:
                             _, eid, src_path, status, detail = ev[:5]

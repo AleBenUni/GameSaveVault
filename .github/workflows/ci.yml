@@ -55,6 +55,8 @@ jobs:
                               missing_tr.append((str(p), node.lineno, node.args[0].value))
           assert not missing_tr, f'Missing i18n keys: {missing_tr}'
           assert (root / 'assets/app_icon.ico').is_file(), 'Missing assets/app_icon.ico'
+          assert (root / 'assets/version_info.txt').is_file(), 'Missing assets/version_info.txt'
+          assert (root / 'build.ps1').is_file(), 'Missing build.ps1'
           print(f'AST_OK={len(py_files)} I18N_OK={len(it)}')
           "@
 

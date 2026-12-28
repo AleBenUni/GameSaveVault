@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from . import __version__
 from .path_utils import _safe_is_dir, _safe_is_file
 
 try:
@@ -227,7 +228,7 @@ class SteamResolver:
         url = f"https://store.steampowered.com/api/appdetails?appids={appid}&filters=basic"
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "GameSaveBackup/1.0"},
+            headers={"User-Agent": f"GameSaveVault/{__version__}"},
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:

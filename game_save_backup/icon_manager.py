@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
+from . import __version__
 from .models import SourceType
 from .path_utils import _safe_is_dir, _safe_is_file
 from .steam_resolver import SteamResolver
@@ -676,7 +677,7 @@ class IconManager:
                 + "&l=english&cc=US"
             )
             try:
-                req = urllib.request.Request(search_url, headers={"User-Agent": "GameSaveVault/1.2"})
+                req = urllib.request.Request(search_url, headers={"User-Agent": f"GameSaveVault/{__version__}"})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw_json = _read_limited_http(resp, MAX_HTTP_JSON_BYTES)
                 data = json.loads(raw_json.decode("utf-8", errors="ignore")) if raw_json else {}
@@ -701,7 +702,7 @@ class IconManager:
         if wiki_page:
             wiki_url = f"https://en.wikipedia.org/api/rest_v1/page/media-list/{urllib.parse.quote(wiki_page)}"
             try:
-                req = urllib.request.Request(wiki_url, headers={"User-Agent": "GameSaveVault/1.2"})
+                req = urllib.request.Request(wiki_url, headers={"User-Agent": f"GameSaveVault/{__version__}"})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     raw_wiki = _read_limited_http(resp, MAX_HTTP_JSON_BYTES)
                 data = json.loads(raw_wiki.decode("utf-8", errors="ignore")) if raw_wiki else {}
@@ -728,7 +729,7 @@ class IconManager:
     def _download_and_save_url(self, url: str, target_png: Path, timeout: float) -> bool:
         if not str(url or "").lower().startswith("https://"):
             return False
-        req = urllib.request.Request(url, headers={"User-Agent": "GameSaveVault/1.2"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"GameSaveVault/{__version__}"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = _read_limited_http(resp, MAX_HTTP_IMAGE_BYTES)
