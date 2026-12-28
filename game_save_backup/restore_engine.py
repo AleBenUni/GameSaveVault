@@ -162,26 +162,45 @@ def _blocked_restore_containers() -> Tuple[List[str], List[str], Set[str]]:
 
     def _add_norm(target_set: Set[str], val: object) -> None:
         s = str(val or "").strip()
-        if s:
-            target_set.add(_norm_case_path(s))
+        if not s:
+            return
+        target_set.add(_norm_case_path(s))
+        try:
+            target_set.add(_norm_case_path(Path(s).resolve()))
+        except OSError:
+            pass
+
+    def _add_norm_list(target_list: List[str], val: object) -> None:
+        s = str(val or "").strip()
+        if not s:
+            return
+        n1 = _norm_case_path(s)
+        if n1 not in target_list:
+            target_list.append(n1)
+        try:
+            n2 = _norm_case_path(Path(s).resolve())
+            if n2 not in target_list:
+                target_list.append(n2)
+        except OSError:
+            pass
 
     for env_k in ("WINDIR", "SystemRoot"):
         ev = os.environ.get(env_k, "").strip()
         if ev:
-            windir_norms.append(_norm_case_path(ev))
+            _add_norm_list(windir_norms, ev)
     sys_drive = (os.environ.get("SystemDrive") or "C:").strip().rstrip("\\/")
     if os.name == "nt" and sys_drive:
-        windir_norms.append(_norm_case_path(f"{sys_drive}\\Windows"))
+        _add_norm_list(windir_norms, f"{sys_drive}\\Windows")
         _add_norm(exact_blocked, f"{sys_drive}\\Users")
 
     for env_k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"):
         ev = os.environ.get(env_k, "").strip()
         if ev:
-            pf_norms.append(_norm_case_path(ev))
+            _add_norm_list(pf_norms, ev)
     for rk in ("PROGRAMFILES", "PROGRAMFILES_X86"):
         rv = roots.get(rk)
         if rv:
-            pf_norms.append(_norm_case_path(rv))
+            _add_norm_list(pf_norms, rv)
 
     for v in roots.values():
         _add_norm(exact_blocked, v)

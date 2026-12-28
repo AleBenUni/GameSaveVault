@@ -59,7 +59,7 @@ from game_save_backup.steam_resolver import SteamResolver
 
 class TestGameSaveBackup(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="gsb_test_"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="gsb_test_")).resolve()
         self.roots = SystemRoots(
             user_profile=self.tmp / "User",
             documents=self.tmp / "User" / "Documents",

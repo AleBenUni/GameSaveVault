@@ -135,7 +135,7 @@ class _E2EBaseTestCase(unittest.TestCase):
         _reset_path_utils_caches()
         set_language("it")
         self._tmp_obj = tempfile.TemporaryDirectory(prefix="gsv_e2e_")
-        self.tmp = Path(self._tmp_obj.name)
+        self.tmp = Path(self._tmp_obj.name).resolve()
         self._junctions: List[Path] = []
         self._open_handles: List[int] = []
         self._e2e_cleanups: List[Callable[[], None]] = []

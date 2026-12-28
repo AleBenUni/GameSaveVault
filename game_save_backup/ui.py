@@ -5615,9 +5615,21 @@ class GameSaveBackupApp(ctk.CTk):
             if state["bbox_after"] is None:
                 state["bbox_after"] = self._schedule_after(25, _apply_bbox)
 
-        orig_check = sf.check_if_master_is_canvas
+        orig_check = getattr(sf, "check_if_master_is_canvas", None) or getattr(
+            sf, "_check_if_master_is_canvas", None
+        )
 
-        def _guarded_check(widget, _orig=orig_check, _sf=sf) -> bool:
+        def _fallback_check(widget, _sf=sf, _canvas=canvas) -> bool:
+            cur = widget
+            while cur is not None:
+                if cur is _sf or cur is _canvas:
+                    return True
+                cur = getattr(cur, "master", None)
+            return False
+
+        base_check = orig_check if callable(orig_check) else _fallback_check
+
+        def _guarded_check(widget, _orig=base_check, _sf=sf) -> bool:
             try:
                 top = _sf.winfo_toplevel()
             except Exception:
@@ -5630,6 +5642,8 @@ class GameSaveBackupApp(ctk.CTk):
             return bool(_orig(widget))
 
         sf.check_if_master_is_canvas = _guarded_check  # type: ignore[method-assign]
+        if hasattr(sf, "_check_if_master_is_canvas"):
+            sf._check_if_master_is_canvas = _guarded_check  # type: ignore[method-assign]
 
         def _fast_mouse_wheel(event) -> None:
             if not sf.winfo_ismapped():
